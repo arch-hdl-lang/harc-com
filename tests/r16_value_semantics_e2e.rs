@@ -246,7 +246,7 @@ test NoFault
         // An exact dividend widened by a wider exact divisor: no overflow.
         let m16 : sint<16> = 0 - 1
         let q3 = x2 / m16
-        assert q3 == 128 else fail("sint<8> / sint<16> = ${q3}")
+        assert (q3 as sint<16>) == 128 else fail("sint<8> / sint<16> = ${q3}")
         log(info, "NOFAULT_OK")
     end run
 end test NoFault
@@ -375,7 +375,8 @@ fn r16_runtime_division_faults_are_fatal_at_every_width() {
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     assert!(
         output.status.success() && stdout.contains("NOFAULT_OK") && !stdout.contains("FATAL]"),
-        "a non-faulting division faulted:\n{stdout}"
+        "a non-faulting division faulted:\n{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
     );
 
     let div0 = "runtime arithmetic error: division by zero";

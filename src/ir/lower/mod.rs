@@ -829,6 +829,21 @@ pub(crate) fn fold_const_exact(
     fold_const_inner(e, consts, self_name, None, &mut Vec::new())
 }
 
+/// Source scalar literals retain their declared width. Dimension expressions
+/// use literal values without changing the backend constant evaluator's scope.
+pub(crate) fn fold_source_scalar(
+    e: &crate::ast::Expr,
+    consts: &HashMap<String, ConstVal>,
+    name: &str,
+) -> Result<ConstVal, ConstFoldErr> {
+    if let crate::ast::ExprKind::Int(s) = e.kind.as_ref() {
+        if let Some((width, bits)) = exprs::parse_sized_int_literal_with_width(s) {
+            return Ok(ConstVal::typed(bits, IrType::UInt(Some(width))));
+        }
+    }
+    fold_const_exact(&sized_literals_as_values(e), consts, name)
+}
+
 /// Evaluate a source constant without constructing or validating backend IR.
 pub(crate) fn fold_source_const(
     e: &crate::ast::Expr,
@@ -1223,10 +1238,6 @@ fn fold_const_inner(
     let boolean = |x: bool| Ok(ConstVal::boolean(x));
     match &*e.kind {
         ExprKind::Paren(inner) => fold_const_inner(inner, consts, self_name, helpers, call_stack),
-        ExprKind::Int(s) if exprs::parse_sized_int_literal_with_width(s).is_some() => {
-            let (width, bits) = exprs::parse_sized_int_literal_with_width(s).unwrap();
-            Ok(ConstVal::typed(bits, IrType::UInt(Some(width))))
-        }
         ExprKind::Int(s) => match exprs::parse_int_literal(s) {
             // Decimal literals above i64::MAX are unsigned, like C++.
             Some(v) => Ok(ConstVal::untyped(v, v <= i64::MAX as u64)),

@@ -18036,7 +18036,7 @@ end test T"#
     lower_src(&agent("3 cycles", "seen = (seen + 1).resize<32>()"))
         .expect("a periodic handler lowers");
     for (trigger, elsewhere) in [
-        ("clk", "the unresolved name `clk`"),
+        ("clk", "unknown identifier `clk`"),
         ("tagger.in_ev(t)", "transactor/method call `.in_ev(...)`"),
         ("other(t)", "helper call `other(...)`"),
         ("nosuch(t)", "helper call `nosuch(...)`"),
@@ -29242,8 +29242,8 @@ end impl TbScalarFreeHelperFenceTest
     let err = lower_src(src).expect_err("free helper must not capture scalar testbench field");
     // v1 emits the bare identifier into a function that never declared
     // it (`return count;`), so there is no working backend to point at.
-    let msg = assert_not_implemented(&err, lower::V1Status::EmitsUncompilable);
-    assert!(msg.contains("unresolved name `count`"), "{msg}");
+    let msg = assert_invalid(&err);
+    assert!(msg.contains("unknown identifier `count`"), "{msg}");
 }
 
 /// Shared record fields must not disturb hook/callback parameter local
@@ -37519,7 +37519,7 @@ fn unresolved_names_do_not_point_at_v1() {
     // whether the name is later used — and the rejection fires at the
     // declaration, before that is known.
     let cases: [(&str, &str); 2] = [
-        ("let x = nosuchthing", "unresolved name `nosuchthing`"),
+        ("let x = nosuchthing", "unknown identifier `nosuchthing`"),
         (
             "nosuchthing = 1",
             "assignment to unknown name `nosuchthing`",
@@ -37538,7 +37538,7 @@ impl T for Tb
 end impl T"#
         ))
         .unwrap_err();
-        let msg = assert_not_implemented(&err, lower::V1Status::EmitsUncompilable);
+        let msg = if stmt.starts_with("let ") { assert_invalid(&err) } else { assert_not_implemented(&err, lower::V1Status::EmitsUncompilable) };
         assert!(msg.contains(want), "`{stmt}`: {msg}");
     }
 }

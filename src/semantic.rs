@@ -2,7 +2,7 @@
 //! known user callables are checked before any backend lowering.
 use crate::exact_int::ExactInt;
 use crate::ir::lower::{
-    check_const_decl_type, fold_const_exact, fold_source_const, ConstFoldErr, ConstVal,
+    check_const_decl_type, fold_source_const, fold_source_scalar, ConstFoldErr, ConstVal,
 };
 use crate::{ast::*, lexer::Span};
 use std::collections::{BTreeMap, HashMap};
@@ -59,7 +59,7 @@ fn ty(t: &TypeExpr, constants: &HashMap<String, ConstVal>) -> Ty {
                 } else {
                     args.first().and_then(|a| {
                         if let TypeArg::Expr(e) = a {
-                            fold_const_exact(e, constants, "").ok()?.exact.to_u32()
+                            fold_source_scalar(e, constants, "").ok()?.exact.to_u32()
                         } else {
                             None
                         }
@@ -320,7 +320,7 @@ impl Checker {
             ) {
                 let width = args.first().and_then(|a| {
                     if let TypeArg::Expr(e) = a {
-                        fold_const_exact(e, &self.constants, "")
+                        fold_source_scalar(e, &self.constants, "")
                             .ok()?
                             .exact
                             .to_u32()
@@ -1134,7 +1134,7 @@ impl Checker {
                 self.error("E_NAME", message, id.span, None);
                 Ty::Error
             }
-            ExprKind::Int(raw) => match fold_const_exact(e, &self.constants, "") {
+            ExprKind::Int(raw) => match fold_source_scalar(e, &self.constants, "") {
                 Ok(v) => {
                     if let Some((width, _)) = raw.split_once('\'') {
                         width
@@ -1189,7 +1189,7 @@ impl Checker {
                     if matches!(name.name.as_str(), "trunc" | "zext" | "sext" | "resize") {
                         let base = self.expr(target, scope);
                         let width = args.first().filter(|_| args.len() == 1).and_then(|a| {
-                            fold_const_exact(arg_expr(a), &self.constants, "")
+                            fold_source_scalar(arg_expr(a), &self.constants, "")
                                 .ok()?
                                 .exact
                                 .to_u32()
@@ -1433,8 +1433,8 @@ impl Checker {
                 self.expr(hi, scope);
                 self.expr(lo, scope);
                 match (
-                    fold_const_exact(hi, &self.constants, "").ok(),
-                    fold_const_exact(lo, &self.constants, "").ok(),
+                    fold_source_scalar(hi, &self.constants, "").ok(),
+                    fold_source_scalar(lo, &self.constants, "").ok(),
                 ) {
                     (Some(h), Some(l)) => h
                         .exact
