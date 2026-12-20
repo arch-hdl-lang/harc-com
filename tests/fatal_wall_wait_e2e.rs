@@ -118,7 +118,7 @@ end impl T
 }
 
 #[test]
-fn fatal_wall_wait_stops_current_run_and_preserves_zero_wait_boundary() {
+fn fatal_wall_wait_stops_current_run_including_zero_wait() {
     if Command::new("verilator")
         .arg("--version")
         .output()
@@ -170,9 +170,20 @@ fn fatal_wall_wait_stops_current_run_and_preserves_zero_wait_boundary() {
         "fatal zero wait unexpectedly passed:\n{zero_log}"
     );
     assert!(
-        zero_log.contains("ZERO_SUCCESSOR"),
-        "zero wait did not preserve same-cycle successor:\n{zero_log}"
+        zero_log.contains("FATAL] BEFORE_ZERO") && zero_log.contains("1 TESTS FAILED"),
+        "{zero_log}"
     );
+    assert!(
+        !zero_log.contains("ZERO_SUCCESSOR"),
+        "zero wait continued after fatal:\n{zero_log}"
+    );
+
+    let zero_info = run_case(
+        &dir,
+        "zero_info",
+        &zero_fatal_fixture().replace("log(fatal,", "log(info,"),
+    );
+    assert!(zero_info.status.success() && text(&zero_info).contains("ZERO_SUCCESSOR"));
 
     let helper = run_case(&dir, "helper", helper_fixture());
     let helper_log = text(&helper);
@@ -312,19 +323,27 @@ fn fatal_named_clock_wait_stops_current_run_in_both_layouts() {
             );
         }
 
-        // A wait whose last owed edge is the fatal edge completes, like
-        // the unqualified `wait 1 cycles`; so does a zero wait.
+        // A callback checkpoint cancels even on the final owed edge.
+        // A zero-cycle named wait below performs no advance/checkpoint.
         let (ok, log) = run("same_cycle", "fatal", same_cycle);
         assert!(!ok, "{layout} same_cycle: fatal run passed:\n{log}");
         assert!(
-            log.contains("SUCCESSOR=1"),
-            "{layout} same_cycle: completed wait lost its successor:\n{log}"
+            log.contains("FATAL]") && log.contains("1 TESTS FAILED"),
+            "{log}"
+        );
+        assert!(
+            !log.contains("SUCCESSOR=1"),
+            "{layout} same_cycle: completed wait continued after fatal:\n{log}"
         );
         let (ok, log) = run("zero", "info", zero);
         assert!(!ok, "{layout} zero: fatal run passed:\n{log}");
         assert!(
+            log.contains("FATAL]") && log.contains("1 TESTS FAILED"),
+            "{log}"
+        );
+        assert!(
             log.contains("ZERO_SUCCESSOR"),
-            "{layout} zero: zero wait lost its successor:\n{log}"
+            "{layout} zero: no-checkpoint zero wait lost its successor:\n{log}"
         );
 
         let (ok, log) = run("info", "info", positive);
@@ -496,13 +515,24 @@ fn fatal_sync_helper_waits_stop_current_run_in_both_layouts() {
             );
         }
 
-        // A helper wait whose last owed edge is the fatal edge completes,
-        // like a run-level `wait 1 cycles`.
+        // Even a helper wait ending on the fatal edge must unwind its callers.
         let (ok, log) = run("same_cycle", "fatal", "wait 1 cycles", false);
         assert!(!ok, "{layout} same_cycle: fatal run passed:\n{log}");
         assert!(
-            log.contains("HELPER_AFTER") && log.contains("SUCCESSOR=1"),
-            "{layout} same_cycle: completed wait lost its successor:\n{log}"
+            log.contains("FATAL]") && log.contains("1 TESTS FAILED"),
+            "{log}"
+        );
+        assert!(
+            !log.contains("HELPER_AFTER")
+                && !log.contains("CALLER_AFTER")
+                && !log.contains("SUCCESSOR=1"),
+            "{layout} same_cycle: completed wait continued after fatal:\n{log}"
+        );
+
+        let (ok, log) = run("same_cycle_info", "info", "wait 1 cycles", false);
+        assert!(
+            ok && log.contains("HELPER_AFTER") && log.contains("SUCCESSOR=1"),
+            "{log}"
         );
 
         let (ok, log) = run("info", "info", "wait 10 cycles", false);
@@ -515,10 +545,8 @@ fn fatal_sync_helper_waits_stop_current_run_in_both_layouts() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// An event-subscription hook fires in synchronous dispatch, where a fatal
-/// cannot unwind; its polling wait must still end once fatal stops time
-/// rather than spinning (default layout) or simulating later edges
-/// (common layout).
+/// An event-subscription hook must unwind its polling wait at a fatal
+/// cancellation checkpoint instead of spinning or simulating later edges.
 #[cfg(unix)]
 #[test]
 fn fatal_stops_synchronous_hook_polling_wait_in_both_layouts() {
@@ -595,17 +623,12 @@ end impl HookTest
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// A wall-clock wait whose full duration has elapsed when a fatal is
-/// raised on that same instant COMPLETES (spec §7.7): `wait 5ns` lands on
-/// the first rising edge (100 MHz), where the post-eval service logs
-/// fatal, so the statements after the wait run in that cycle and the test
-/// still fails at the end of it. `wait 7ns` is interrupted with 2 ns still
-/// owed and aborts immediately. Covered at run level and through a
-/// synchronous testbench helper, in both emission layouts. Before the fix
-/// the completed wait threw on `_fatal` and lost its successor.
+/// Fatal cancellation wins even when a wall wait ends on that instant.
+/// Compare waits ending at the first rising edge (5ns) with waits still
+/// owing time (7ns), at run level and through helpers in both layouts.
 #[cfg(unix)]
 #[test]
-fn completed_wall_wait_on_fatal_edge_runs_its_successor_in_both_layouts() {
+fn completed_wall_wait_on_fatal_edge_cancels_its_successor_in_both_layouts() {
     if Command::new("verilator")
         .arg("--version")
         .output()
@@ -644,12 +667,16 @@ fn completed_wall_wait_on_fatal_edge_runs_its_successor_in_both_layouts() {
             let (ok, log) = run("run_final", &fixture("5ns", true));
             assert!(!ok, "{layout} run_final: fatal run passed:\n{log}");
             assert!(
+                log.contains("FATAL]") && log.contains("1 TESTS FAILED"),
+                "{log}"
+            );
+            assert!(
                 log.contains("SERVICE=1") && !log.contains("SERVICE=2"),
                 "{layout} run_final: missing current edge or ran a future edge:\n{log}"
             );
             assert!(
-                log.contains("SUCCESSOR=1"),
-                "{layout} run_final: completed wall wait lost its successor:\n{log}"
+                !log.contains("SUCCESSOR=1"),
+                "{layout} run_final: completed wall wait continued after fatal:\n{log}"
             );
         }
 
@@ -660,12 +687,18 @@ fn completed_wall_wait_on_fatal_edge_runs_its_successor_in_both_layouts() {
         );
         assert!(!ok, "{layout} helper_final: fatal run passed:\n{log}");
         assert!(
+            log.contains("FATAL]") && log.contains("1 TESTS FAILED"),
+            "{log}"
+        );
+        assert!(
             log.contains("SERVICE=1") && !log.contains("SERVICE=2"),
             "{layout} helper_final: missing current edge or ran a future edge:\n{log}"
         );
         assert!(
-            log.contains("HELPER_AFTER") && log.contains("SUCCESSOR=1"),
-            "{layout} helper_final: completed helper wall wait lost its successor:\n{log}"
+            !log.contains("HELPER_AFTER")
+                && !log.contains("CALLER_AFTER")
+                && !log.contains("SUCCESSOR=1"),
+            "{layout} helper_final: completed helper wall wait continued after fatal:\n{log}"
         );
 
         // Interrupted with time still owed: aborts immediately.
