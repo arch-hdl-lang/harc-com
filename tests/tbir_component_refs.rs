@@ -59,6 +59,7 @@ fn handles_simulate_and_fail_closed() {
     std::fs::create_dir_all(&dir).expect("temp directory");
     for (name, src, expected) in [
         ("alias", SOURCE.to_owned(), None),
+        ("split", SOURCE.to_owned(), None),
         (
             "unbound",
             SOURCE.replace("env.checker.sb = ref sb", "// intentionally unbound"),
@@ -73,7 +74,13 @@ fn handles_simulate_and_fail_closed() {
         let source = dir.join(format!("{name}.harc"));
         std::fs::write(&source, src).expect("write source");
         let output = Command::new(env!("CARGO_BIN_EXE_harc"))
-            .args(["sim", "--codegen", "tbir", "--sv"])
+            .args(["sim", "--codegen", "tbir"])
+            .args(if name == "split" {
+                vec!["--cpp-split", "tests", "--cpp-split-layout", "common"]
+            } else {
+                vec![]
+            })
+            .arg("--sv")
             .arg(root.join("tests/dut/top_counter.sv"))
             .arg(&source)
             .args(["--top", "Top", "--outdir"])
@@ -123,6 +130,28 @@ fn testbench_ref_qualifiers_are_never_silently_discarded() {
             error
                 .to_string()
                 .contains("testbench ref field `sb` is not supported"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn data_scoreboard_ref_qualifiers_are_not_discarded() {
+    for qualifier in [
+        "ref uint<32>",
+        "const ref uint<32>",
+        "ref uint<32> default 0",
+        "const ref uint<32> default 0",
+    ] {
+        let source = SOURCE.replace(
+            "scoreboard DataBoard\n    count : uint<32>",
+            &format!("scoreboard DataBoard\n    count : {qualifier}"),
+        );
+        let error = lower::lower_program(&merged(&source)).expect_err("unsupported scoreboard ref");
+        assert!(
+            error
+                .to_string()
+                .contains("not supported in a data-only scoreboard"),
             "{error}"
         );
     }

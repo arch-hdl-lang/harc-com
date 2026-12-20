@@ -199,6 +199,18 @@ pub(super) fn destroy_scheduler_threads(
 /// iterations live in each `HarcTestContext`. `uses_constraint_solver`
 /// independently gates the Z3 runtime include because component-scope
 /// randomize sites are not members of that table.
+pub(super) fn component_ref_helper(out: &mut String) {
+    out.push_str(r#"
+template<typename T> static T& harc_ref(T* p, const char* field) {
+    if (!p) {
+        std::fprintf(stderr, "HARC: unbound component ref: %s\n", field);
+        std::exit(EXIT_FAILURE);
+    }
+    return *p;
+}
+"#);
+}
+
 pub(super) fn preamble(
     out: &mut String,
     dut_type: &str,
@@ -257,14 +269,6 @@ using HarcTraceC = VerilatedFstC;
 #include "harc_queue_rt.h"
 #include "harc_trace_rt.h"
 #include "harc_log_rt.h"
-
-template<typename T> static T& harc_ref(T* p, const char* field) {
-    if (!p) {
-        std::fprintf(stderr, "HARC: unbound component ref: %s\n", field);
-        std::exit(EXIT_FAILURE);
-    }
-    return *p;
-}
 "#,
     );
     if let Some(co) = cosim {

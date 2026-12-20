@@ -540,6 +540,9 @@ fn emit_selected_tests(
         scaffold.has_probes,
         opts.cosim.as_ref(),
     );
+    if prog.components.iter().any(|c| c.fields.iter().any(|f| f.is_ref)) {
+        runtime::component_ref_helper(&mut out);
+    }
 
     // Transaction value-record structs, in declaration order. Mirrors
     // v1's `emit_record_struct` shape (field defaults as member
