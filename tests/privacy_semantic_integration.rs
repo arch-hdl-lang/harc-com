@@ -122,3 +122,48 @@ end test Inactive
         "{errors:?}"
     );
 }
+
+#[test]
+fn test_extension_inherits_base_aspects_for_private_return_paths() {
+    let source = r#"
+agent Vault
+    private count : uint<8>
+end agent Vault
+agent Host
+    v : Vault
+end agent Host
+package P
+    extend Host
+        function expose() -> Vault
+            return v
+        end function expose
+    end extend Host
+end package P
+test Active
+    apply P
+    let h : Host
+end test Active
+extend Active
+    let bad = h.expose().count
+end extend Active
+"#;
+    for source in [
+        source.to_owned(),
+        source
+            .replace("    apply P\n", "")
+            .replace("\nextend Active\n", "\nextend Active\n    apply P\n"),
+    ] {
+        let file = parse_source_named("aspect-extension.harc", &source).unwrap();
+        let errors = component_privacy::diagnostics(&[file.clone()]);
+        assert!(
+            errors.iter().any(|e| e.message.contains("Vault.count")),
+            "{errors:?}"
+        );
+        let errors = semantic::check(&[file.clone()]);
+        assert!(errors.iter().any(|e| e.code == "E_PRIVATE"), "{errors:?}");
+        let error = harc::ir::lower::lower_program(&file).unwrap_err();
+        assert!(format!("{error:?}").contains("Vault.count"), "{error:?}");
+        let error = harc::codegen::cpp_tb::emit(&file).unwrap_err();
+        assert!(error.to_string().contains("Vault.count"), "{error:?}");
+    }
+}

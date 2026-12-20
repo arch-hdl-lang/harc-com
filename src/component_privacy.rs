@@ -56,6 +56,7 @@ struct Model {
     functions: HashMap<String, Option<String>>,
     tests: HashMap<String, Option<String>>,
     test_lets: HashMap<String, Vec<LetStmt>>,
+    test_applies: HashMap<String, Vec<ApplyDecl>>,
     records: HashMap<String, HashMap<String, Option<String>>>,
     has_private: bool,
     templates: HashMap<String, (Vec<Param>, Expr, SourceId)>,
@@ -198,6 +199,16 @@ impl Model {
                             .insert(f.name.name.clone(), named(f.return_ty.as_ref()));
                     }
                     Item::Test(t) => {
+                        m.test_applies.insert(
+                            t.name.name.clone(),
+                            t.items
+                                .iter()
+                                .filter_map(|item| match item {
+                                    TestItem::Apply(a) => Some(a.clone()),
+                                    _ => None,
+                                })
+                                .collect(),
+                        );
                         m.tests.insert(
                             t.name.name.clone(),
                             t.for_testbench.as_ref().map(|i| i.name.clone()),
@@ -226,6 +237,12 @@ impl Model {
                     m.extensions.push((e.clone(), file.item_source(i)));
                     if let ExtendBody::Test(items) = &e.body {
                         if let Some(name) = e.target.segments.last() {
+                            if let Some(applies) = m.test_applies.get_mut(&name.name) {
+                                applies.extend(items.iter().filter_map(|item| match item {
+                                    TestItem::Apply(a) => Some(a.clone()),
+                                    _ => None,
+                                }));
+                            }
                             if let Some(lets) = m.test_lets.get_mut(&name.name) {
                                 lets.extend(items.iter().filter_map(|item| match item {
                                     TestItem::Let(l) => Some(l.clone()),
@@ -243,6 +260,14 @@ impl Model {
             }
         }
         m
+    }
+    fn for_test(&self, name: &str, global_applies: &std::collections::HashSet<String>) -> Self {
+        let mut scoped = self.clone();
+        let mut seen = global_applies.clone();
+        for apply in self.test_applies.get(name).into_iter().flatten() {
+            scoped.activate(apply, &mut seen);
+        }
+        scoped
     }
     fn activate(&mut self, apply: &ApplyDecl, seen: &mut std::collections::HashSet<String>) {
         let name = apply
@@ -1182,18 +1207,15 @@ pub fn diagnostics(files: &[SourceFile]) -> Vec<PrivacyError> {
     }
     for file in files {
         for (i, item) in file.items.iter().enumerate() {
-            let scoped = if let Item::Test(test) = item {
-                let mut scoped = model.clone();
-                let mut seen = global_applies.clone();
-                for item in &test.items {
-                    if let TestItem::Apply(apply) = item {
-                        scoped.activate(apply, &mut seen);
-                    }
+            let test_name = match item {
+                Item::Test(test) => Some(&test.name.name),
+                Item::Extend(extension) if extension.target.segments.len() == 1 => {
+                    let name = &extension.target.segments[0].name;
+                    model.tests.contains_key(name).then_some(name)
                 }
-                Some(scoped)
-            } else {
-                None
+                _ => None,
             };
+            let scoped = test_name.map(|name| model.for_test(name, &global_applies));
             let mut w = Walk {
                 model: scoped.as_ref().unwrap_or(&model),
                 owner: None,
@@ -1215,13 +1237,7 @@ pub fn diagnostics(files: &[SourceFile]) -> Vec<PrivacyError> {
             let Item::Test(test) = item else {
                 continue;
             };
-            let mut scoped = model.clone();
-            let mut seen = global_applies.clone();
-            for item in &test.items {
-                if let TestItem::Apply(apply) = item {
-                    scoped.activate(apply, &mut seen);
-                }
-            }
+            let scoped = model.for_test(&test.name.name, &global_applies);
             let implicit = test.for_testbench.as_ref().map(|n| n.name.clone());
             let mut scope = HashMap::new();
             if let Some(lets) = scoped.test_lets.get(&test.name.name) {
