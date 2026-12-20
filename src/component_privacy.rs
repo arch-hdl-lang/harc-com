@@ -164,6 +164,16 @@ impl Model {
         for file in files {
             for item in &file.items {
                 if let Item::Extend(e) = item {
+                    if let ExtendBody::Test(items) = &e.body {
+                        if let Some(name) = e.target.segments.last() {
+                            if let Some(lets) = m.test_lets.get_mut(&name.name) {
+                                lets.extend(items.iter().filter_map(|item| match item {
+                                    TestItem::Let(l) => Some(l.clone()),
+                                    _ => None,
+                                }));
+                            }
+                        }
+                    }
                     if let ExtendBody::Component(items) = &e.body {
                         if e.target.segments.len() == 1 {
                             m.add(&e.target.segments[0].name, items);
@@ -274,6 +284,30 @@ impl Walk<'_> {
             _ => None,
         }
     }
+    fn hash_count(&mut self, count: &HashCount) {
+        match count {
+            HashCount::Const(e) => self.expr(e),
+            HashCount::Range { lo, hi } => {
+                self.expr(lo);
+                self.expr(hi);
+            }
+        }
+    }
+    fn path(&mut self, path: &Path) {
+        if let Some((first, rest)) = path.segments.split_first() {
+            let mut expr = Expr::new(ExprKind::Ident(first.clone()), first.span);
+            for member in rest {
+                expr = Expr::new(
+                    ExprKind::Field {
+                        target: expr,
+                        name: member.clone(),
+                    },
+                    path.span,
+                );
+            }
+            self.expr(&expr);
+        }
+    }
     fn access(&mut self, owner: &str, name: &str, span: Span) {
         if self.model.member(owner, name).is_some_and(|m| m.private)
             && self.owner.as_deref() != Some(owner)
@@ -337,12 +371,9 @@ impl Walk<'_> {
             | ExprKind::Ref(x)
             | ExprKind::Unary { expr: x, .. }
             | ExprKind::Cast { expr: x, .. }
-            | ExprKind::HashHash { expr: x, .. }
-            | ExprKind::SeqRepeat { expr: x, .. }
             | ExprKind::NamedArg { value: x, .. } => self.expr(x),
             ExprKind::ForkCall { call } => self.expr(call),
             ExprKind::Binary { lhs, rhs, .. }
-            | ExprKind::CoverArrow { lhs, rhs, .. }
             | ExprKind::Send {
                 target: lhs,
                 value: rhs,
@@ -353,6 +384,17 @@ impl Walk<'_> {
             } => {
                 self.expr(lhs);
                 self.expr(rhs);
+            }
+            ExprKind::HashHash { expr, count } | ExprKind::SeqRepeat { expr, count } => {
+                self.expr(expr);
+                self.hash_count(count);
+            }
+            ExprKind::CoverArrow { lhs, rhs, count } => {
+                self.expr(lhs);
+                self.expr(rhs);
+                if let Some(count) = count {
+                    self.hash_count(count);
+                }
             }
             ExprKind::Ternary {
                 cond,
@@ -584,11 +626,17 @@ impl Walk<'_> {
                     self.expr(e);
                 }
             }
-            StmtKind::Log { args, .. }
-            | StmtKind::LogF { args, .. }
-            | StmtKind::Emit { args, .. } => {
+            StmtKind::Log { args, .. } | StmtKind::LogF { args, .. } => {
                 for a in args {
                     match a {
+                        CallArg::Expr(v) | CallArg::Named { value: v, .. } => self.expr(v),
+                    }
+                }
+            }
+            StmtKind::Emit { name, args, .. } => {
+                self.path(name);
+                for arg in args {
+                    match arg {
                         CallArg::Expr(v) | CallArg::Named { value: v, .. } => self.expr(v),
                     }
                 }
@@ -706,6 +754,42 @@ impl Walk<'_> {
             }
         }
     }
+    fn covergroup(&mut self, group: &CovergroupDecl) {
+        let mut params = HashMap::new();
+        if let Some(trigger) = &group.trigger {
+            match trigger {
+                CoverTrigger::Clock(expr) => self.expr(expr),
+                CoverTrigger::Hook { call, .. } => {
+                    if let ExprKind::Call { callee, args } = &*call.kind {
+                        self.expr(callee);
+                        let signature = self.method_params(callee);
+                        for (i, arg) in args.iter().enumerate() {
+                            if let CallArg::Expr(expr) = arg {
+                                if let ExprKind::Ident(name) = &*expr.kind {
+                                    params.insert(
+                                        name.name.clone(),
+                                        signature.get(i).and_then(|p| named(p.ty.as_ref())),
+                                    );
+                                }
+                            }
+                        }
+                    } else {
+                        self.expr(call);
+                    }
+                }
+            }
+        }
+        self.scopes.push(params);
+        for item in &group.items {
+            if let CoverItem::Point(point) = item {
+                self.expr(&point.target);
+                for bin in &point.bins {
+                    self.expr(&bin.spec);
+                }
+            }
+        }
+        self.scopes.pop();
+    }
     fn declaration(&mut self, item: &Item, top_level: bool) {
         let owner = self.owner.take();
         let implicit = self.implicit.take();
@@ -782,21 +866,7 @@ impl Walk<'_> {
                 self.scopes.pop();
             }
             Item::CoverSequence(c) => self.expr(&c.pattern),
-            Item::Covergroup(g) => {
-                if let Some(t) = &g.trigger {
-                    match t {
-                        CoverTrigger::Clock(e) | CoverTrigger::Hook { call: e, .. } => self.expr(e),
-                    }
-                }
-                for item in &g.items {
-                    if let CoverItem::Point(p) = item {
-                        self.expr(&p.target);
-                        for b in &p.bins {
-                            self.expr(&b.spec);
-                        }
-                    }
-                }
-            }
+            Item::Covergroup(g) => self.covergroup(g),
             Item::Test(t) => {
                 self.implicit = t.for_testbench.as_ref().map(|n| n.name.clone());
                 self.test_items(&t.items, &t.item_sources);
@@ -930,6 +1000,58 @@ pub fn validate(files: &[SourceFile]) -> Result<(), PrivacyError> {
                 errors: &mut errors,
             };
             w.declaration(item, true);
+        }
+    }
+    // Covergroup triggers and points execute in each test that instantiates
+    // the group. Resolve those receivers using that test's declarations,
+    // without granting the test its testbench's private access.
+    for file in files {
+        for item in &file.items {
+            let Item::Test(test) = item else {
+                continue;
+            };
+            let implicit = test.for_testbench.as_ref().map(|n| n.name.clone());
+            let mut scope = HashMap::new();
+            if let Some(lets) = model.test_lets.get(&test.name.name) {
+                for l in lets {
+                    let resolver = Walk {
+                        model: &model,
+                        owner: None,
+                        implicit: implicit.clone(),
+                        scopes: vec![scope.clone()],
+                        source: file.item_source(0),
+                        literal_span: None,
+                        errors: &mut errors,
+                    };
+                    let ty = named(l.ty.as_ref())
+                        .or_else(|| l.value.as_ref().and_then(|v| resolver.ty(v)));
+                    scope.insert(l.name.name.clone(), ty);
+                }
+            }
+            let mut group_types: Vec<String> = scope.values().flatten().cloned().collect();
+            if let Some(members) = implicit.as_ref().and_then(|name| model.members.get(name)) {
+                group_types.extend(members.values().filter_map(|m| m.ty.clone()));
+            }
+            for definition in files {
+                for (i, item) in definition.items.iter().enumerate() {
+                    let Item::Covergroup(group) = item else {
+                        continue;
+                    };
+                    if !group_types.contains(&group.name.name) {
+                        continue;
+                    }
+                    let mut walker = Walk {
+                        model: &model,
+                        owner: None,
+                        implicit: implicit.clone(),
+                        scopes: vec![scope.clone()],
+                        source: definition.item_source(i),
+                        literal_span: None,
+                        errors: &mut errors,
+                    };
+                    walker.covergroup(group);
+                }
+            }
         }
     }
     errors.into_iter().next().map_or(Ok(()), Err)
