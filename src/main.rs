@@ -2478,6 +2478,34 @@ fn prepare_native_build_directory(mdir: &Path, rebuild: bool, build_identity: &s
     Ok(())
 }
 
+fn validate_probe_vlt(path: &Path, text: &str) -> Result<()> {
+    for line in text.lines() {
+        let line = line.trim();
+        // Includes and macro expansion can hide width waivers.
+        if line.contains('`') && line != "`verilator_config" {
+            miette::bail!("probe width checking cannot verify macro or include in VLT {}", path.display());
+        }
+        if line.contains("waive") || line.contains("lint_off") {
+            let words: Vec<_> = line.split_whitespace().collect();
+            let rule = words.windows(2).find(|pair| pair[0] == "-rule").map(|pair| pair[1]);
+            let safe = (line.starts_with("lint_off ") || line.starts_with("waive "))
+                && words.iter().filter(|word| **word == "-rule").count() == 1
+                && !line.contains('\\')
+                && line.matches("lint_off").count() <= 1
+                && rule.is_some_and(|r| {
+                    !r.is_empty()
+                        && r.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+                        && !r.contains("WIDTH")
+                        && !matches!(r, "LINT" | "STYLE" | "ALL")
+                });
+            if !safe {
+                miette::bail!("probe width checking cannot use a possibly suppressing VLT policy in {}: {line}", path.display());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn run_verilator(
     top: &str,
     sv: &[PathBuf],
@@ -2497,7 +2525,16 @@ fn run_verilator(
     params: &[String],
     cosim: bool,
     build_identity: &str,
+    probe_stub: Option<&Path>,
 ) -> Result<()> {
+    // A VLT waiver can suppress even an explicitly promoted width error.
+    // Reject width waivers and nested policy files for probe builds.
+    if probe_stub.is_some() {
+        for control in vlt {
+            let text = fs::read_to_string(control).into_diagnostic()?;
+            validate_probe_vlt(control, &text)?;
+        }
+    }
     let mdir = outdir_abs.join("obj_dir");
     // Build-reuse path (Phase 1c). When `--rebuild` is unset and the
     // emitted .cpp is byte-identical to the previous run's, Make's
@@ -2524,7 +2561,7 @@ fn run_verilator(
     };
     args.extend([
         "-Wno-fatal".into(),
-        "-Wno-WIDTH".into(),
+        if probe_stub.is_some() { "-Werror-WIDTH" } else { "-Wno-WIDTH" }.into(),
         // Tolerate SV quirks Xcelium accepts but Verilator escalates:
         //   BLKANDNBLK — same variable written by `=` in one block
         //                and `<=` in another. Common in CVDP DUTs
@@ -2619,6 +2656,11 @@ fn run_verilator(
     // after HARC defaults but before SV inputs so the user can
     // override warnings, add `--public-flat-rw`, etc.
     for extra in &waves.verilator_args {
+        if probe_stub.is_some()
+            && (extra.starts_with("-Wno-WIDTH") || extra.starts_with("-Wno-WIDTHEXPAND") || extra.starts_with("-Wno-WIDTHTRUNC") || extra == "-Wno-lint")
+        {
+            continue;
+        }
         args.push(extra.clone());
     }
     for param in params {
@@ -2685,8 +2727,30 @@ fn run_verilator(
     for control in vlt {
         args.push(control.display().to_string());
     }
-    for s in sv {
-        args.push(s.display().to_string());
+    if let Some(stub) = probe_stub {
+        use std::fmt::Write as _;
+        let mut wrapper = String::from("/* verilator lint_off WIDTH */\n");
+        for source in sv.iter().filter(|s| s.as_path() != stub) {
+            let path = source.to_str().ok_or_else(|| miette::miette!("non UTF-8 SV path"))?;
+            if path.contains(['"', '\n', '\r', '\\']) {
+                miette::bail!("unsupported SV include path: {path}");
+            }
+            writeln!(wrapper, "`include \"{path}\"").unwrap();
+        }
+        wrapper.push_str("/* verilator lint_on WIDTH */\n");
+        let path = stub.to_str().ok_or_else(|| miette::miette!("non UTF-8 probe stub path"))?;
+        if path.contains(['"', '\n', '\r', '\\']) {
+            miette::bail!("unsupported probe stub path: {path}");
+        }
+        writeln!(wrapper, "`include \"{path}\"").unwrap();
+        let wrapper_path = outdir_abs.join("harc_probe_sources.sv");
+        write_if_changed(&wrapper_path, wrapper.as_bytes())?;
+        args.push("-Werror-WIDTH".into());
+        args.push(wrapper_path.display().to_string());
+    } else {
+        for s in sv {
+            args.push(s.display().to_string());
+        }
     }
     // Reference-model sources (spec §9 `extern function`). Passed
     // verbatim to verilator alongside the emitted TB so the C linker
@@ -3210,6 +3274,7 @@ fn cmd_sim(
     build_profile_inputs.push(
         "native_flags=gnu++20;-Wno-fatal;-Wno-WIDTH;-Wno-BLKANDNBLK;-Wno-UNOPTFLAT".to_string(),
     );
+    build_profile_inputs.push("probe_width_policy=padded-assignment-v1".to_string());
     let runtime_abi = embedded_runtime_abi_fingerprint(cosim_opts.is_some());
     build_profile_inputs.push(format!("runtime_abi={runtime_abi}"));
     let cxx = std::env::var("HARC_CXX").unwrap_or_else(|_| "c++".to_string());
@@ -3898,6 +3963,7 @@ fn cmd_sim(
             &params,
             cosim_harness_path.is_some(),
             &native_build_identity,
+            probe_stub_path.as_deref().map(fs::canonicalize).transpose().into_diagnostic()?.as_deref(),
         );
     }
 
@@ -4807,7 +4873,7 @@ mod tests {
         );
         let contents = fs::read_to_string(&stub).unwrap();
         assert!(contents.contains("bind CpuPipe __harc_probe_CpuPipe harc_probes ();"));
-        assert!(contents.contains("assign alu_a = CpuPipe.alu0.a;"));
+        assert!(contents.contains("assign {alu_a, __harc_probe_pad_alu_a} = {CpuPipe.alu0.a, 1'b0};"));
         let _ = fs::remove_dir_all(base);
     }
 

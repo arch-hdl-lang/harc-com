@@ -104,9 +104,13 @@ The HARC type checker ensures:
 - Read access works on any declared probe.
 - Write access works only on `probe force` probes; assigning to a
   read-only probe is a HARC-level error pointing at the decl site.
-- The HARC type matches the SV signal width at Verilator-compile time.
-  A mismatch produces a Verilator error referencing both the HARC
-  probe decl line and the SV signal.
+- The probe type must be explicit. During `harc sim`, the generated
+  bind stub is checked with Verilator width errors enabled. Either a
+  narrower or wider declaration fails elaboration, including for force
+  probes. Width warnings in the DUT sources remain suppressed. Probe builds
+  reject VLT policies that disable width checks, use broad lint waivers,
+  or include macros or other policy files. Use explicit non-width rules
+  in VLT waivers.
 
 ## 4. Lowering
 
