@@ -108,6 +108,9 @@ pub fn parse_source_named(
     source: &str,
 ) -> Result<SourceFile, CompileError> {
     let tokens = crate::lexer::tokenize(source).map_err(lex_error)?;
+    if let Some(token) = tokens.iter().find(|t| matches!(&t.kind, TokenKind::Ident(s) if s.starts_with(crate::component_namespace::PREFIX))) {
+        return Err(CompileError::general("identifier prefix __harc_pkg_ is reserved for package components", token.span));
+    }
     let source_id = SourceId(NEXT_SOURCE_ID.fetch_add(1, Ordering::Relaxed));
     let mut p = Parser::new_named(tokens, source, source_id, Arc::from(name.into()));
     p.parse_source_file()
@@ -1657,7 +1660,11 @@ impl Parser {
         let start = self.expect(TokenKind::Impl)?.span;
         let name = self.expect_ident()?;
         self.expect(TokenKind::For)?;
-        let tb_ty = self.expect_ident()?;
+        let tb_path = self.parse_dotted_path()?;
+        let tb_ty = Ident {
+            name: tb_path.segments.iter().map(|i| i.name.as_str()).collect::<Vec<_>>().join("."),
+            span: tb_path.span,
+        };
         let inner_doc = self.consume_inner_doc();
 
         // Body — same shape as `parse_test`. Bare statements +

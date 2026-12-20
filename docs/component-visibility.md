@@ -22,8 +22,8 @@ end agent Counter
 ```
 
 Only the implementation of the declaring component type may access a private
-member. This includes its explicit, unqualified `extend Counter` component
-extensions and access to private members of another `Counter` instance.
+member. This includes its explicit component extensions and access to private
+members of another instance of that same type.
 Visibility is checked for reads, writes, calls, reference paths and hook
 registrations. A test or testbench-bound test has no special access, even when
 it owns the instance. A reference handle and being in the same file or package
@@ -36,6 +36,17 @@ parameters, rather than treating them as shadows that the backend may ignore. An
 use `_tb` as a local name.
 
 The compiler checks access before testbench expansion and backend emission.
-Private declarations in package-contained components and qualified extensions
-are currently rejected because those component implementations are not lowered
-as such. No change to value copies or reference bindings is implied.
+Package components have distinct identities: `P.Counter` and `Q.Counter`
+are different types. Use a qualified type name or import it with `use P.Counter`.
+A top-level `extend P.Counter` is an associated implementation and may access
+that type's private members, even from another file. An extension of
+`Q.Counter` cannot access `P.Counter`'s private state. Hook registration
+follows the same rules as a method call. Being in the same package grants no
+access.
+
+Package-contained extensions are scoped aspects, activated with `apply`.
+Source checking uses the extended component's rights within the extension
+body only. Code generation for activated aspects that extend package
+components is not supported and reports an error. Direct associated extensions
+are supported by both code generators. Existing restrictions on reference
+fields still apply (the v1 backend does not support them).

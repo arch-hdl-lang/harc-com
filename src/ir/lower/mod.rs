@@ -2213,9 +2213,18 @@ fn lower_program_impl(
     file: &SourceFile,
     diagnostics: LowerDiagnosticRecorder,
 ) -> Result<TbProgram, LowerError> {
-    if let Err(error) = crate::component_privacy::validate(std::slice::from_ref(file)) {
+    let mut prepared = file.clone();
+    if let Err(error) = crate::component_namespace::normalize(std::slice::from_mut(&mut prepared)) {
         return Err(LowerError::Invalid(error.render(std::slice::from_ref(file))));
     }
+    if let Err(error) = crate::component_privacy::validate(std::slice::from_ref(&prepared)) {
+        return Err(LowerError::Invalid(error.render(std::slice::from_ref(&prepared))));
+    }
+    if let Err(error) = crate::component_namespace::check_component_aspects(&prepared) {
+        return Err(LowerError::Invalid(error.render(std::slice::from_ref(&prepared))));
+    }
+    crate::component_namespace::fold_associated(&mut prepared);
+    let file = &prepared;
     // Testbench desugaring turns fields into test-owned storage and does not
     // retain handle qualifiers. Reject unsupported qualifiers before that
     // transformation, rather than silently constructing an owned value.

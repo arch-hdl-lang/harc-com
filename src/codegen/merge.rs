@@ -37,11 +37,14 @@ pub fn merge_for_analysis(
 }
 
 fn merge_sources(
-    files: Vec<SourceFile>,
+    mut files: Vec<SourceFile>,
     pick: Option<&str>,
     require_test: bool,
     check_privacy: bool,
 ) -> Result<SourceFile, String> {
+    if let Err(error) = crate::component_namespace::normalize(&mut files) {
+        return Err(error.render(&files));
+    }
     if check_privacy {
         if let Err(error) = crate::component_privacy::validate(&files) {
             return Err(error.render(&files));

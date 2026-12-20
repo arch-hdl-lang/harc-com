@@ -1,0 +1,1206 @@
+//! Resolve component type identities before checking or lowering. Package
+//! components are emitted as ordinary, uniquely named components; source
+//! spans and source IDs remain attached to their original declarations.
+use crate::{ast::*, lexer::Span};
+use std::collections::{HashMap, HashSet};
+
+pub const PREFIX: &str = "__harc_pkg_";
+
+pub fn display_name(name: &str) -> String {
+    let Some(hex) = name.strip_prefix(PREFIX) else {
+        return name.into();
+    };
+    if hex.len() % 2 != 0 {
+        return name.into();
+    }
+    let bytes: Option<Vec<u8>> = hex
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|p| {
+            let s = std::str::from_utf8(p).ok()?;
+            u8::from_str_radix(s, 16).ok()
+        })
+        .collect();
+    bytes
+        .and_then(|b| String::from_utf8(b).ok())
+        .unwrap_or_else(|| name.into())
+}
+fn encode(name: &str) -> String {
+    use std::fmt::Write;
+    let mut out = PREFIX.to_owned();
+    for b in name.bytes() {
+        write!(&mut out, "{b:02x}").unwrap();
+    }
+    out
+}
+#[derive(Debug, Clone)]
+pub struct NamespaceError {
+    pub source: SourceId,
+    pub span: Span,
+    pub message: String,
+}
+impl NamespaceError {
+    pub fn render(&self, files: &[SourceFile]) -> String {
+        let loc = files
+            .iter()
+            .find_map(|f| f.source_for_id(self.source))
+            .map(|s| {
+                let b = &s.text.as_bytes()[..self.span.start_usize().min(s.text.len())];
+                let line = 1 + b.iter().filter(|&&x| x == b'\n').count();
+                let col = b
+                    .iter()
+                    .rposition(|&x| x == b'\n')
+                    .map_or(b.len() + 1, |i| b.len() - i);
+                format!("{}:{line}:{col}", s.name)
+            })
+            .unwrap_or_else(|| "<unknown source>".into());
+        format!("{loc}: {}", self.message)
+    }
+}
+fn component_name(item: &Item) -> Option<&Ident> {
+    match item {
+        Item::Agent(c) | Item::Env(c) | Item::Scoreboard(c) | Item::Sequencer(c) => Some(&c.name),
+        Item::Transactor(c) => Some(&c.name),
+        _ => None,
+    }
+}
+#[derive(Default)]
+struct Registry {
+    names: HashMap<String, String>,
+    members: HashMap<String, Vec<String>>,
+}
+impl Registry {
+    fn collect(
+        &mut self,
+        items: &[Item],
+        prefix: &str,
+        source: SourceId,
+    ) -> Result<(), NamespaceError> {
+        for item in items {
+            if let Item::Package(p) = item {
+                let path = if prefix.is_empty() {
+                    p.name.name.clone()
+                } else {
+                    format!("{prefix}.{}", p.name.name)
+                };
+                self.collect(&p.items, &path, source)?;
+            } else if let Some(name) = component_name(item) {
+                let path = if prefix.is_empty() {
+                    name.name.clone()
+                } else {
+                    format!("{prefix}.{}", name.name)
+                };
+                let id = if prefix.is_empty() {
+                    name.name.clone()
+                } else {
+                    encode(&path)
+                };
+                if self.names.insert(path.clone(), id.clone()).is_some() {
+                    return Err(NamespaceError {
+                        source,
+                        span: name.span,
+                        message: format!("duplicate component declaration `{path}`"),
+                    });
+                }
+                let items: &[ComponentItem] = match item {
+                    Item::Agent(c) | Item::Env(c) | Item::Scoreboard(c) | Item::Sequencer(c) => {
+                        &c.items
+                    }
+                    Item::Transactor(c) => &c.items,
+                    _ => unreachable!(),
+                };
+                let members = items
+                    .iter()
+                    .filter_map(|i| match i {
+                        ComponentItem::Field(f) => Some(f.name.name.clone()),
+                        ComponentItem::Hookable(m) => Some(m.name.name.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                self.members.insert(id, members);
+            }
+        }
+        Ok(())
+    }
+}
+struct Rewrite<'a> {
+    registry: &'a Registry,
+    package: String,
+    scopes: Vec<HashSet<String>>,
+    imports: HashMap<String, String>,
+    source: SourceId,
+    error: Option<NamespaceError>,
+}
+impl Rewrite<'_> {
+    fn resolve(&self, path: &str) -> Option<String> {
+        let mut package = self.package.as_str();
+        while !package.is_empty() {
+            if let Some(id) = self.registry.names.get(&format!("{package}.{path}")) {
+                return Some(id.clone());
+            }
+            package = package.rsplit_once('.').map_or("", |(p, _)| p);
+        }
+        if !path.contains('.') {
+            if let Some(full) = self.imports.get(path) {
+                if let Some(id) = self.registry.names.get(full) {
+                    return Some(id.clone());
+                }
+            }
+        }
+        self.registry.names.get(path).cloned()
+    }
+    fn declaration_id(&self, name: &str) -> String {
+        let path = if self.package.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{}.{name}", self.package)
+        };
+        self.registry
+            .names
+            .get(&path)
+            .cloned()
+            .unwrap_or_else(|| name.into())
+    }
+    fn import(&mut self, u: &UseDecl) {
+        let parts = &u.path.segments;
+        if let Some(last) = parts.last() {
+            self.imports.insert(
+                last.name.clone(),
+                parts
+                    .iter()
+                    .map(|i| i.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join("."),
+            );
+        }
+    }
+    fn shadowed(&self, name: &str) -> bool {
+        self.scopes.iter().rev().any(|s| s.contains(name))
+    }
+    fn bind(&mut self, name: &str) {
+        self.scopes.last_mut().unwrap().insert(name.into());
+    }
+    fn scope(&mut self) {
+        self.scopes.push(HashSet::new());
+    }
+    fn pop(&mut self) {
+        self.scopes.pop();
+    }
+    fn path(&mut self, p: &mut Path) {
+        let text = p
+            .segments
+            .iter()
+            .map(|i| i.name.as_str())
+            .collect::<Vec<_>>()
+            .join(".");
+        if let Some(id) = self.resolve(&text) {
+            let span = p.segments.last().map_or(p.span, |i| i.span);
+            p.segments = vec![Ident { name: id, span }];
+        }
+    }
+    fn ty(&mut self, t: &mut TypeExpr) {
+        match t {
+            TypeExpr::Named { name, generics, .. } => {
+                let path = name
+                    .segments
+                    .iter()
+                    .map(|i| i.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(".");
+                if name.segments.len() > 1
+                    && self.resolve(&path).is_none()
+                    && name.segments.last().is_some_and(|last| {
+                        self.registry
+                            .names
+                            .keys()
+                            .any(|n| n.rsplit('.').next() == Some(last.name.as_str()))
+                    })
+                    && self.error.is_none()
+                {
+                    self.error = Some(NamespaceError {
+                        source: self.source,
+                        span: name.span,
+                        message: format!("unknown qualified component type `{path}`"),
+                    });
+                }
+                self.path(name);
+                for a in generics {
+                    self.type_arg(a);
+                }
+            }
+            TypeExpr::Builtin { args, .. } => {
+                for a in args {
+                    self.type_arg(a);
+                }
+            }
+        }
+    }
+    fn type_arg(&mut self, a: &mut TypeArg) {
+        match a {
+            TypeArg::Type(t) => self.ty(t),
+            TypeArg::Expr(e) | TypeArg::Named { value: e, .. } => self.expr(e),
+        }
+    }
+    fn params(&mut self, ps: &mut [Param]) {
+        for p in ps {
+            if let Some(t) = &mut p.ty {
+                self.ty(t);
+            }
+            if let Some(e) = &mut p.default {
+                self.expr(e);
+            }
+            self.bind(&p.name.name);
+        }
+    }
+    fn expr_path(e: &Expr) -> Option<Vec<Ident>> {
+        match &*e.kind {
+            ExprKind::Ident(i) => Some(vec![i.clone()]),
+            ExprKind::Field { target, name } => {
+                let mut p = Self::expr_path(target)?;
+                p.push(name.clone());
+                Some(p)
+            }
+            _ => None,
+        }
+    }
+    fn expr(&mut self, e: &mut Expr) {
+        // Rewrite the longest component type prefix of a static path, but
+        // never a path rooted in a local or component member.
+        if let Some(parts) = Self::expr_path(e) {
+            if !self.shadowed(&parts[0].name) {
+                for n in (1..=parts.len()).rev() {
+                    let path = parts[..n]
+                        .iter()
+                        .map(|i| i.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(".");
+                    if let Some(id) = self.resolve(&path) {
+                        if id == path {
+                            break;
+                        }
+                        let mut new = Expr::new(
+                            ExprKind::Ident(Ident {
+                                name: id,
+                                span: parts[n - 1].span,
+                            }),
+                            e.span,
+                        );
+                        for part in &parts[n..] {
+                            new = Expr::new(
+                                ExprKind::Field {
+                                    target: new,
+                                    name: part.clone(),
+                                },
+                                e.span,
+                            );
+                        }
+                        *e = new;
+                        return;
+                    }
+                }
+            }
+        }
+        match e.kind.as_mut() {
+            ExprKind::Field { target, .. }
+            | ExprKind::Paren(target)
+            | ExprKind::Ref(target)
+            | ExprKind::Unary { expr: target, .. }
+            | ExprKind::NamedArg { value: target, .. } => self.expr(target),
+            ExprKind::Cast { expr, ty } => {
+                self.expr(expr);
+                self.ty(ty);
+            }
+            ExprKind::Index { target, index } => {
+                self.expr(target);
+                self.expr(index);
+            }
+            ExprKind::BitSlice { target, hi, lo } => {
+                self.expr(target);
+                self.expr(hi);
+                self.expr(lo);
+            }
+            ExprKind::Call { callee, args } => {
+                self.expr(callee);
+                for a in args {
+                    match a {
+                        CallArg::Expr(e) | CallArg::Named { value: e, .. } => self.expr(e),
+                    }
+                }
+            }
+            ExprKind::ForkCall { call } => self.expr(call),
+            ExprKind::Send {
+                target: lhs,
+                value: rhs,
+            }
+            | ExprKind::Binary { lhs, rhs, .. }
+            | ExprKind::Membership {
+                expr: lhs,
+                set: rhs,
+            } => {
+                self.expr(lhs);
+                self.expr(rhs);
+            }
+            ExprKind::CoverArrow { lhs, rhs, count } => {
+                self.expr(lhs);
+                self.expr(rhs);
+                if let Some(c) = count {
+                    self.count(c);
+                }
+            }
+            ExprKind::HashHash { count, expr } | ExprKind::SeqRepeat { count, expr } => {
+                self.count(count);
+                self.expr(expr);
+            }
+            ExprKind::Ternary {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                self.expr(cond);
+                self.expr(then_branch);
+                self.expr(else_branch);
+            }
+            ExprKind::RangeLit { lo, hi } => {
+                if let Some(e) = lo {
+                    self.expr(e);
+                }
+                if let Some(e) = hi {
+                    self.expr(e);
+                }
+            }
+            ExprKind::SetLit(es)
+            | ExprKind::SystemCall { args: es, .. }
+            | ExprKind::SolveOrder { args: es } => {
+                for e in es {
+                    self.expr(e);
+                }
+            }
+            ExprKind::DistLit(es) => {
+                for x in es {
+                    self.expr(&mut x.value);
+                    self.expr(&mut x.weight);
+                }
+            }
+            ExprKind::Randomize {
+                target, with_body, ..
+            } => {
+                self.expr(target);
+                for e in with_body {
+                    self.expr(e);
+                }
+            }
+            ExprKind::SoftConstraint(c) => {
+                self.expr(&mut c.expr);
+                if let Some(e) = &mut c.weight {
+                    self.expr(e);
+                }
+            }
+            ExprKind::DistDirective { target, entries } => {
+                self.expr(target);
+                for x in entries {
+                    self.expr(&mut x.value);
+                    self.expr(&mut x.weight);
+                }
+            }
+            ExprKind::ForEachConstraint { var, iter, body } => {
+                self.expr(iter);
+                self.scope();
+                self.bind(&var.name);
+                for e in body {
+                    self.expr(e);
+                }
+                self.pop();
+            }
+            ExprKind::StructLit { ty, fields } => {
+                self.ty(ty);
+                for f in fields {
+                    self.expr(&mut f.value);
+                }
+            }
+            ExprKind::String(s) if s.contains("${") => {
+                // Interpolation is parsed by the backends. Normalize its
+                // expression as well, retaining the enclosing literal span.
+                let mut result = String::new();
+                let mut rest = s.as_str();
+                while let Some((before, tail)) = rest.split_once("${") {
+                    let Some((capture, after)) = tail.split_once('}') else {
+                        break;
+                    };
+                    let (expr, fmt) = capture
+                        .rsplit_once(':')
+                        .map_or((capture, None), |(a, b)| (a, Some(b)));
+                    result.push_str(before);
+                    result.push_str("${");
+                    if let Ok(mut parsed) = crate::parser::parse_expr_fragment_complete(expr.trim())
+                    {
+                        self.expr(&mut parsed);
+                        crate::pretty::print_expr(&mut result, &parsed);
+                    } else {
+                        result.push_str(expr);
+                    }
+                    if let Some(fmt) = fmt {
+                        result.push(':');
+                        result.push_str(fmt);
+                    }
+                    result.push('}');
+                    rest = after;
+                }
+                result.push_str(rest);
+                *s = result;
+            }
+            ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::Time(_)
+            | ExprKind::String(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Ident(_)
+            | ExprKind::ImplicitSelf => {}
+        }
+    }
+    fn count(&mut self, c: &mut HashCount) {
+        match c {
+            HashCount::Const(e) => self.expr(e),
+            HashCount::Range { lo, hi } => {
+                self.expr(lo);
+                self.expr(hi);
+            }
+        }
+    }
+    fn block(&mut self, b: &mut Block) {
+        self.scope();
+        for s in &mut b.stmts {
+            self.stmt(s);
+        }
+        self.pop();
+    }
+    fn args(&mut self, args: &mut [CallArg]) {
+        for a in args {
+            match a {
+                CallArg::Expr(e) | CallArg::Named { value: e, .. } => self.expr(e),
+            }
+        }
+    }
+    fn let_stmt(&mut self, l: &mut LetStmt) {
+        if let Some(t) = &mut l.ty {
+            self.ty(t);
+        }
+        if let Some(e) = &mut l.value {
+            self.expr(e);
+        }
+        for p in &mut l.probes {
+            self.ty(&mut p.ty);
+        }
+        self.bind(&l.name.name);
+    }
+    fn handler(&mut self, h: &mut OnHandler) {
+        if let ExprKind::Call { callee, args } = h.event.kind.as_mut() {
+            self.expr(callee);
+            self.scope();
+            for a in args {
+                match a {
+                    CallArg::Expr(e) if matches!(&*e.kind, ExprKind::Ident(_)) => {
+                        if let ExprKind::Ident(i) = &*e.kind {
+                            self.bind(&i.name);
+                        }
+                    }
+                    CallArg::Expr(e) | CallArg::Named { value: e, .. } => self.expr(e),
+                }
+            }
+        } else {
+            self.expr(&mut h.event);
+            self.scope();
+        }
+        self.block(&mut h.body);
+        self.pop();
+    }
+    fn stmt(&mut self, s: &mut Stmt) {
+        match &mut s.kind {
+            StmtKind::Let(l) => self.let_stmt(l),
+            StmtKind::Assign { target, value } | StmtKind::Send { target, value } => {
+                self.expr(target);
+                self.expr(value);
+            }
+            StmtKind::For(f) => {
+                self.expr(&mut f.iter);
+                self.scope();
+                self.bind(&f.var.name);
+                self.block(&mut f.body);
+                self.pop();
+            }
+            StmtKind::Repeat(r) => {
+                self.expr(&mut r.count);
+                self.block(&mut r.body);
+            }
+            StmtKind::Loop(b) => self.block(b),
+            StmtKind::While { cond, body, .. } => {
+                self.expr(cond);
+                self.block(body);
+            }
+            StmtKind::If(i) => {
+                self.expr(&mut i.cond);
+                self.block(&mut i.then_block);
+                for (e, b) in &mut i.elsifs {
+                    self.expr(e);
+                    self.block(b);
+                }
+                if let Some(b) = &mut i.else_block {
+                    self.block(b);
+                }
+            }
+            StmtKind::Fork(f) => {
+                for b in &mut f.branches {
+                    self.block(b);
+                }
+            }
+            StmtKind::Parallel(bs) | StmtKind::Schedule(bs) => {
+                for b in bs {
+                    self.block(b);
+                }
+            }
+            StmtKind::Select(xs) => {
+                for x in xs {
+                    self.expr(&mut x.event);
+                    self.block(&mut x.action);
+                }
+            }
+            StmtKind::On(h) => self.handler(h),
+            StmtKind::Emit { name, args, .. } => {
+                self.expr_path_rewrite(name);
+                self.args(args);
+            }
+            StmtKind::Yield(e)
+            | StmtKind::Release(e)
+            | StmtKind::Expr(e)
+            | StmtKind::Fail { msg: e, .. }
+            | StmtKind::Wait { duration: e, .. } => self.expr(e),
+            StmtKind::Return(e) => {
+                if let Some(e) = e {
+                    self.expr(e);
+                }
+            }
+            StmtKind::Assert(v) | StmtKind::Assume(v) | StmtKind::Cover(v) => {
+                if let Some(e) = &mut v.expr {
+                    self.expr(e);
+                }
+                if let Some(e) = &mut v.else_fail {
+                    self.expr(e);
+                }
+            }
+            StmtKind::Randomize {
+                target, with_body, ..
+            } => {
+                self.expr(target);
+                for e in with_body {
+                    self.expr(e);
+                }
+            }
+            StmtKind::Log { args, .. } | StmtKind::LogF { args, .. } => self.args(args),
+            StmtKind::After { duration, body, .. } => {
+                self.expr(duration);
+                self.block(body);
+            }
+            StmtKind::WaitUntil {
+                conditions,
+                timeout,
+                ..
+            } => {
+                for e in conditions {
+                    self.expr(e);
+                }
+                if let Some(t) = timeout {
+                    self.expr(&mut t.cycles);
+                    if let Some(e) = &mut t.message {
+                        self.expr(e);
+                    }
+                }
+            }
+            StmtKind::Break { .. }
+            | StmtKind::Continue { .. }
+            | StmtKind::JoinAll { .. }
+            | StmtKind::Apply(_) => {}
+        }
+    }
+    fn expr_path_rewrite(&mut self, path: &mut Path) {
+        if path.segments.is_empty() {
+            return;
+        }
+        let mut e = Expr::new(ExprKind::Ident(path.segments[0].clone()), path.span);
+        for n in &path.segments[1..] {
+            e = Expr::new(
+                ExprKind::Field {
+                    target: e,
+                    name: n.clone(),
+                },
+                path.span,
+            );
+        }
+        self.expr(&mut e);
+        if let Some(p) = Self::expr_path(&e) {
+            path.segments = p;
+        }
+    }
+    fn members_scope(&mut self, id: &str) {
+        self.scope();
+        if let Some(ms) = self.registry.members.get(id) {
+            self.scopes.last_mut().unwrap().extend(ms.iter().cloned());
+        }
+    }
+    fn component_items(&mut self, items: &mut [ComponentItem]) {
+        for item in items {
+            match item {
+                ComponentItem::Field(f) => {
+                    self.ty(&mut f.ty);
+                    if let Some(t) = &mut f.bound_to {
+                        self.ty(t);
+                    }
+                    if let Some(e) = &mut f.default {
+                        self.expr(e);
+                    }
+                    for p in &mut f.probes {
+                        self.ty(&mut p.ty);
+                    }
+                }
+                ComponentItem::Hookable(m) => {
+                    self.scope();
+                    self.params(&mut m.params);
+                    if let Some(t) = &mut m.return_ty {
+                        self.ty(t);
+                    }
+                    self.block(&mut m.body);
+                    self.pop();
+                }
+                ComponentItem::OnHandler(h) => self.handler(h),
+                ComponentItem::TargetTlmThread(t) => {
+                    self.scope();
+                    self.params(&mut t.params);
+                    self.block(&mut t.body);
+                    self.pop();
+                }
+                ComponentItem::Connect(c) => {
+                    for e in &mut c.edges {
+                        self.expr(&mut e.from);
+                        self.expr(&mut e.to);
+                    }
+                }
+                ComponentItem::Lifecycle(_, b) => self.block(b),
+                ComponentItem::Watchdog(w) => {
+                    if let Some(e) = &mut w.period {
+                        self.expr(e);
+                    }
+                    if let Some(e) = &mut w.max_idle {
+                        self.expr(e);
+                    }
+                    self.block(&mut w.body);
+                }
+                ComponentItem::Apply(_) => {}
+            }
+        }
+    }
+    fn test_items(&mut self, items: &mut [TestItem]) {
+        for item in items {
+            match item {
+                TestItem::Let(l) => self.let_stmt(l),
+                TestItem::Stmt(s) => self.stmt(s),
+                TestItem::Scope(s) => {
+                    for b in [&mut s.setup, &mut s.run, &mut s.check, &mut s.teardown]
+                        .into_iter()
+                        .flatten()
+                    {
+                        self.block(b);
+                    }
+                }
+                TestItem::Clock(c) => self.expr(&mut c.period),
+                TestItem::Phase(_, b) => self.block(b),
+                TestItem::Apply(_) | TestItem::Use(_) => {}
+            }
+        }
+    }
+    fn txn(&mut self, items: &mut [TxnBodyItem]) {
+        for i in items {
+            match i {
+                TxnBodyItem::Field(f) => {
+                    self.ty(&mut f.ty);
+                    if let Some(e) = &mut f.default {
+                        self.expr(e);
+                    }
+                    for a in &mut f.attrs {
+                        for arg in &mut a.args {
+                            match arg {
+                                AttrArg::Expr(e) => self.expr(e),
+                                AttrArg::Dist(xs) => {
+                                    for x in xs {
+                                        self.expr(&mut x.value);
+                                        self.expr(&mut x.weight);
+                                    }
+                                }
+                                AttrArg::WithinScope(_) => {}
+                            }
+                        }
+                    }
+                }
+                TxnBodyItem::Keep(k) => self.expr(&mut k.expr),
+                TxnBodyItem::When(w) => {
+                    self.expr(&mut w.discriminant);
+                    self.txn(&mut w.items);
+                }
+            }
+        }
+    }
+    fn items(&mut self, items: &mut Vec<Item>, flattened: &mut Vec<Item>) {
+        let mut kept = Vec::new();
+        for mut item in std::mem::take(items) {
+            match &mut item {
+                Item::Package(p) => {
+                    let old_imports = self.imports.clone();
+                    for i in &p.items {
+                        if let Item::Use(u) = i {
+                            self.import(u);
+                        }
+                    }
+                    let old = self.package.clone();
+                    self.package = if old.is_empty() {
+                        p.name.name.clone()
+                    } else {
+                        format!("{old}.{}", p.name.name)
+                    };
+                    self.items(&mut p.items, flattened);
+                    self.package = old;
+                    self.imports = old_imports;
+                }
+                Item::Agent(c) | Item::Env(c) | Item::Scoreboard(c) | Item::Sequencer(c) => {
+                    let id = self.declaration_id(&c.name.name);
+                    self.members_scope(&id);
+                    self.scope();
+                    self.params(&mut c.params);
+                    if let Some(t) = &mut c.bound_to {
+                        self.ty(t);
+                    }
+                    self.component_items(&mut c.items);
+                    self.pop();
+                    self.pop();
+                    if !self.package.is_empty() {
+                        c.name.name = id;
+                        flattened.push(item);
+                        continue;
+                    }
+                }
+                Item::Transactor(c) => {
+                    let id = self.declaration_id(&c.name.name);
+                    self.members_scope(&id);
+                    self.scope();
+                    self.params(&mut c.params);
+                    if let Some(t) = &mut c.bound_to {
+                        self.ty(t);
+                    }
+                    self.component_items(&mut c.items);
+                    if let Some(xs) = &mut c.when_active {
+                        self.component_items(xs);
+                    }
+                    self.pop();
+                    self.pop();
+                    if !self.package.is_empty() {
+                        c.name.name = id;
+                        flattened.push(item);
+                        continue;
+                    }
+                }
+                Item::Extend(e) => {
+                    let text = e
+                        .target
+                        .segments
+                        .iter()
+                        .map(|i| i.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(".");
+                    let id = self.resolve(&text);
+                    if let Some(id) = &id {
+                        self.path(&mut e.target);
+                        self.members_scope(id);
+                    } else {
+                        self.scope();
+                    }
+                    match &mut e.body {
+                        ExtendBody::Component(xs) => self.component_items(xs),
+                        ExtendBody::Test(xs) => self.test_items(xs),
+                        ExtendBody::TxnLike(xs) => self.txn(xs),
+                    }
+                    self.pop();
+                }
+                Item::Test(t) => {
+                    if let Some(tb) = &mut t.for_testbench {
+                        if let Some(id) = self.resolve(&tb.name) {
+                            tb.name = id;
+                        }
+                    }
+                    let id = t
+                        .for_testbench
+                        .as_ref()
+                        .map(|t| t.name.clone())
+                        .unwrap_or_default();
+                    self.members_scope(&id);
+                    self.scope();
+                    self.params(&mut t.params);
+                    let old_imports = self.imports.clone();
+                    for i in &t.items {
+                        if let TestItem::Use(u) = i {
+                            self.import(u);
+                        }
+                    }
+                    self.test_items(&mut t.items);
+                    self.imports = old_imports;
+                    self.pop();
+                    self.pop();
+                }
+                Item::Function(f) => {
+                    self.scope();
+                    self.params(&mut f.params);
+                    if let Some(t) = &mut f.return_ty {
+                        self.ty(t);
+                    }
+                    self.block(&mut f.body);
+                    self.pop();
+                }
+                Item::ExternFn(f) => {
+                    self.scope();
+                    self.params(&mut f.params);
+                    if let Some(t) = &mut f.return_ty {
+                        self.ty(t);
+                    }
+                    self.pop();
+                }
+                Item::Tseq(f) => {
+                    self.scope();
+                    self.params(&mut f.params);
+                    if let Some(t) = &mut f.return_ty {
+                        self.ty(t);
+                    }
+                    self.block(&mut f.body);
+                    self.pop();
+                }
+                Item::Const(c) => {
+                    if let Some(t) = &mut c.ty {
+                        self.ty(t);
+                    }
+                    self.expr(&mut c.value);
+                }
+                Item::Struct(s) => {
+                    for f in &mut s.fields {
+                        self.ty(&mut f.ty);
+                        if let Some(e) = &mut f.default {
+                            self.expr(e);
+                        }
+                    }
+                    self.txn(&mut s.body);
+                }
+                Item::Transaction(t) => {
+                    self.scope();
+                    self.params(&mut t.params);
+                    self.txn(&mut t.body);
+                    self.pop();
+                }
+                Item::Relation(r) => {
+                    self.scope();
+                    self.params(&mut r.params);
+                    match &mut r.body {
+                        RelationBody::Block(es) => {
+                            for e in es {
+                                self.expr(e);
+                            }
+                        }
+                        RelationBody::Alias(e) => self.expr(e),
+                    }
+                    self.pop();
+                }
+                Item::Property(p) => {
+                    self.scope();
+                    self.params(&mut p.params);
+                    self.expr(&mut p.body);
+                    self.pop();
+                }
+                Item::Pseq(p) => {
+                    self.scope();
+                    self.params(&mut p.params);
+                    self.expr(&mut p.body);
+                    self.pop();
+                }
+                Item::CoverSequence(c) => self.expr(&mut c.pattern),
+                Item::Covergroup(c) => {
+                    if let Some(t) = &mut c.trigger {
+                        match t {
+                            CoverTrigger::Clock(e) | CoverTrigger::Hook { call: e, .. } => {
+                                self.expr(e)
+                            }
+                        }
+                    }
+                    for i in &mut c.items {
+                        if let CoverItem::Point(p) = i {
+                            self.expr(&mut p.target);
+                            for b in &mut p.bins {
+                                self.expr(&mut b.spec);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            kept.push(item);
+        }
+        *items = kept;
+    }
+}
+fn has_packaged_components(items: &[Item], in_package: bool) -> bool {
+    items.iter().any(|i| match i {
+        Item::Package(p) => has_packaged_components(&p.items, true),
+        _ => in_package && component_name(i).is_some(),
+    })
+}
+/// Resolve package component identities across all input files before any
+/// checker or backend sees them. Calling this again on the result is a no-op.
+pub fn normalize(files: &mut [SourceFile]) -> Result<(), NamespaceError> {
+    if !files
+        .iter()
+        .any(|f| has_packaged_components(&f.items, false))
+    {
+        return Ok(());
+    }
+    let mut registry = Registry::default();
+    for f in files.iter() {
+        for (i, item) in f.items.iter().enumerate() {
+            registry.collect(std::slice::from_ref(item), "", f.item_source(i))?;
+        }
+    }
+    for f in files {
+        let mut items = Vec::new();
+        let mut sources = Vec::new();
+        let mut imports = HashMap::new();
+        for item in &f.items {
+            if let Item::Use(u) = item {
+                if let Some(last) = u.path.segments.last() {
+                    imports.insert(
+                        last.name.clone(),
+                        u.path
+                            .segments
+                            .iter()
+                            .map(|i| i.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join("."),
+                    );
+                }
+            }
+        }
+        for (item, source) in std::mem::take(&mut f.items)
+            .into_iter()
+            .zip(std::mem::take(&mut f.item_sources))
+        {
+            let mut group = vec![item];
+            let mut flattened = Vec::new();
+            let mut rw = Rewrite {
+                registry: &registry,
+                package: String::new(),
+                scopes: vec![HashSet::new()],
+                imports: imports.clone(),
+                source,
+                error: None,
+            };
+            rw.items(&mut group, &mut flattened);
+            if let Some(error) = rw.error {
+                return Err(error);
+            }
+            items.extend(group.iter().cloned());
+            sources.extend(std::iter::repeat_n(source, group.len()));
+            sources.extend(std::iter::repeat_n(source, flattened.len()));
+            items.extend(flattened);
+        }
+        f.items = items;
+        f.item_sources = sources;
+    }
+    Ok(())
+}
+
+/// Prepare a single merged file for backends. Direct extensions of package
+/// components are associated implementations; package-contained extensions
+/// remain aspects and are never folded into the global component.
+pub fn fold_associated(file: &mut SourceFile) {
+    let mut extensions = Vec::new();
+    let mut kept = Vec::new();
+    let mut sources = Vec::new();
+    for (item, source) in std::mem::take(&mut file.items)
+        .into_iter()
+        .zip(std::mem::take(&mut file.item_sources))
+    {
+        match item {
+            Item::Extend(e)
+                if e.target.segments.len() == 1
+                    && e.target.segments[0].name.starts_with(PREFIX) =>
+            {
+                let name = e.target.segments[0].name.clone();
+                match e.body {
+                    ExtendBody::Component(xs) => extensions.push((name, xs)),
+                    ExtendBody::Test(xs)
+                        if xs.iter().all(|x| {
+                            matches!(
+                                x,
+                                TestItem::Stmt(Stmt {
+                                    kind: StmtKind::On(_),
+                                    ..
+                                })
+                            )
+                        }) =>
+                    {
+                        let xs = xs
+                            .into_iter()
+                            .map(|x| match x {
+                                TestItem::Stmt(Stmt {
+                                    kind: StmtKind::On(h),
+                                    ..
+                                }) => ComponentItem::OnHandler(h),
+                                _ => unreachable!(),
+                            })
+                            .collect();
+                        extensions.push((name, xs));
+                    }
+                    body => {
+                        kept.push(Item::Extend(ExtendDecl { body, ..e }));
+                        sources.push(source);
+                    }
+                }
+            }
+            item => {
+                kept.push(item);
+                sources.push(source);
+            }
+        }
+    }
+    for (name, xs) in extensions {
+        for item in &mut kept {
+            match item {
+                Item::Agent(c) | Item::Env(c) | Item::Scoreboard(c) | Item::Sequencer(c)
+                    if c.name.name == name =>
+                {
+                    c.items.extend(xs);
+                    break;
+                }
+                Item::Transactor(c) if c.name.name == name => {
+                    c.items.extend(xs);
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    file.items = kept;
+    file.item_sources = sources;
+}
+
+/// The backends do not implement scoped aspect activation. Reject activation
+/// of package component extensions rather than silently dropping their members.
+pub fn check_component_aspects(file: &SourceFile) -> Result<(), NamespaceError> {
+    fn packages(items: &[Item], prefix: &str, out: &mut HashMap<String, Vec<Item>>) {
+        for item in items {
+            if let Item::Package(p) = item {
+                let name = if prefix.is_empty() {
+                    p.name.name.clone()
+                } else {
+                    format!("{prefix}.{}", p.name.name)
+                };
+                packages(&p.items, &name, out);
+                out.entry(name).or_default().extend(p.items.iter().cloned());
+            }
+        }
+    }
+    fn affected(
+        name: &str,
+        packages: &HashMap<String, Vec<Item>>,
+        seen: &mut HashSet<String>,
+    ) -> bool {
+        if !seen.insert(name.into()) {
+            return false;
+        }
+        let Some(p) = packages.get(name) else {
+            return false;
+        };
+        p.iter().any(|i| match i {
+            Item::Extend(e) => e
+                .target
+                .segments
+                .first()
+                .is_some_and(|s| s.name.starts_with(PREFIX)),
+            Item::Apply(a) => affected(
+                &a.path
+                    .segments
+                    .iter()
+                    .map(|s| s.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join("."),
+                packages,
+                seen,
+            ),
+            _ => false,
+        })
+    }
+    fn check(
+        a: &ApplyDecl,
+        source: SourceId,
+        packages: &HashMap<String, Vec<Item>>,
+    ) -> Result<(), NamespaceError> {
+        let name = a
+            .path
+            .segments
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>()
+            .join(".");
+        if affected(&name, packages, &mut HashSet::new()) {
+            return Err(NamespaceError { source, span: a.span, message: format!("applying package component extensions from `{name}` is not supported by code generation") });
+        }
+        Ok(())
+    }
+    let mut pkgs = HashMap::new();
+    packages(&file.items, "", &mut pkgs);
+    for (i, item) in file.items.iter().enumerate() {
+        let source = file.item_source(i);
+        match item {
+            Item::Apply(a) => check(a, source, &pkgs)?,
+            Item::Test(t) => {
+                for (j, x) in t.items.iter().enumerate() {
+                    if let TestItem::Apply(a) = x {
+                        check(a, t.item_source(j), &pkgs)?;
+                    }
+                }
+            }
+            Item::Agent(c) | Item::Env(c) | Item::Scoreboard(c) | Item::Sequencer(c) => {
+                for x in &c.items {
+                    if let ComponentItem::Apply(a) = x {
+                        check(a, source, &pkgs)?;
+                    }
+                }
+            }
+            Item::Transactor(c) => {
+                for x in c.items.iter().chain(c.when_active.iter().flatten()) {
+                    if let ComponentItem::Apply(a) = x {
+                        check(a, source, &pkgs)?;
+                    }
+                }
+            }
+            Item::Extend(e) => match &e.body {
+                ExtendBody::Component(xs) => {
+                    for x in xs {
+                        if let ComponentItem::Apply(a) = x {
+                            check(a, source, &pkgs)?;
+                        }
+                    }
+                }
+                ExtendBody::Test(xs) => {
+                    for x in xs {
+                        if let TestItem::Apply(a) = x {
+                            check(a, source, &pkgs)?;
+                        }
+                    }
+                }
+                ExtendBody::TxnLike(_) => {}
+            },
+            _ => {}
+        }
+    }
+    Ok(())
+}
