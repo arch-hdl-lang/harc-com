@@ -313,12 +313,12 @@ end test SolverPathTest"#,
     for statement in [
         "HarcZ3ContextLease _harc_ctx_lease(",
         "auto& _ctx = _harc_ctx_lease.context();",
-        "z3::solver _s(_ctx);",
+        "auto& _s = _harc_ctx_lease.solver();",
     ] {
         assert_eq!(
             cpp.matches(statement).count(),
             3,
-            "keep, with-body, and relation calls must each lease a context and create a fresh solver ({statement}):\n{cpp}"
+            "keep, with-body, and relation calls must each lease a context and lease a persistent solver ({statement}):\n{cpp}"
         );
     }
     assert!(

@@ -677,6 +677,28 @@ impl Emitter {
         )
         .ok();
 
+        // Complex shapes keep all assertions call-local. Scalar field domains
+        // and proven capture-free constraints can become the persistent base.
+        let static_leaf = |expr: &Expr| match &*expr.kind {
+            ExprKind::Ident(id) => field_info.contains_key(&id.name)
+                || self.consts.contains_key(&id.name)
+                || self.enum_variants.contains_key(&id.name),
+            ExprKind::Field { .. } => expr_field_path(expr, target_root)
+                .is_some_and(|field| field_info.contains_key(&field)),
+            _ => false,
+        };
+        let reusable_base = fields.iter().all(|f| {
+            !f.non_random && f.list.is_none() && f.when_guard.is_none() && f.width > 0
+                && field_attr_range(f).is_none_or(|(lo, hi)| {
+                    crate::codegen::solver_preferences::solver_static_expr(lo, &static_leaf)
+                        && crate::codegen::solver_preferences::solver_static_expr(hi, &static_leaf)
+                })
+        });
+        let static_hard: Vec<bool> = hard_constraints.iter().map(|c| {
+            reusable_base && guarded_constraint_guard(c).is_none()
+                && crate::codegen::solver_preferences::solver_static_expr(c, &static_leaf)
+        }).collect();
+
         // Context + solver. We use `z3::solver` (not `optimize`) so UNSAT
         // is reported faithfully — `optimize` can return a "best partial"
         // model when soft+hard constraints conflict, hiding real UNSAT.
@@ -693,7 +715,7 @@ impl Emitter {
         self.pad(depth + 1);
         writeln!(self.out, "auto& _ctx = _harc_ctx_lease.context();").ok();
         self.pad(depth + 1);
-        writeln!(self.out, "z3::solver _s(_ctx);").ok();
+        writeln!(self.out, "auto& _s = _harc_ctx_lease.solver();").ok();
         self.pad(depth + 1);
         writeln!(self.out, "z3::params _p(_ctx);").ok();
         self.pad(depth + 1);
@@ -704,6 +726,11 @@ impl Emitter {
         .ok();
         self.pad(depth + 1);
         writeln!(self.out, "_s.set(_p);").ok();
+
+        if !reusable_base {
+            self.pad(depth + 1);
+            writeln!(self.out, "HarcZ3SolverCall _harc_solver_call(_harc_ctx_lease);").ok();
+        }
 
         // All Z3 vars in this solve use one common bit-vector width so
         // binops with literals and across fields don't trip Z3's sort
@@ -842,6 +869,10 @@ impl Emitter {
                 c_name, c_name, solver_width
             )
             .ok();
+            if reusable_base {
+                self.pad(depth + 1);
+                writeln!(self.out, "if (_harc_ctx_lease.initializing()) {{").ok();
+            }
             if let Some(n) = f.enum_variants {
                 self.pad(depth + 1);
                 writeln!(
@@ -933,6 +964,10 @@ impl Emitter {
                     depth + 1,
                 );
             }
+            if reusable_base {
+                self.pad(depth + 1);
+                writeln!(self.out, "}}").ok();
+            }
         }
 
         let (guarded_branch_constraints, base_hard_constraints): (Vec<&Expr>, Vec<&Expr>) =
@@ -941,9 +976,35 @@ impl Emitter {
                 .copied()
                 .partition(|c| guarded_constraint_guard(c).is_some());
 
-        // Translated base constraints. Guarded `when` branch constraints
-        // are added after a discriminator-only solve below.
+        let mut dynamic_base = Vec::new();
         for c in &base_hard_constraints {
+            let is_static = hard_constraints.iter().zip(&static_hard)
+                .any(|(candidate, is_static)| std::ptr::eq(*candidate, *c) && *is_static);
+            if !is_static {
+                dynamic_base.push(*c);
+                continue;
+            }
+            self.pad(depth + 1);
+            writeln!(self.out, "if (_harc_ctx_lease.initializing()) {{").ok();
+            self.pad(depth + 1);
+            write!(self.out, "_s.add(").ok();
+            self.emit_constraint_expr_with_list_bounds(
+                c,
+                &field_info,
+                solver_width,
+                target_root,
+                blocking,
+                &list_unroll_bounds,
+            );
+            writeln!(self.out, ");").ok();
+            self.pad(depth + 1);
+            writeln!(self.out, "}}").ok();
+        }
+        if reusable_base {
+            self.pad(depth + 1);
+            writeln!(self.out, "HarcZ3SolverCall _harc_solver_call(_harc_ctx_lease);").ok();
+        }
+        for c in &dynamic_base {
             if let ExprKind::ForEachConstraint { var, iter, body } = &*c.kind {
                 self.emit_foreach_constraint_clauses(
                     ty,

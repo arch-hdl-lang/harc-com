@@ -63,19 +63,23 @@ std::vector<int> run(bool interleave) {
     for (int i = 0; i < 100; ++i) {
         if (interleave) {
             HarcZ3ContextLease other(unrelated);
-            z3::solver noise(other.context());
+            auto& noise = other.solver();
+            HarcZ3SolverCall call(other);
             noise.add(other.context().int_const("noise") == i);
             assert(noise.check() == z3::sat);
         }
         HarcZ3ContextLease lease(cache);
         auto& c = lease.context();
-        z3::solver s(c);
+        auto& s = lease.solver();
         z3::params p(c);
         p.set("random_seed", unsigned(i + 7));
         s.set(p);
         auto x = c.bv_const("a", 64), y = c.bv_const("b", 64);
-        s.add(z3::ule(x, c.bv_val(15, 64)) && z3::ule(y, c.bv_val(15, 64)) &&
-              x + y == 15 && z3::ule(x, c.bv_val(i % 16, 64)));
+        if (lease.initializing()) {
+            s.add(z3::ule(x, c.bv_val(15, 64)) && z3::ule(y, c.bv_val(15, 64)) && x + y == 15);
+        }
+        HarcZ3SolverCall call(lease);
+        s.add(z3::ule(x, c.bv_val(i % 16, 64)));
         z3::expr_vector prefs(c);
         prefs.push_back(x == c.bv_val(harc_rt::random::harc_prefer_range_u64(i + 7, 0, 0, 15), 64));
         prefs.push_back(y == c.bv_val(harc_rt::random::harc_prefer_range_u64(i + 7, 1, 0, 15), 64));
@@ -85,11 +89,59 @@ std::vector<int> run(bool interleave) {
     }
     return out;
 }
+void persistent() {
+    HarcZ3ContextCache cache;
+    // An exception before initialization commits discards the partial base.
+    try {
+        HarcZ3ContextLease lease(cache);
+        lease.solver().add(lease.context().bool_val(false));
+        throw std::runtime_error("partial initialization");
+    } catch (const std::runtime_error&) {}
+    z3::solver* original = nullptr;
+    int initializations = 0;
+    for (int value = 0; value < 200; ++value) {
+        try {
+            HarcZ3ContextLease lease(cache);
+            auto& c = lease.context();
+            auto& s = lease.solver();
+            if (!original) original = &s;
+            assert(original == &s);
+            assert(Z3_solver_get_num_scopes(c, s) == 0);
+            auto x = c.int_const("x");
+            if (lease.initializing()) {
+                ++initializations;
+                s.add(x >= 0 && x < 200);
+            }
+            HarcZ3SolverCall call(lease);
+            s.add(x == value);
+            assert(s.check() == z3::sat);
+            assert(s.get_model().eval(x).get_numeral_int() == value);
+            {
+                HarcZ3ContextLease nested(cache);
+                auto& other = nested.solver();
+                assert(&other != original);
+                HarcZ3SolverCall inner(nested);
+                other.add(nested.context().bool_val(false));
+                assert(other.check() == z3::unsat);
+            }
+            s.push(); // simulate an accepted soft constraint, left open
+            s.add(x != value);
+            assert(s.check() == z3::unsat);
+            if (value % 2) throw std::runtime_error("dynamic exception");
+        } catch (const std::runtime_error&) {}
+    }
+    assert(initializations == 1);
+    HarcZ3ContextLease lease(cache);
+    auto& s = lease.solver();
+    assert(s.assertions().size() == 1); // only the permanent domain remains
+    assert(Z3_solver_get_num_scopes(lease.context(), s) == 0);
+}
 int main() {
     auto first = run(false);
     assert(first == run(false));
     assert(first == run(true));
     exercise();
+    persistent();
     std::barrier sync(3);
     z3::context* addresses[2] = {};
     std::thread workers[2];
@@ -110,9 +162,9 @@ int main() {
     // One site can migrate workers, but its context is never used concurrently.
     HarcZ3ContextCache shared;
     int results[2] = {};
-    std::thread a([&] { HarcZ3ContextLease l(shared); z3::solver s(l.context());
+    std::thread a([&] { HarcZ3ContextLease l(shared); auto& s = l.solver(); HarcZ3SolverCall call(l);
         s.add(l.context().int_const("x") == 1); results[0] = s.check() == z3::sat; });
-    std::thread b([&] { HarcZ3ContextLease l(shared); z3::solver s(l.context());
+    std::thread b([&] { HarcZ3ContextLease l(shared); auto& s = l.solver(); HarcZ3SolverCall call(l);
         s.add(l.context().int_const("x") == 2); results[1] = s.check() == z3::sat; });
     a.join(); b.join(); assert(results[0] && results[1]);
 }

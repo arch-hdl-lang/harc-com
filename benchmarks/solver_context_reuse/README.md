@@ -1,5 +1,9 @@
 # Solver context reuse benchmark
 
+Historical measurements for #961. The subsequent
+[persistent solver benchmark](../persistent_solver_reuse/README.md) measures
+solver and static-constraint reuse on top of this baseline.
+
 The benchmark performs 500 constrained draws with a changing per-call bound,
 asserts each result, and reports a checksum. `run.py` builds once, then measures
 five fresh simulation processes. Compilation is excluded; process startup,
