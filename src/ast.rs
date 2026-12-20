@@ -613,9 +613,18 @@ pub struct WatchdogDecl {
     pub span: Span,
 }
 
+/// Source level access to a component member. Unmodified members are public.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MemberVisibility {
+    #[default]
+    Public,
+    Private,
+}
+
 /// A field of a component — `name : Type` or `name : direction event<T>` etc.
 #[derive(Debug, Clone)]
 pub struct ComponentField {
+    pub visibility: MemberVisibility,
     pub name: Ident,
     pub direction: Option<Direction>, // `in` / `out` for ports on driver/monitor
     pub ty: TypeExpr,
@@ -659,6 +668,7 @@ pub struct ConnectEdge {
 
 #[derive(Debug, Clone)]
 pub struct HookableMethod {
+    pub visibility: MemberVisibility,
     pub name: Ident,
     pub params: Vec<Param>,
     /// Optional `-> Type` clause. `None` for void methods.

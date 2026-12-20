@@ -1651,8 +1651,9 @@ fn cmd_check(files: Vec<PathBuf>, ast: bool) -> Result<()> {
         }
         parsed_files.push(parsed);
     }
-    // Qualified `extend` targets resolve across the explicit input files.
-    // Imported declarations are additionally validated by language merging.
+    let extra = resolve_use_imports(&parsed_files, files.first())?;
+    parsed_files.extend(extra);
+    // Resolve qualified extends against explicit and strictly imported sources.
     let all: Vec<&harc::ast::SourceFile> = parsed_files.iter().collect();
     if let Err(e) = harc::codegen::merge::validate_extend_targets(&all) {
         let source = all.iter().find_map(|f| f.source_for_id(e.source)).cloned();
@@ -1664,8 +1665,6 @@ fn cmd_check(files: Vec<PathBuf>, ast: bool) -> Result<()> {
             None => report,
         });
     }
-    let extra = resolve_use_imports(&parsed_files, files.first())?;
-    parsed_files.extend(extra);
     report_component_copy_warnings(&parsed_files);
     let merged =
         harc::codegen::merge::merge_for_check(parsed_files).map_err(|e| miette::miette!("{e}"))?;
@@ -1722,7 +1721,7 @@ fn cmd_dump_ir(files: Vec<PathBuf>, pass: Option<String>, profile: Option<String
     let mut all_files = parsed_files;
     all_files.extend(extra_files);
     report_component_copy_warnings(&all_files);
-    let merged = harc::codegen::merge::merge_for_sim(all_files, None)
+    let merged = harc::codegen::merge::merge_for_analysis(all_files, None)
         .map_err(|e| miette::miette!("{}", e))?;
     validate_semantics(&merged)?;
     let prog = lower_tbir(&merged)?;
@@ -2908,7 +2907,7 @@ fn cmd_sim(
     let parse_elapsed = parse_elapsed + imports_started.elapsed();
 
     let merge_started = Instant::now();
-    let merged = harc::codegen::merge::merge_for_sim(all_files, test.as_deref())
+    let merged = harc::codegen::merge::merge_for_analysis(all_files, test.as_deref())
         .map_err(|e| miette::miette!("{}", e))?;
     validate_semantics(&merged)?;
     let merge_elapsed = merge_started.elapsed();

@@ -265,6 +265,9 @@ pub fn emit_common_split(
     file_prefix: &str,
     profile_extra: &[String],
 ) -> Result<CommonSplitOutput, EmitError> {
+    if let Err(error) = crate::component_privacy::validate(std::slice::from_ref(file)) {
+        return Err(EmitError(error.render(std::slice::from_ref(file))));
+    }
     let desugared = desugar_impl_for_test_in_file(file);
     let normalized = normalize_vec_record_elem_fields(&desugared);
     let prep = prepare_suite(&normalized, &opts, None)?;
@@ -1436,6 +1439,9 @@ pub fn emit_split_tests_with_file_prefix(
     file_prefix: &str,
     group_size: usize,
 ) -> Result<SplitCppOutput, EmitError> {
+    if let Err(error) = crate::component_privacy::validate(std::slice::from_ref(file)) {
+        return Err(EmitError(error.render(std::slice::from_ref(file))));
+    }
     let group_size = group_size.max(1);
     let lowered = desugar_impl_for_test_in_file(file);
     let test_names: Vec<String> = lowered
@@ -2562,6 +2568,9 @@ fn emit_with_opts_and_probe_catalog(
     opts: EmitOpts,
     suite_probe_catalog: Option<&crate::codegen::sv_stub::DutProbeCatalog>,
 ) -> Result<String, EmitError> {
+    if let Err(error) = crate::component_privacy::validate(std::slice::from_ref(file)) {
+        return Err(EmitError(error.render(std::slice::from_ref(file))));
+    }
     // Desugar `impl <name> for <TbType>` tests into the classic
     // `test <name>` form before any other emission work runs. The
     // testbench-bound form (docs/test-ergonomics.md §3.3) folds a

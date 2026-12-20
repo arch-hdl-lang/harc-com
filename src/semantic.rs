@@ -216,6 +216,12 @@ pub fn check(files: &[SourceFile]) -> Vec<Diagnostic> {
             c.item(&item);
         }
     }
+    c.errors.extend(crate::component_privacy::diagnostics(files).into_iter().map(|e| Diagnostic {
+        code: "E_PRIVATE",
+        message: e.message,
+        site: SourceSite::new(e.source, e.span),
+        declaration: None,
+    }));
     c.errors
         .sort_by_key(|d| (d.site.source_id, d.site.span.start));
     c.errors
