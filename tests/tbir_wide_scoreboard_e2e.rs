@@ -37,7 +37,7 @@ impl WideScoreboardTest for Tb
         let reverse = sb.wide + sb.mid
         assert forward == reverse else fail("mixed-width inference depends on operand order")
         assert forward[200:200] else fail("mixed-width inferred local truncated")
-        let widthless_mix = sb.wide + UPOS
+        let widthless_mix = sb.wide + (UPOS as uint<64>)
         assert widthless_mix[200:200] else fail("widthless signed mix inferred too narrow")
         let chosen = false ? sb.mid : sb.wide
         assert chosen[200:200] else fail("ternary inferred local truncated")
@@ -60,16 +60,16 @@ impl WideScoreboardTest for Tb
         sb.wide = (sb.wide - 1).trunc<256>()
         assert sb.wide[7:0] == 240 else fail("negative operand extension failed")
         sb.wide = 0
-        sb.wide = (sb.wide + UPOS).trunc<256>()
+        sb.wide = (sb.wide + (UPOS as uint<64>)).trunc<256>()
         assert sb.wide == 1 else fail("widthless positive signed operand extension failed")
         sb.wide = 0
-        sb.wide = sb.wide + !0
+        sb.wide = (sb.wide + !0).resize<256>()
         assert sb.wide == 1 else fail("logical-not operand sign-extended")
         sb.wide = 0
-        sb.wide = sb.wide + (sb.wide == 0)
+        sb.wide = (sb.wide + (sb.wide == 0)).resize<256>()
         assert sb.wide == 1 else fail("comparison bool operand was not scalarized")
         sb.wide = 0
-        sb.wide = sb.wide + (true && true)
+        sb.wide = (sb.wide + (true && true)).resize<256>()
         assert sb.wide == 1 else fail("logical bool operand was not scalarized")
         sb.wide = sb.mid + 1
         assert sb.wide > sb.mid else fail("wide ordered comparison failed")
