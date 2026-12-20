@@ -1539,11 +1539,7 @@ fn expr_cpp_node(cx: &ECx<'_>, e: &Expr) -> Result<String, EmitError> {
             kind,
             n,
         } => {
-            let mut recv = comp_base_cpp_subst_cx(cx, base)?;
-            if !subpath.is_empty() {
-                recv.push('.');
-                recv.push_str(&subpath.join("."));
-            }
+            let recv = component_subpath_cpp(cx, base, subpath)?;
             let n = bounded_count_expr_cpp(cx, n, u64::MAX)?;
             let (input_heartbeat, output_heartbeat) =
                 component_idle_heartbeat_fields(cx, base, subpath)?;
@@ -3708,6 +3704,19 @@ fn comp_base_cpp_subst_raw_cx(
         }
         other => comp_base_cpp_subst(other, cx.bindings.self_receiver),
     }
+}
+
+/// Resolve appended component paths with the same reference checks as base paths.
+pub(super) fn component_subpath_cpp(cx: &ECx<'_>, base: &crate::ir::ComponentBase, tail: &[String]) -> Result<String, EmitError> {
+    use crate::ir::ComponentBase as B;
+    if tail.is_empty() { return comp_base_cpp_subst_cx(cx, base); }
+    let extended = match base {
+        B::SelfField => B::Path(std::iter::once("self".to_owned()).chain(tail.iter().cloned()).collect()),
+        B::Path(path) => B::Path(path.iter().chain(tail).cloned().collect()),
+        B::Local(local) => B::LocalPath { local: *local, path: tail.to_vec() },
+        B::LocalPath { local, path } => B::LocalPath { local: *local, path: path.iter().chain(tail).cloned().collect() },
+    };
+    comp_base_cpp_subst_cx(cx, &extended)
 }
 
 /// Render every ref edge as a checked dereference, including paths rooted in

@@ -26,11 +26,17 @@ scoreboard DataBoard
     pending : queue<uint<32>>
 end scoreboard DataBoard
 
-agent Checker
+transactor Checker
     data : ref DataBoard
     ticker : ref Ticker
     sb : ref Board
-end agent Checker
+    function record_error()
+        sb.increment()
+    end function record_error
+    function notify()
+        emit ticker.incoming(1)
+    end function notify
+end transactor Checker
 
 agent Env
     checker : Checker
@@ -57,14 +63,15 @@ impl HandleTest for Tb
         assert item == 7 else fail("queue payload lost")
         env.checker.ticker = ref ticker
         other.checker.ticker = ref env.checker.ticker
-        emit other.checker.ticker.incoming(1)
+        other.checker.notify()
         wait 3 cycles
         assert ticker.seen == 1 else fail("duplicate event handler")
         assert ticker.beats == 2 else fail("periodic beats=${ticker.beats}")
         env.checker.sb = ref sb
         other.checker.sb = ref env.checker.sb
-        other.checker.sb.increment()
-        assert sb.count == 1 else fail("method alias lost")
+        env.checker.record_error()
+        other.checker.record_error()
+        assert sb.count == 2 else fail("method alias lost")
         copy.checker = env.checker
         copy.checker.sb.count = 42
         assert sb.count == 42 else fail("alias lost")

@@ -4317,10 +4317,7 @@ fn emit_stmt(
                 rendered.push(scalar_sink_expr_cpp(cx, a, destination.clone())?);
             }
             let csv = rendered.join(", ");
-            let recv = std::iter::once(comp_base_cpp_subst_cx(cx, base)?)
-                .chain(subpath.iter().cloned())
-                .collect::<Vec<_>>()
-                .join(".");
+            let recv = super::expr::component_subpath_cpp(cx, base, subpath)?;
             let heartbeat = super::runtime::component_heartbeat_field(
                 component,
                 crate::ir::passes::runtime_cells::ComponentHeartbeat::Output,
@@ -4541,6 +4538,9 @@ fn emit_stmt(
                 return Ok(());
             }
             let parent = component_base_schema(cx, dst)?;
+            if parent.field(field).is_some_and(|f| f.is_ref) {
+                return Err(EmitError("assignment to a ref field requires a test-owned `ref <target>` binding".into()));
+            }
             let component = parent
                 .field(field)
                 .and_then(|schema| match schema.kind {
