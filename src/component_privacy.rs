@@ -58,6 +58,7 @@ struct Model {
     test_lets: HashMap<String, Vec<LetStmt>>,
     records: HashMap<String, HashMap<String, Option<String>>>,
     has_private: bool,
+    templates: HashMap<String, (Vec<Param>, Expr, SourceId)>,
 }
 impl Model {
     fn add(&mut self, owner: &str, items: &[ComponentItem]) {
@@ -91,8 +92,34 @@ impl Model {
     fn build(files: &[SourceFile]) -> Self {
         let mut m = Self::default();
         for file in files {
-            for item in &file.items {
+            for (item_index, item) in file.items.iter().enumerate() {
                 match item {
+                    Item::Property(p) => {
+                        m.templates.insert(
+                            p.name.name.clone(),
+                            (
+                                p.params.clone(),
+                                p.body.clone(),
+                                file.item_source(item_index),
+                            ),
+                        );
+                    }
+                    Item::Pseq(p) => {
+                        m.templates.insert(
+                            p.name.name.clone(),
+                            (
+                                p.params.clone(),
+                                p.body.clone(),
+                                file.item_source(item_index),
+                            ),
+                        );
+                    }
+                    Item::CoverSequence(c) => {
+                        m.templates.insert(
+                            c.name.name.clone(),
+                            (vec![], c.pattern.clone(), file.item_source(item_index)),
+                        );
+                    }
                     Item::Agent(c) | Item::Env(c) | Item::Scoreboard(c) | Item::Sequencer(c) => {
                         m.add(&c.name.name, &c.items)
                     }
@@ -198,6 +225,7 @@ struct Walk<'a> {
     source: SourceId,
     literal_span: Option<Span>,
     errors: &'a mut Vec<PrivacyError>,
+    expanding: Vec<String>,
 }
 impl Walk<'_> {
     fn local(&self, name: &str) -> Option<&Option<String>> {
@@ -222,6 +250,12 @@ impl Walk<'_> {
                 }
                 if i.name == "self" {
                     return self.receiver().map(str::to_owned);
+                }
+                // Bound tests may explicitly spell the receiver introduced by
+                // testbench lowering. It resolves the type, not access rights;
+                // a real local of the same name already won above.
+                if i.name == "_tb" {
+                    return self.implicit.clone();
                 }
                 if let Some((_, m)) = self.ident_member(&i.name) {
                     return if m.method { None } else { m.ty.clone() };
@@ -284,6 +318,47 @@ impl Walk<'_> {
             _ => None,
         }
     }
+    fn template(&mut self, name: &str, args: &[CallArg]) {
+        if self.expanding.iter().any(|n| n == name) {
+            return;
+        }
+        let Some((params, body, source)) = self.model.templates.get(name).cloned() else {
+            return;
+        };
+        let bindings = params
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let arg = args
+                    .iter()
+                    .find_map(|arg| match arg {
+                        CallArg::Named { name, value } if name.name == p.name.name => Some(value),
+                        _ => None,
+                    })
+                    .or_else(|| match args.get(i) {
+                        Some(CallArg::Expr(e)) => Some(e),
+                        _ => None,
+                    });
+                (
+                    p.name.name.clone(),
+                    named(p.ty.as_ref()).or_else(|| arg.and_then(|e| self.ty(e))),
+                )
+            })
+            .collect();
+        let owner = self.owner.take();
+        let implicit = self.implicit.clone();
+        self.implicit = owner.clone().or(implicit.clone());
+        let original_source = self.source;
+        self.source = source;
+        self.expanding.push(name.to_owned());
+        self.scopes.push(bindings);
+        self.expr(&body);
+        self.scopes.pop();
+        self.expanding.pop();
+        self.source = original_source;
+        self.owner = owner;
+        self.implicit = implicit;
+    }
     fn hash_count(&mut self, count: &HashCount) {
         match count {
             HashCount::Const(e) => self.expr(e),
@@ -324,6 +399,9 @@ impl Walk<'_> {
     fn expr(&mut self, e: &Expr) {
         match &*e.kind {
             ExprKind::Ident(i) => {
+                if self.local(&i.name).is_none() && self.ident_member(&i.name).is_none() {
+                    self.template(&i.name, &[]);
+                }
                 if let Some((owner, _)) = self.ident_member(&i.name) {
                     let owner = owner.to_owned();
                     self.access(&owner, &i.name, e.span);
@@ -336,7 +414,18 @@ impl Walk<'_> {
                 }
             }
             ExprKind::Call { callee, args } => {
-                self.expr(callee);
+                if let ExprKind::Ident(name) = &*callee.kind {
+                    if self.local(&name.name).is_none()
+                        && self.ident_member(&name.name).is_none()
+                        && self.model.templates.contains_key(&name.name)
+                    {
+                        self.template(&name.name, args);
+                    } else {
+                        self.expr(callee);
+                    }
+                } else {
+                    self.expr(callee);
+                }
                 for arg in args {
                     match arg {
                         CallArg::Expr(v) | CallArg::Named { value: v, .. } => self.expr(v),
@@ -480,6 +569,15 @@ impl Walk<'_> {
         self.source = source;
     }
     fn let_stmt(&mut self, l: &LetStmt) {
+        if l.name.name == "_tb" && self.implicit.is_some() {
+            self.errors.push(PrivacyError {
+                source: self.source,
+                span: l.span,
+                message:
+                    "`_tb` is reserved for the bound testbench receiver; choose another local name"
+                        .into(),
+            });
+        }
         if let Some(v) = &l.value {
             self.expr(v);
         }
@@ -611,6 +709,9 @@ impl Walk<'_> {
                 }
             }
             StmtKind::Assert(v) | StmtKind::Assume(v) | StmtKind::Cover(v) => {
+                if let Some(name) = &v.named {
+                    self.template(&name.name, &[]);
+                }
                 if let Some(e) = &v.expr {
                     self.expr(e);
                 }
@@ -998,6 +1099,7 @@ pub fn validate(files: &[SourceFile]) -> Result<(), PrivacyError> {
                 source: file.item_source(i),
                 literal_span: None,
                 errors: &mut errors,
+                expanding: Vec::new(),
             };
             w.declaration(item, true);
         }
@@ -1022,6 +1124,7 @@ pub fn validate(files: &[SourceFile]) -> Result<(), PrivacyError> {
                         source: file.item_source(0),
                         literal_span: None,
                         errors: &mut errors,
+                        expanding: Vec::new(),
                     };
                     let ty = named(l.ty.as_ref())
                         .or_else(|| l.value.as_ref().and_then(|v| resolver.ty(v)));
@@ -1048,6 +1151,7 @@ pub fn validate(files: &[SourceFile]) -> Result<(), PrivacyError> {
                         source: definition.item_source(i),
                         literal_span: None,
                         errors: &mut errors,
+                        expanding: Vec::new(),
                     };
                     walker.covergroup(group);
                 }

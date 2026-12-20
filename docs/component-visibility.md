@@ -28,7 +28,11 @@ Visibility is checked for reads, writes, calls, reference paths and hook
 registrations. A test or testbench-bound test has no special access, even when
 it owns the instance. A reference handle and being in the same file or package
 do not grant access. Use a public getter or another public method to observe
-or update private state.
+or update private state. In a bound test, explicit `_tb.member` access follows
+these same rules. `_tb` is the compiler's reserved testbench receiver; private
+access checking rejects a bound-test local with that name rather than treating
+it as a shadow that the backend may ignore. An ordinary unbound test can still
+use `_tb` as a local name.
 
 The compiler checks access before testbench expansion and backend emission.
 Private declarations in package-contained components and qualified extensions

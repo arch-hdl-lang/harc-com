@@ -70,3 +70,94 @@ fn instantiated_covergroup_hook_cannot_access_private_method() {
         component_privacy::validate(&[parse(&public)]).expect("public hook remains usable");
     }
 }
+
+const BOUND_TYPES: &str = r#"
+agent Child
+    private value : uint<8>
+end agent Child
+agent Public
+    count : uint<8>
+end agent Public
+testbench Tb
+    dut : Top
+    private count : uint<8>
+    child : Child
+    private hookable bump()
+        count = count + 1
+    end bump
+end testbench Tb
+"#;
+
+#[test]
+fn explicit_testbench_receiver_does_not_grant_private_access() {
+    for (body, member) in [
+        ("_tb.count = 3", "Tb.count"),
+        ("let n = _tb.count", "Tb.count"),
+        ("_tb.child.value = 3", "Child.value"),
+        ("_tb.bump()", "Tb.bump"),
+        ("on _tb.bump pre\n log(info, \"hook\")\nend on", "Tb.bump"),
+    ] {
+        let source = format!("{BOUND_TYPES}\nimpl T for Tb\n run\n {body}\n end run\nend impl T");
+        let file = parse(&source);
+        let error = component_privacy::validate(&[file.clone()]).expect_err(body);
+        assert!(error.message.contains(member), "{error:?}");
+        assert!(harc::ir::lower::lower_program(&file).is_err());
+    }
+}
+
+#[test]
+fn explicit_testbench_receiver_in_extensions_and_local_shadows() {
+    let source = format!("{BOUND_TYPES}\nimpl T for Tb\n run\n log(info, \"test\")\n end run\nend impl T\nextend T\n if true\n _tb.count = 3\n end if\nend extend T");
+    let error = component_privacy::validate(&[parse(&source)])
+        .expect_err("test extension cannot access private testbench field");
+    assert!(error.message.contains("Tb.count"), "{error:?}");
+    let shadow = format!("{BOUND_TYPES}\nimpl T for Tb\n run\n let _tb : Public\n _tb.count = 3\n end run\nend impl T");
+    let error = component_privacy::validate(&[parse(&shadow)])
+        .expect_err("bound receiver is reserved by lowering");
+    assert!(error.message.contains("reserved"), "{error:?}");
+    let ordinary = format!(
+        "{BOUND_TYPES}\ntest T\n run\n let _tb : Public\n _tb.count = 3\n end run\nend test T"
+    );
+    component_privacy::validate(&[parse(&ordinary)])
+        .expect("ordinary test local has no synthetic receiver");
+}
+
+#[test]
+fn property_expansion_checks_definition_access_in_use_site_scope() {
+    for (definition, assertion) in [
+        ("cover sequence Secret = v.count == 1", "cover Secret"),
+        (
+            "property Secret\n v.count == 1\nend property Secret",
+            "assert Secret",
+        ),
+        (
+            "property Secret(x: Vault)\n x.count == 1\nend property Secret",
+            "assert Secret(v)",
+        ),
+        (
+            "pseq Seq\n v.count == 1\nend pseq Seq\nproperty Secret\n Seq\nend property Secret",
+            "assert Secret",
+        ),
+    ] {
+        let source = format!("{TYPES}\n{definition}\ntest T\n let v : Vault\n run\n {assertion}\n end run\nend test T");
+        let err = component_privacy::validate(&[parse(&source)])
+            .expect_err("property cannot access private data");
+        assert!(err.message.contains("Vault.count"), "{err:?}");
+        let public = source.replace("private count", "count");
+        component_privacy::validate(&[parse(&public)]).expect("public property is allowed");
+    }
+}
+
+#[test]
+fn global_property_does_not_gain_component_caller_rights() {
+    let source = "property Secret\n self.count == 1\nend property Secret\nagent Vault\n private count : uint<8>\n function run_it()\n assert Secret\n end function run_it\nend agent Vault";
+    let err = component_privacy::validate(&[parse(source)])
+        .expect_err("global definition remains external");
+    assert!(err.message.contains("Vault.count"), "{err:?}");
+}
+
+#[test]
+fn component_members_shadow_global_template_names() {
+    let source = "property Secret\n self.count == 1\nend property Secret\nagent Vault\n private count : uint<8>\n Secret : uint<8>\n function value() -> uint<8>\n return Secret\n end function value\nend agent Vault";
+    component_privacy::validate(&[parse(source)]).expect("member access is not property expansion");
+}
