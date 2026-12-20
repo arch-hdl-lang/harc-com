@@ -13,3 +13,4 @@ pub mod dut_access;
 pub mod lower_coroutine;
 pub mod placement;
 pub mod runtime_cells;
+pub mod sv_integer_sizing;

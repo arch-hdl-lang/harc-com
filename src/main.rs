@@ -395,7 +395,8 @@ enum Cmd {
         /// result after the regular IR dump. Available:
         /// `lower-coroutine` (CFG → tagged-FSM metadata),
         /// `placement` (per-block tier + timing class, capability-
-        /// checked against `--profile`).
+        /// checked against `--profile`), `sv-integer-sizing` (read-only
+        /// preview of SV sizing for local assignments; runtime unchanged).
         #[arg(long)]
         pass: Option<String>,
         /// Target profile for `--pass placement`. Built-ins:
@@ -1691,14 +1692,16 @@ fn cmd_dump_ir(files: Vec<PathBuf>, pass: Option<String>, profile: Option<String
         None,
         LowerCoroutine,
         Placement,
+        SvIntegerSizing,
     }
     let dump_pass = match pass.as_deref() {
         None => DumpPass::None,
         Some("lower-coroutine") | Some("lower_coroutine") => DumpPass::LowerCoroutine,
         Some("placement") => DumpPass::Placement,
+        Some("sv-integer-sizing") => DumpPass::SvIntegerSizing,
         Some(other) => {
             return Err(miette::miette!(
-                "unknown pass `{other}` (available: lower-coroutine, placement)"
+                "unknown pass `{other}` (available: lower-coroutine, placement, sv-integer-sizing)"
             ));
         }
     };
@@ -1746,6 +1749,10 @@ fn cmd_dump_ir(files: Vec<PathBuf>, pass: Option<String>, profile: Option<String
             let table = harc::ir::passes::placement::run(&prog, &target_profile);
             println!();
             print!("{}", table.display(&prog, &target_profile));
+        }
+        DumpPass::SvIntegerSizing => {
+            println!();
+            print!("{}", harc::ir::passes::sv_integer_sizing::run(&prog));
         }
     }
     Ok(())
