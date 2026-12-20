@@ -651,6 +651,8 @@ impl Emitter {
             writeln!(self.out, "auto* _harc_rt_problem = _harc_rt_call.problem;").ok();
             self.pad(depth + 1);
             writeln!(self.out, "auto _harc_rt_seed = _harc_rt_call.seed;").ok();
+            self.pad(depth + 1);
+            writeln!(self.out, "auto _harc_rt_iteration = _harc_rt_call.iteration;").ok();
         } else {
             self.pad(depth + 1);
             writeln!(
@@ -659,6 +661,8 @@ impl Emitter {
             )
             .ok();
             let call_site = self.component_call_site_ref(site_number, &cache_tag);
+            self.pad(depth + 1);
+            writeln!(self.out, "auto _harc_rt_iteration = {call_site}.iteration;").ok();
             self.pad(depth + 1);
             writeln!(
                 self.out,
@@ -1638,24 +1642,22 @@ impl Emitter {
             )
             .ok();
         }
-        self.pad(depth + 1);
-        writeln!(
-            self.out,
-            "_s.push();   // seeded candidate preferences (free fields only)"
-        )
-        .ok();
-        for f in &free_fields {
-            let c_name = c_ident(&f.name);
-            self.pad(depth + 1);
-            let pref_expr = format!("_pref_{cache_tag}_{c_name}");
-            writeln!(
-                self.out,
-                "_s.add(_z_{} == {});",
-                c_name,
-                solver_bv_value_call(&pref_expr, f.signed, f.width, solver_width)
-            )
-            .ok();
-        }
+        let coverage_state = (!auto_goals.is_empty()).then(|| self.auto_cov_state_ref(&cache_tag));
+        crate::codegen::solver_preferences::emit_preference_setup(
+            &mut self.out,
+            depth + 1,
+            free_fields.iter().map(|f| {
+                crate::codegen::solver_preferences::PreferenceField {
+                    name: &f.name,
+                    signed: f.signed,
+                    width: f.width,
+                }
+            }),
+            &cache_tag,
+            solver_width,
+            !solve_order_directives.is_empty(),
+            coverage_state.as_deref(),
+        );
         self.pad(depth + 1);
         writeln!(self.out, "auto _r = _s.check();").ok();
         self.pad(depth + 1);

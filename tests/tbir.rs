@@ -21439,7 +21439,7 @@ fn tbir_emit_wait_on_clock_inline_loop() {
     verify::verify_program(&prog).expect("verifies");
     let cpp = tbir::emit(&prog, &merged, &cpp_tb::EmitOpts::default()).expect("emits");
     for marker in [
-        "{ if (_harc_actor_tick_due) { _harc_advance_actors(); \
+        "{ if (_harc_actor_tick_due) { _harc_advance_actors(); harc_rt::cancellation_point(); \
          _harc_actor_tick_due = false; } uint64_t _remaining = \
          (uint64_t)(2); while (_remaining > 0 && !_fatal) {",
         "uint64_t _before_rising = clocks_[1].rising_count;",
@@ -21449,7 +21449,7 @@ fn tbir_emit_wait_on_clock_inline_loop() {
         "uint64_t _advanced = clocks_[1].rising_count - _before_rising;",
         "if (_advanced > 0) _remaining = _advanced >= _remaining ? 0 : _remaining - _advanced;",
         "if (cycle_count != _before_cycle) _harc_advance_actors();",
-        "} for (auto& _c : _checkers) _c(); \
+        "} for (auto& _c : _checkers) { _c(); harc_rt::cancellation_point(); } \
          if (_remaining > 0) throw harc_rt::HarcFatalAbort{}; }",
     ] {
         assert!(
@@ -34493,7 +34493,7 @@ end test T"#;
         "v1 emits the named-clock wait inside the checker: {checker_window}"
     );
     assert!(
-        checker_window.contains("for (auto& _c : _checkers) _c();"),
+        checker_window.contains("for (auto& _c : _checkers) { _c(); harc_rt::cancellation_point(); }"),
         "v1 re-enters the checker list after the wait: {checker_window}"
     );
 }
@@ -34517,7 +34517,7 @@ end test T"#;
 
     let v1 = cpp_tb::emit(&merged_src(src)).expect("v1 emits the recursive handler");
     assert!(v1.contains("while (clocks_[1].rising_count < _target"), "{v1}");
-    assert!(v1.contains("for (auto& _c : _checkers) _c();"), "{v1}");
+    assert!(v1.contains("for (auto& _c : _checkers) { _c(); harc_rt::cancellation_point(); }"), "{v1}");
 
     let mixed = src.replace(
         "            end if\n",

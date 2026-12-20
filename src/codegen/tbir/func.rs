@@ -2519,17 +2519,9 @@ fn scalar_sink_expr_cpp(
     }
 }
 
-/// A wall-clock wait in a context that can unwind with `HarcFatalAbort`
-/// (spec §7.7). `advance(time)` renders the call that advances time to
-/// the instant `time`; it completes the current edge and stops before any later
-/// edge once a post-eval service raises fatal. A wait whose full duration
-/// elapsed — including one landing exactly on the fatal edge — completes
-/// and its successor runs in that cycle (the test still aborts at the end
-/// of it); a wait the fatal interrupted with time still owed throws. A
-/// positive wait that BEGINS after the fatal owes its whole duration, so it
-/// throws before advancing — checked explicitly rather than inferred from
-/// `now < target`, which holds only if the scheduler refused to advance.
-/// A zero wait never advances and always reaches its successor.
+/// Wall-clock wait with an explicit entry guard for positive durations.
+/// Runtime clock/callback checkpoints also unwind on fatal, including on the
+/// final edge or entry to a zero-duration advance (spec §7.7).
 fn emit_wall_clock_wait(
     out: &mut String,
     pad: &str,
@@ -2553,24 +2545,15 @@ fn emit_wall_clock_wait(
     writeln!(out, "{pad}__bb = {};", succ.0).ok();
 }
 
-/// Body of a synchronous wait loop (`tick()` per cycle or per poll) in a
-/// context whose caller runs inside a coroutine. Once a service raises
-/// fatal, `tick()` no longer advances time, so an unguarded loop would
-/// either fall through to its successor in the fatal cycle (cycle waits)
-/// or spin forever (polling waits). Checking before each tick keeps a wait
-/// that completes on the fatal edge and aborts one that still owes time
-/// (spec §7.7), as a positive wall-clock wait does.
+/// Guard synchronous cycle/predicate waits before each tick. Runtime
+/// checkpoints inside the tick propagate fatal before a caller can continue.
 fn fatal_guarded_tick(tick: &str) -> String {
     format!("{{ if (_fatal) throw harc_rt::HarcFatalAbort{{}}; {tick}; }}")
 }
 
-/// `abort_on_fatal`: a fatal ends the wait loop early; with edges still
-/// owed, the caller's successor must not run (spec §7.7 aborts the test
-/// at end of the current cycle), so after the usual checker pass the wait
-/// throws `HarcFatalAbort` like a positive wall-clock wait. Zero waits and
-/// waits whose last edge lands in the fatal cycle still reach their
-/// successor. Test hooks pass `false`: they fire in synchronous callback
-/// dispatch, outside the coroutine that catches the abort.
+/// The explicit owed-edge guard supplements runtime cancellation checkpoints.
+/// Hooks omit that legacy guard, but callback/actor checkpoints can still
+/// unwind their synchronous dispatch through the enclosing coroutine/driver.
 fn emit_local_qualified_clock_wait(
     out: &mut String,
     pad: &str,
@@ -2580,7 +2563,7 @@ fn emit_local_qualified_clock_wait(
 ) {
     writeln!(
         out,
-        "{pad}{{ if (_harc_actor_tick_due) {{ _harc_advance_actors(); _harc_actor_tick_due = false; }} uint64_t _remaining = (uint64_t)({cycles}); while (_remaining > 0 && !_fatal) {{"
+        "{pad}{{ if (_harc_actor_tick_due) {{ _harc_advance_actors(); harc_rt::cancellation_point(); _harc_actor_tick_due = false; }} uint64_t _remaining = (uint64_t)({cycles}); while (_remaining > 0 && !_fatal) {{"
     )
     .ok();
     writeln!(out, "{pad}{INDENT}uint64_t _before_rising = clocks_[{clock_index}].rising_count;").ok();
@@ -2596,7 +2579,7 @@ fn emit_local_qualified_clock_wait(
     writeln!(out, "{pad}{INDENT}if (_advanced > 0) _remaining = _advanced >= _remaining ? 0 : _remaining - _advanced;").ok();
     writeln!(
         out,
-        "{pad}{INDENT}if (cycle_count != _before_cycle) _harc_advance_actors();"
+        "{pad}{INDENT}if (cycle_count != _before_cycle) _harc_advance_actors(); harc_rt::cancellation_point();"
     )
     .ok();
     let abort = if abort_on_fatal {
@@ -2604,7 +2587,7 @@ fn emit_local_qualified_clock_wait(
     } else {
         ""
     };
-    writeln!(out, "{pad}}} for (auto& _c : _checkers) _c();{abort} }}").ok();
+    writeln!(out, "{pad}}} for (auto& _c : _checkers) {{ _c(); harc_rt::cancellation_point(); }}{abort} }}").ok();
 }
 
 fn event_payload_ir_type(payload: crate::ir::EventPayload) -> IrType {

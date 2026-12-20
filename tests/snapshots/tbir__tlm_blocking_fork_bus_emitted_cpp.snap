@@ -70,7 +70,7 @@ struct HarcTestContext {
 #endif
     unsigned __int128 _trace_time = 0;
     int errors = 0;
-    bool _fatal = false;
+    harc_rt::FatalFlag _fatal = false;
     uint64_t cycle_count = 0;
     harc_rt::trace::HarcTraceWriter trace;
     harc_rt::log::HarcLogContext log_ctx;
@@ -92,6 +92,7 @@ int run_TlmMethodBlockingForkBusTest(int argc, char** argv) {
     auto& _trace_time = ctx._trace_time;
     auto& errors = ctx.errors;
     auto& _fatal = ctx._fatal;
+    harc_rt::FatalScope _fatal_scope(_fatal);
     auto& cycle_count = ctx.cycle_count;
     auto& trace = ctx.trace;
     auto& log_ctx = ctx.log_ctx;
@@ -123,6 +124,7 @@ int run_TlmMethodBlockingForkBusTest(int argc, char** argv) {
 
     unsigned __int128 now_ps = 0;
     auto eval_clocks_until = [&](unsigned __int128 t_ps) {
+        _fatal.check();
         // Like the clocked scheduler, time does not advance once a fatal
         // has been raised (spec §7.7).
         if (t_ps <= now_ps || _fatal) return;
@@ -133,6 +135,7 @@ int run_TlmMethodBlockingForkBusTest(int argc, char** argv) {
     };
 
     auto tick = [&]() {
+        _fatal.check();
         _harc_eval_negedge(dut);
         _harc_trace_dump_next("clk", (uint64_t)cycle_count);
         now_ps = (unsigned __int128)_trace_time;
@@ -140,10 +143,10 @@ int run_TlmMethodBlockingForkBusTest(int argc, char** argv) {
         _harc_trace_dump_next("clk", (uint64_t)(cycle_count + 1));
         now_ps = (unsigned __int128)_trace_time;
         cycle_count++;
-        for (auto& _svc : _post_eval_services) _svc();
+        for (auto& _svc : _post_eval_services) { _svc(); harc_rt::cancellation_point(); }
         if (!_post_eval_services.empty()) dut->eval();
         if (!_post_eval_services.empty()) { _harc_trace_dump_next("clk", (uint64_t)cycle_count); now_ps = (unsigned __int128)_trace_time; }
-        for (auto& _c : _checkers) _c();
+        for (auto& _c : _checkers) { _c(); harc_rt::cancellation_point(); }
     };
 
     auto sim_logf_line = [&](FILE* f, const char* sev, const char* fmt, ...) {
@@ -252,6 +255,7 @@ int run_TlmMethodBlockingForkBusTest(int argc, char** argv) {
     // before the first clock edge. Single-threaded — workers
     // haven't been spawned yet.
     sched.bootstrap();
+    try {
 
     // Drive the clock until the run coroutine completes.
     //
@@ -278,15 +282,16 @@ int run_TlmMethodBlockingForkBusTest(int argc, char** argv) {
         _harc_trace_dump_next("clk", (uint64_t)(cycle_count + 1));
         now_ps = (unsigned __int128)_trace_time;
         cycle_count++;
-        for (auto& _svc : _post_eval_services) _svc();
+        for (auto& _svc : _post_eval_services) { _svc(); harc_rt::cancellation_point(); }
         if (!_post_eval_services.empty()) dut->eval();
         if (!_post_eval_services.empty()) { _harc_trace_dump_next("clk", (uint64_t)cycle_count); now_ps = (unsigned __int128)_trace_time; }
-        sched.tick();
+        sched.tick(); harc_rt::cancellation_point();
         _harc_eval_negedge(dut);
         _harc_trace_dump_next("clk", (uint64_t)cycle_count);
         now_ps = (unsigned __int128)_trace_time;
-        for (auto& _c : _checkers) _c();
+        for (auto& _c : _checkers) { _c(); harc_rt::cancellation_point(); }
     }
+    } catch (const harc_rt::HarcFatalAbort&) {}
 
 
     for (auto& _r : _auto_cov_reports) _r();

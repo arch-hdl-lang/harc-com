@@ -3982,7 +3982,9 @@ fn emit_test(
     // cooperative single-thread output stays byte-identical to before.
     runtime::drive_bootstrap(out, &actor_threads);
     runtime::mt_worker_setup(out, &actor_threads, qualified_clock_wait);
+    writeln!(out, "{INDENT}try {{").ok();
     runtime::drive_loop(out, clocked, &actor_threads, qualified_clock_wait);
+    writeln!(out, "{INDENT}}} catch (const harc_rt::HarcFatalAbort&) {{}}").ok();
     runtime::mt_worker_shutdown(out, &actor_threads);
     let covers: Vec<(ir::CoverCheckId, &ir::CoverCheckSchema)> = test
         .cover_checks

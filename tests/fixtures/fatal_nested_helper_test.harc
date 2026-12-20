@@ -1,0 +1,41 @@
+// #945: fatal in a post-eval handler must unwind every helper frame.
+domain SysDomain
+  freq_mhz: 100
+end domain SysDomain
+
+transactor FatalFromHandler
+    dut : Top
+    on dut.count_out == 5 phase post_eval
+        log(fatal, "fatal raised from handler")
+    end on
+end transactor FatalFromHandler
+
+testbench FatalNestedTb
+    dut : Top
+    f : FatalFromHandler passive
+    function inner()
+        // No caller may continue once the handler raises fatal.
+        while dut.en == 1
+            wait 1 cycle
+        end while
+        log(info, "UNREACHABLE inner")
+    end function inner
+    function outer()
+        inner()
+        log(info, "UNREACHABLE outer")
+    end function outer
+end testbench FatalNestedTb
+
+impl FatalNestedTest for FatalNestedTb
+    clock clk = SysDomain
+    run
+        f.dut = dut
+        dut.rst = 1
+        dut.en = 0
+        wait 2 cycles
+        dut.rst = 0
+        dut.en = 1
+        outer()
+        log(info, "UNREACHABLE run")
+    end run
+end impl FatalNestedTest

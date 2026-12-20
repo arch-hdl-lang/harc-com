@@ -619,6 +619,8 @@ pub(crate) fn tb_lifecycle_marker_phase(name: &str) -> Option<LifecyclePhase> {
 /// `harc_rt::harc_printf_ll(...)`.
 pub(crate) struct InterpCap {
     pub(crate) expr: String,
+    /// Byte range of the trimmed expression in the original literal contents.
+    pub(crate) expr_range: std::ops::Range<usize>,
     pub(crate) wide_hex: Option<(usize, bool)>,
 }
 
@@ -646,6 +648,10 @@ pub(crate) fn process_interp(s: &str) -> (String, Vec<InterpCap>) {
             let (fmt_token, wide_hex) = translate_fmt_spec(spec);
             captures.push(InterpCap {
                 expr: expr_src.to_string(),
+                expr_range: {
+                    let start = expr_src.as_ptr() as usize - s.as_ptr() as usize;
+                    start..start + expr_src.len()
+                },
                 wide_hex,
             });
             fmt.push_str(&fmt_token);

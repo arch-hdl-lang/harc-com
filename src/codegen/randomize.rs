@@ -480,4 +480,47 @@ end test T
         }
         assert_eq!(standalone, legacy.finish_record_helpers());
     }
+    #[test]
+    fn preference_setup_matches_across_renderers_for_order_width_and_coverage() {
+        for (fields, clause, explicit_order, signed, coverage, empty) in [
+            ("a : uint<8> with [range(0, 15)]\n    b : uint<8> with [range(0, 15)]\n    keep a + b == 15", "", false, false, false, false),
+            ("a : sint<128>\n    b : bits<256>", " with\n            solve_order(t.b, t.a)\n        end randomize", true, true, true, false),
+            ("a : uint<8> with [range(0, 15)]", "", false, false, true, false),
+            ("a : uint<8>", " with\n            t.a == 7\n        end randomize", false, false, false, true),
+        ] {
+            let file = parse(&format!(r#"transaction Packet
+    {fields}
+end transaction Packet
+test T
+    let dut : Top
+    run
+        let t : Packet
+        randomize(t){clause}
+    end run
+end test T
+"#));
+            let program = crate::ir::lower::lower_program(&file).expect("lower");
+            let opts = crate::codegen::emission::EmitOpts::default();
+            let plan = plan_tbir_randomize_emission(&file, &opts, &program.constraint_sites, 3)
+                .expect("TBIR renderer");
+            let mut native = crate::codegen::native::randomize_renderer::NativeRandomizeEmitter::new(&file, &opts);
+            native.configure_tbir_capsule();
+            assert_eq!(plan.snippets.len(), 1);
+            for (site, snippet) in program.constraint_sites.iter().zip(&plan.snippets) {
+                let (legacy, _) = native.emit_site(site, 3, true).expect("native renderer");
+                assert_eq!(*snippet, legacy, "fields={fields}, clause={clause}");
+                let rotation = if explicit_order { "0" } else { "_harc_rt_iteration" };
+                assert!(snippet.contains(&format!("harc_z3_incremental_preferences(_s, _harc_preferences, {rotation})")));
+                assert_eq!(snippet.contains("if (_harc_preferences_rejected) harc_rt::random::harc_auto_cov_defer_selected"), coverage);
+                assert_eq!(!snippet.contains("_harc_preferences.push_back("), empty);
+                if signed {
+                    assert!(snippet.contains("_harc_preferences.push_back(_z_a == harc_z3_bv_signed_value(_ctx, _pref_"));
+                    assert!(snippet.contains(", 128, 256));"));
+                    let first = snippet.find("_harc_preferences.push_back(_z_b").unwrap();
+                    let second = snippet.find("_harc_preferences.push_back(_z_a").unwrap();
+                    assert!(first < second, "explicit order must be preserved");
+                }
+            }
+        }
+    }
 }

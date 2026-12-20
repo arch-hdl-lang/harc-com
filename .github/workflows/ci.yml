@@ -228,6 +228,13 @@ jobs:
           HARC_CXX: clang++
         run: ./tests/run_negative_fixtures.sh
 
+      - name: Fatal cancellation and worker shutdown (issue #945)
+        if: matrix.shard == 0
+        env:
+          HARC: ./target/release/harc
+          HARC_CXX: clang++
+        run: python3 tests/run_fatal_cancellation.py
+
       - name: VCD dup-dump smoke test (issue #477)
         if: matrix.shard == 0
         # A clocked TB with an active `phase post_eval` service, run under
