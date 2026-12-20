@@ -127,27 +127,8 @@ jobs:
           python3 tests/check_fixtures.py --harc ./target/release/harc
 
       - name: harc fmt round-trip
-        # Pretty-print → reparse → pretty-print again must be a fixed point.
-        run: |
-          set -euo pipefail
-          fail=0
-          for f in tests/fixtures/*.harc; do
-            tmp1=$(mktemp)
-            tmp2=$(mktemp)
-            ./target/release/harc fmt "$f" > "$tmp1"
-            if ! ./target/release/harc check "$tmp1"; then
-              echo "::error file=$f::pretty-printed output failed harc check"
-              fail=1
-              continue
-            fi
-            ./target/release/harc fmt "$tmp1" > "$tmp2"
-            if ! diff -q "$tmp1" "$tmp2" > /dev/null; then
-              echo "::error file=$f::harc fmt is not idempotent"
-              diff "$tmp1" "$tmp2" | head -40
-              fail=1
-            fi
-          done
-          exit $fail
+        # Keep companion/import context and require formatting to be a fixed point.
+        run: python3 tests/check_fixtures.py --harc ./target/release/harc --round-trip
 
   run-fixtures:
     # End-to-end: build harc + Verilator-compile each vendored DUT +

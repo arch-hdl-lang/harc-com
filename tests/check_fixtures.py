@@ -4,6 +4,8 @@ import argparse
 import os
 from pathlib import Path
 import subprocess
+import shutil
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 # Fragments not in the native fixture registry still need their base sources.
@@ -60,14 +62,29 @@ def accepted(status, output, expected):
     return status == 1 and expected in flat
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--harc", default="target/release/harc")
-    args = parser.parse_args()
+def format_fixtures(harc, fixtures, destination):
+    """Preserve relative import paths and require formatting to be a fixed point."""
+    shutil.copytree(fixtures, destination)
     failures = 0
-    checks = cases()
+    for source in sorted(fixtures.glob("*.harc")):
+        first = subprocess.run([harc, "fmt", str(source)], text=True, capture_output=True)
+        target = destination / source.name
+        if first.returncode:
+            print(f"::error file={source}::harc fmt failed\n{first.stderr}")
+            failures += 1
+            continue
+        target.write_text(first.stdout)
+        second = subprocess.run([harc, "fmt", str(target)], text=True, capture_output=True)
+        if second.returncode or second.stdout != first.stdout:
+            print(f"::error file={source}::harc fmt failed or is not idempotent\n{second.stderr}")
+            failures += 1
+    return failures
+
+
+def check_cases(harc, fixtures, checks):
+    failures = 0
     for names, expected in checks:
-        command = [str(Path(args.harc).resolve()), "check"] + [str(ROOT / "tests/fixtures" / name) for name in names]
+        command = [harc, "check"] + [str(fixtures / name) for name in names]
         run = subprocess.run(command, cwd=ROOT, env={**os.environ, "HARC_NO_LEARN": "1"}, text=True, capture_output=True)
         output = run.stdout + run.stderr
         if not accepted(run.returncode, output, expected):
@@ -75,7 +92,23 @@ def main():
             print(f"::error file=tests/fixtures/{names[-1]}::unexpected check outcome (expected {expected or 'success'})")
             print(output)
     print(f"{len(checks) - failures}/{len(checks)} fixture cases passed; every .harc fixture covered")
-    return bool(failures)
+    return failures
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--harc", default="target/release/harc")
+    parser.add_argument("--round-trip", action="store_true", help="format every fixture twice, then check the formatted inputs")
+    args = parser.parse_args()
+    harc = str(Path(args.harc).resolve())
+    checks = cases()
+    fixtures = ROOT / "tests/fixtures"
+    if args.round_trip:
+        with tempfile.TemporaryDirectory(prefix="harc-fmt-") as directory:
+            formatted = Path(directory) / "fixtures"
+            failures = format_fixtures(harc, fixtures, formatted)
+            return bool(failures + check_cases(harc, formatted, checks))
+    return bool(check_cases(harc, fixtures, checks))
 
 
 if __name__ == "__main__":

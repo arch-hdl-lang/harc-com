@@ -72,3 +72,7 @@ mapping. Parser/codegen examples documented as invalid must produce their
 specified source diagnostic with the normal error exit status; they are not
 skipped. The runner fails if an expected rejection becomes accepted, changes
 diagnostic, or crashes.
+
+The `--round-trip` mode formats every fixture twice, requires identical output,
+and checks the formatted copies with the same companions and expected outcomes.
+It preserves relative import paths in a temporary fixture tree.
