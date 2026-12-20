@@ -351,7 +351,7 @@ impl Walk<'_> {
         let original_source = self.source;
         self.source = source;
         self.expanding.push(name.to_owned());
-        self.scopes.push(bindings);
+        self.bind_scope(bindings, body.span);
         self.expr(&body);
         self.scopes.pop();
         self.expanding.pop();
@@ -535,7 +535,7 @@ impl Walk<'_> {
             }
             ExprKind::ForEachConstraint { var, iter, body } => {
                 self.expr(iter);
-                self.scopes.push(HashMap::from([(var.name.clone(), None)]));
+                self.bind_scope(HashMap::from([(var.name.clone(), None)]), var.span);
                 for x in body {
                     self.expr(x);
                 }
@@ -568,16 +568,30 @@ impl Walk<'_> {
         self.scopes.pop();
         self.source = source;
     }
-    fn let_stmt(&mut self, l: &LetStmt) {
-        if l.name.name == "_tb" && self.implicit.is_some() {
+    fn check_binding(&mut self, name: &str, span: Span) {
+        if name == "_tb"
+            && self.implicit.as_ref().is_some_and(|receiver| {
+                self.model
+                    .tests
+                    .values()
+                    .any(|tb| tb.as_ref() == Some(receiver))
+            })
+        {
             self.errors.push(PrivacyError {
                 source: self.source,
-                span: l.span,
-                message:
-                    "`_tb` is reserved for the bound testbench receiver; choose another local name"
-                        .into(),
+                span,
+                message: "`_tb` is reserved for the bound testbench receiver; choose another binding name".into(),
             });
         }
+    }
+    fn bind_scope(&mut self, bindings: HashMap<String, Option<String>>, span: Span) {
+        for name in bindings.keys() {
+            self.check_binding(name, span);
+        }
+        self.scopes.push(bindings);
+    }
+    fn let_stmt(&mut self, l: &LetStmt) {
+        self.check_binding(&l.name.name, l.name.span);
         if let Some(v) = &l.value {
             self.expr(v);
         }
@@ -627,7 +641,7 @@ impl Walk<'_> {
                 params.insert(p.name.name, named(p.ty.as_ref()));
             }
         }
-        self.scopes.push(params);
+        self.bind_scope(params, h.event.span);
         self.block(&h.body);
         self.scopes.pop();
     }
@@ -646,8 +660,7 @@ impl Walk<'_> {
             }
             StmtKind::For(x) => {
                 self.expr(&x.iter);
-                self.scopes
-                    .push(HashMap::from([(x.var.name.clone(), None)]));
+                self.bind_scope(HashMap::from([(x.var.name.clone(), None)]), x.var.span);
                 self.block(&x.body);
                 self.scopes.pop();
             }
@@ -758,11 +771,12 @@ impl Walk<'_> {
                     }
                 }
                 ComponentItem::Hookable(m) => {
-                    self.scopes.push(
+                    self.bind_scope(
                         m.params
                             .iter()
                             .map(|p| (p.name.name.clone(), named(p.ty.as_ref())))
                             .collect(),
+                        m.body.span,
                     );
                     for p in &m.params {
                         if let Some(v) = &p.default {
@@ -774,11 +788,12 @@ impl Walk<'_> {
                 }
                 ComponentItem::OnHandler(h) => self.handler(h),
                 ComponentItem::TargetTlmThread(t) => {
-                    self.scopes.push(
+                    self.bind_scope(
                         t.params
                             .iter()
                             .map(|p| (p.name.name.clone(), named(p.ty.as_ref())))
                             .collect(),
+                        t.body.span,
                     );
                     self.block(&t.body);
                     self.scopes.pop();
@@ -827,6 +842,9 @@ impl Walk<'_> {
 
 impl Walk<'_> {
     fn params(&mut self, params: &[Param]) {
+        for p in params {
+            self.check_binding(&p.name.name, p.name.span);
+        }
         self.scopes.push(
             params
                 .iter()
@@ -880,7 +898,7 @@ impl Walk<'_> {
                 }
             }
         }
-        self.scopes.push(params);
+        self.bind_scope(params, group.span);
         for item in &group.items {
             if let CoverItem::Point(point) = item {
                 self.expr(&point.target);

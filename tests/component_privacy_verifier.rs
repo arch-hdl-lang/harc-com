@@ -161,3 +161,41 @@ fn component_members_shadow_global_template_names() {
     let source = "property Secret\n self.count == 1\nend property Secret\nagent Vault\n private count : uint<8>\n Secret : uint<8>\n function value() -> uint<8>\n return Secret\n end function value\nend agent Vault";
     component_privacy::validate(&[parse(source)]).expect("member access is not property expansion");
 }
+
+#[test]
+fn bound_receiver_is_reserved_at_every_binding_site() {
+    let definitions = format!("{BOUND_TYPES}\nagent Source\n hookable receive(_tb: uint<8>)\n end receive\nend agent Source\nproperty Check(_tb: uint<8>)\n _tb == 0\nend property Check\npseq Seq(_tb: uint<8>)\n _tb == 0\nend pseq Seq\ntransaction Packet\n items : list<uint<8>>\nend transaction Packet\n");
+    for body in [
+        "for _tb in 0 .. 0\n _tb.count = 3\nend for",
+        "let src : Source\non src.receive(_tb) post\n _tb.count = 3\nend on",
+        "let src : Source\non src.receive post\n _tb.count = 3\nend on",
+        "assert Check(0)",
+        "assert Seq(0)",
+        "let p : Packet\nrandomize(p) with\n for _tb in p.items\n _tb > 0\n end for\nend randomize",
+    ] {
+        let source = format!("{definitions}\nimpl T for Tb\n run\n {body}\n end run\nend impl T");
+        let file = parse(&source);
+        let error = component_privacy::validate(&[file.clone()]).expect_err(body);
+        assert!(error.message.contains("reserved"), "{body}: {error:?}");
+        let error = harc::ir::lower::lower_program(&file).unwrap_err();
+        assert!(
+            format!("{error:?}").contains("reserved"),
+            "{body}: {error:?}"
+        );
+        let error = harc::codegen::cpp_tb::emit(&file).unwrap_err();
+        assert!(error.to_string().contains("reserved"), "{body}: {error:?}");
+        let ordinary = format!("{definitions}\ntest T\n run\n {body}\n end run\nend test T");
+        component_privacy::validate(&[parse(&ordinary)])
+            .expect("unbound test has no reserved receiver");
+    }
+}
+
+#[test]
+fn bound_receiver_is_reserved_in_extensions_and_coverage_payloads() {
+    let source = format!("{BOUND_TYPES}\nimpl T for Tb\nend impl T\nextend T\nfor _tb in 0 .. 0\n _tb.count = 3\nend for\nend extend T");
+    let error = component_privacy::validate(&[parse(&source)]).unwrap_err();
+    assert!(error.message.contains("reserved"), "{error:?}");
+    let source = format!("{BOUND_TYPES}\nagent Source\n hookable receive(v: uint<8>)\n end receive\nend agent Source\ncovergroup Cov @(src.receive(_tb) post)\n cp : cover _tb\nend covergroup Cov\nimpl T for Tb\n let src : Source\n let cov : Cov\nend impl T");
+    let error = component_privacy::validate(&[parse(&source)]).unwrap_err();
+    assert!(error.message.contains("reserved"), "{error:?}");
+}
