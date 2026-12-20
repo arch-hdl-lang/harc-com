@@ -101,5 +101,29 @@ fn method_cannot_overwrite_handle_with_value() {
     let file = merged(&SOURCE.replace("emit ticker.incoming(1)", "sb = sb"));
     let prog = lower::lower_program(&file).expect("method value assignment lowers");
     let error = tbir::emit(&prog, &file, &cpp_tb::EmitOpts::default()).unwrap_err();
-    assert!(error.to_string().contains("assignment to a ref field"), "{error}");
+    assert!(
+        error.to_string().contains("assignment to a ref field"),
+        "{error}"
+    );
+}
+
+#[test]
+fn testbench_ref_qualifiers_are_never_silently_discarded() {
+    for qualifier in [
+        "ref Board",
+        "const ref Board",
+        "ref Board default 0",
+        "const ref Board default 0",
+    ] {
+        let source = SOURCE.replace("    sb : Board\n", &format!("    sb : {qualifier}\n"));
+        let file = merged(&source);
+        let error = lower::lower_program(&file)
+            .expect_err("testbench refs must be rejected before desugaring");
+        assert!(
+            error
+                .to_string()
+                .contains("testbench ref field `sb` is not supported"),
+            "{error}"
+        );
+    }
 }
