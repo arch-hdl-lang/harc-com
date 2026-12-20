@@ -6350,6 +6350,20 @@ impl FuncBuilder<'_> {
         let Some(mut port) = self.as_port_ref(target)? else {
             return Ok(None);
         };
+        if self.ctx.sv_semantics {
+            let bindings = self.source_bindings(index);
+            let ports = self.source_ports(index);
+            let value = self.lower_expr_no_ports(index)?;
+            let local = self.fresh_temp();
+            self.assignment_sources.push(crate::ir::AssignmentSource {
+                block: crate::ir::BlockId(self.current as u32),
+                statement: self.blocks[self.current].stmts.len(), destination: local,
+                expression: Some(index.clone()), bindings, ports, declaration: Some(false),
+            });
+            self.push(Stmt::Assign(local, value));
+            port.lane = Some(crate::ir::LaneIndex::Var(Box::new(Expr::Local(local))));
+            return Ok(Some(port));
+        }
         port.lane = Some(match self.const_eval_index(index) {
             Some(lane) => crate::ir::LaneIndex::Const(lane),
             None => {

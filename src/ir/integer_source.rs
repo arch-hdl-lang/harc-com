@@ -37,10 +37,10 @@ fn literal(text: &str) -> Result<Expr, SizingError> {
     } else {
         (None, true, 10, text.as_str())
     };
-    // Intentionally fail before narrowing: values above u64 require typed wide
+    // Intentionally fail before narrowing: values above u128 require typed wide
     // literal leaves in the resolver, not a masked host-carrier approximation.
-    let mut value = u64::from_str_radix(digits, radix).map_err(|_| {
-        SizingError("literal value is unsupported (invalid digits, X/Z, or above 64 bits)")
+    let mut value = u128::from_str_radix(digits, radix).map_err(|_| {
+        SizingError("literal value is unsupported (invalid digits, X/Z, or above 128 bits)")
     })?;
     let width = match width {
         Some(width) => width,
@@ -53,8 +53,8 @@ fn literal(text: &str) -> Result<Expr, SizingError> {
                 2 => digits.len(),
                 _ => 0,
             };
-            if (signed && value > i32::MAX as u64)
-                || (!signed && (value > u32::MAX as u64 || digit_bits > 32))
+            if (signed && value > i32::MAX as u128)
+                || (!signed && (value > u32::MAX as u128 || digit_bits > 32))
             {
                 return Err(SizingError(
                     "unsized literal width is implementation-dependent; use an explicitly sized literal",
@@ -63,16 +63,45 @@ fn literal(text: &str) -> Result<Expr, SizingError> {
             32
         }
     };
-    if width < 64 {
-        value &= (1u64 << width) - 1;
+    if width < 128 {
+        value &= (1u128 << width) - 1;
     }
-    Ok(Expr::Literal {
-        value,
-        ty: if signed {
-            IrType::SInt(Some(width))
-        } else {
-            IrType::UInt(Some(width))
-        },
+    let ty = if signed {
+        IrType::SInt(Some(width))
+    } else {
+        IrType::UInt(Some(width))
+    };
+    if value <= u64::MAX as u128 {
+        return Ok(Expr::Literal {
+            value: value as u64,
+            ty,
+        });
+    }
+    let lower = Expr::Literal {
+        value: value as u64,
+        ty: ty.clone(),
+    };
+    let upper = Expr::Literal {
+        value: (value >> 64) as u64,
+        ty,
+    };
+    let inner = Expr::Binary(
+        BinOp::BitOr,
+        Box::new(lower),
+        Box::new(Expr::Binary(
+            BinOp::Shl,
+            Box::new(upper),
+            Box::new(Expr::Literal {
+                value: 64,
+                ty: IrType::UInt(Some(32)),
+            }),
+        )),
+    );
+    Ok(Expr::WidthCast {
+        kind: WidthCastKind::Resize,
+        width,
+        src_width: Some(width),
+        inner: Box::new(inner),
     })
 }
 
@@ -102,7 +131,7 @@ fn width_arg(expr: &AstExpr) -> Result<u32, SizingError> {
         ));
     };
     let Expr::Literal { value, .. } = literal(text)? else {
-        unreachable!()
+        return Err(SizingError("SV width conversion width must be in 1..=1024"));
     };
     if !(1..=1024).contains(&value) {
         return Err(SizingError("SV width conversion width must be in 1..=1024"));
@@ -141,6 +170,16 @@ pub fn lower_typed(
             port(&port_key(expr).ok_or(SizingError("unsupported DUT path"))?)
                 .ok_or(SizingError("source DUT reference has no captured binding"))?,
         ),
+        ExprKind::Index { target, index } => {
+            let key = format!(
+                "{}[]",
+                port_key(target).ok_or(SizingError("indexed SV expression requires a DUT port"))?
+            );
+            let mut selected =
+                port(&key).ok_or(SizingError("indexed DUT reference has no captured binding"))?;
+            selected.lane = Some(crate::ir::LaneIndex::Var(Box::new(lower_child(index)?)));
+            Expr::Port(selected)
+        }
         ExprKind::Call { callee, args } => {
             let ExprKind::Field { target, name } = callee.kind.as_ref() else {
                 return Err(SizingError("SV sizing does not support function calls"));

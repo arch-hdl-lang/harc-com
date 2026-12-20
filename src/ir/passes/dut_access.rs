@@ -140,6 +140,8 @@ pub struct DutInterfacePort {
     packed_lane_width: Option<u32>,
     packed_lane_type: Option<IrType>,
     unpacked_elements: Option<u32>,
+    index_is_zero_based: bool,
+    sv_packed_lane_type: Option<IrType>,
 }
 
 impl DutInterfacePort {
@@ -181,6 +183,8 @@ impl DutInterfacePort {
             packed_lane_width,
             packed_lane_type,
             unpacked_elements,
+            index_is_zero_based: true,
+            sv_packed_lane_type: None,
         }
     }
 
@@ -203,6 +207,8 @@ impl DutInterfacePort {
             packed_lane_width,
             packed_lane_type,
             unpacked_elements,
+            index_is_zero_based: true,
+            sv_packed_lane_type: None,
         }
     }
 
@@ -234,6 +240,19 @@ impl DutInterfacePort {
     pub fn packed_lane_type(&self) -> Option<&IrType> {
         self.packed_lane_type.as_ref()
     }
+
+    pub(crate) fn with_zero_based_index(mut self, value: bool) -> Self {
+        self.index_is_zero_based = value;
+        self
+    }
+
+    pub(crate) fn with_sv_packed_lane_type(mut self, value: Option<IrType>) -> Self {
+        self.sv_packed_lane_type = value;
+        self
+    }
+    pub fn sv_packed_lane_type(&self) -> Option<&IrType> { self.sv_packed_lane_type.as_ref() }
+
+    pub fn index_is_zero_based(&self) -> bool { self.index_is_zero_based }
 
     pub fn unpacked_elements(&self) -> Option<u32> {
         self.unpacked_elements
@@ -624,7 +643,7 @@ impl DutAccessPlan {
         let mut lines = vec![format!("dut={}", self.dut_type)];
         for port in self.interface.ports() {
             lines.push(format!(
-                "port:name={}:direction={:?}:width={:?}:type={:?}:packed_lane={:?}:packed_lane_type={:?}:unpacked_elements={:?}",
+                "port:name={}:direction={:?}:width={:?}:type={:?}:packed_lane={:?}:packed_lane_type={:?}:unpacked_elements={:?}:zero_based_index={}:sv_packed_lane_type={:?}",
                 port.name(),
                 port.direction(),
                 port.resolved_width(),
@@ -632,6 +651,8 @@ impl DutAccessPlan {
                 port.packed_lane_width(),
                 port.packed_lane_type(),
                 port.unpacked_elements(),
+                port.index_is_zero_based(),
+                port.sv_packed_lane_type(),
             ));
         }
         for probe in &self.probes {
@@ -1671,6 +1692,17 @@ fn validate_resolved_scalar_uses(
                                     "has no resolved scalar destination type",
                                 )
                             })?;
+                        if let Some(rows) = &function.sv_writes {
+                            let row = rows.iter().find(|row| row.block.index() == block_index
+                                && row.statement.is_some_and(|i| std::ptr::eq(&block.stmts[i], stmt)))
+                                .ok_or_else(|| use_error(function.id, &function.name, block_index, port, "missing prepared SV write"))?;
+                            let converted = if row.expression.ty.signed { IrType::SInt(Some(row.expression.ty.width)) }
+                                else { IrType::UInt(Some(row.expression.ty.width)) };
+                            if converted != destination && !(destination == IrType::Bool && converted == IrType::UInt(Some(1))) {
+                                return Err(use_error(function.id, &function.name, block_index, port, "prepared SV write type mismatch"));
+                            }
+                            continue;
+                        }
                         validate_contextual_scalar_value(
                             prog,
                             function,

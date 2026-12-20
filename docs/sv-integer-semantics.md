@@ -20,7 +20,7 @@ The input program is not mutated. Generated C++ identifies `sv-scalar-v1`; the
 mode participates in the CLI native build fingerprint to prevent cross-mode
 binary reuse.
 
-This stage supports 1–64-bit scalar local assignments, ordinary arithmetic except
+This stage supports 1–128-bit scalar local assignments, ordinary arithmetic except
 `/` and `%`, bitwise/logical/comparison/conditional expressions, immediate
 `assert`/`assume`,
 `if`/`elsif`/`else`, `while`, `break`/`continue`, logging of local/scalar DUT values, and fixed
@@ -36,11 +36,24 @@ Unresolved assignments or conditions, wider values, division/remainder,
 `for`/`repeat` synthetic counters, `wait until`, concurrent assertions,
 host state, constraints, and other schemas are rejected.
 Calls remain outside the source adapter. Direct whole scalar DUT ports of
-1–64 bits support reads, writes, predicates and diagnostics. The elaborated
+1–128 bits support reads, writes, predicates and hexadecimal diagnostics. The elaborated
 interface catalog supplies width, signedness and direction; missing/unresolved
-metadata and writes to outputs fail explicitly. Indexed ports, unpacked arrays,
-probes and aggregate member paths remain unsupported. Ordinary local reads stay
+metadata and writes to outputs fail explicitly. Packed lane selections and zero-based unpacked element accesses support
+constant and dynamic indices. Packed storage is limited to 128 bits; the current
+SV interface reader supports unpacked elements up to 64 bits. Unnamed packed selections are unsigned; elements of a named signed type and
+unpacked elements retain their declared signedness.
+Nonzero-based unpacked ranges, ascending/nonzero-based packed ranges, probes
+and aggregate member paths are explicitly rejected. Ordinary local reads stay
 sampled across waits; later DUT changes do not change the saved local.
+Indices are evaluated at their resolved source width before any host narrowing.
+Negative or out-of-range indices read zero and ignore writes, including in log
+and failure messages. This is HARC's deterministic two-state policy, not a claim
+of native four-state/OOB simulator parity. The oracle uses explicit guards for
+these cases because tested simulators differed. Wide `:x`/`:X` diagnostics keep
+all declared bits; non-hexadecimal formatting above 64 bits is rejected.
+Values/literals above 128 bits, including wider packed storage even when selecting
+a narrow lane, remain unsupported.
+
 Only monolithic TB-IR emission is enabled; native/v1, split/common layouts,
 multithreaded emission, cosimulation, and `--check-backends` are rejected. The mode
 never falls back silently to legacy expression emission. SV simulation defers
@@ -51,6 +64,14 @@ fit rules to SV preparation; direct sized literals in predicates retain their
 source width. Other frontend checks remain in force, including legacy
 mixed-sign operand restrictions. `harc check` still uses the existing rules; it
 does not certify SV-mode support.
+
+The indexed/wide regression is `tests/fixtures/sv_integer_indexed_test.harc`:
+
+```sh
+harc sim --integer-semantics sv --sv tests/dut/sv_integer_indexed.sv \
+  --top SvIntegerIndexed tests/fixtures/sv_integer_indexed_test.harc \
+  --outdir /tmp/harc-sv-indexed
+```
 
 The DUT/conversion regression is `tests/fixtures/sv_integer_ports_test.harc`:
 
@@ -93,11 +114,11 @@ statements, local types, or block layout must discard it before running the
 preview. The CLI runs the preview directly after lowering and verification.
 
 Each local assignment is reported as resolved or `UNRESOLVED`; command success
-means inspection completed, not full conformance. Calls, fields/ports, width
-methods/casts, wrapping operators, and non-local destinations remain unsupported
-by the source adapter. Literal values above 64 bits are retained in the source
-metadata but explicitly unresolved until typed wide literal values are supported;
-a wider declared literal width is supported when the value fits. Unsized literals
+means inspection completed, not full conformance. General calls, wrapping
+operators, and non-local destinations remain outside this local inspection pass.
+Port expressions require the resolved interface metadata supplied by SV-mode
+code generation. Explicit width methods/casts and sized literal values through
+128 bits are supported by the source adapter. Unsized literals
 are resolved only in the common 32-bit subset: positive decimal values through
 `2147483647`, and based literals whose value and digit count fit 32 bits. Larger
 unsized values or longer based spellings require explicit size. Local probes on

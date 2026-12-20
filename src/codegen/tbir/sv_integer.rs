@@ -4,21 +4,21 @@ use crate::ir::integer_semantics::{Conversion, TypedExpr, TypedExprKind};
 use crate::ir::{BinOp, Expr, UnOp};
 
 fn mask(width: u32) -> String {
-    if width == 64 {
-        "UINT64_MAX".into()
+    if width == 128 {
+        "~static_cast<_harc_u128>(0)".into()
     } else {
-        format!("{}ULL", (1u64 << width) - 1)
+        format!("((static_cast<_harc_u128>(1) << {width}) - 1)")
     }
 }
 fn normalized(value: String, width: u32) -> String {
-    format!("((uint64_t)({value}) & {})", mask(width))
+    format!("(static_cast<_harc_u128>({value}) & ({}))", mask(width))
 }
 fn extend(value: String, width: u32) -> String {
-    if width == 64 {
+    if width == 128 {
         value
     } else {
-        let sign = 1u64 << (width - 1);
-        format!("((({value}) ^ {sign}ULL) - {sign}ULL)")
+        let sign = format!("(static_cast<_harc_u128>(1) << {})", width - 1);
+        format!("((({value}) ^ {sign}) - {sign})")
     }
 }
 
@@ -27,9 +27,9 @@ pub(super) fn render(
     expr: &TypedExpr,
     leaf: &impl Fn(&Expr) -> Result<String, EmitError>,
 ) -> Result<String, EmitError> {
-    if !(1..=64).contains(&expr.ty.width) {
+    if !(1..=128).contains(&expr.ty.width) {
         return Err(EmitError(
-            "SV integer mode currently supports widths 1..=64".into(),
+            "SV integer mode currently supports widths 1..=128".into(),
         ));
     }
     let recurse = |e: &TypedExpr| render(e, leaf);
@@ -68,15 +68,15 @@ pub(super) fn render(
             }
             if matches!(op, BinOp::Shl | BinOp::Shr) {
                 let symbol = if *op == BinOp::Shl { "<<" } else { ">>" };
-                format!("([](uint64_t v, uint64_t n) -> uint64_t {{ return n >= {}ULL ? 0ULL : (v {symbol} n); }}({left}, {right}))", a.ty.width)
+                format!("([](_harc_u128 v, _harc_u128 n) -> _harc_u128 {{ return n >= {}ULL ? 0ULL : (v {symbol} n); }}({left}, {right}))", a.ty.width)
             } else {
                 if matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
                     && a.ty.signed
                     && b.ty.signed
                 {
-                    let sign = 1u64 << (a.ty.width - 1);
-                    left = format!("(({left}) ^ {sign}ULL)");
-                    right = format!("(({right}) ^ {sign}ULL)");
+                    let sign = format!("(static_cast<_harc_u128>(1) << {})", a.ty.width - 1);
+                    left = format!("(({left}) ^ {sign})");
+                    right = format!("(({right}) ^ {sign})");
                 }
                 let symbol = match op {
                     BinOp::Add => "+",
@@ -115,11 +115,11 @@ pub(super) fn render_sink(
     leaf: &impl Fn(&Expr) -> Result<String, EmitError>,
 ) -> Result<String, EmitError> {
     let bits = render(expr, leaf)?;
-    if !expr.ty.signed {
+    if !expr.ty.signed || expr.ty.width > 64 {
         return Ok(bits);
     }
     let bits = extend(bits, expr.ty.width);
-    Ok(format!("([](uint64_t bits) -> int64_t {{ return (bits & (1ULL << 63)) ? (-static_cast<int64_t>(~bits) - 1) : static_cast<int64_t>(bits); }}({bits}))"))
+    Ok(format!("([](uint64_t bits) -> int64_t {{ return (bits & (1ULL << 63)) ? (-static_cast<int64_t>(~bits) - 1) : static_cast<int64_t>(bits); }}(static_cast<uint64_t>({bits})))"))
 }
 
 #[cfg(test)]
@@ -143,7 +143,7 @@ mod tests {
     #[test]
     fn unsupported_widths_and_division_fail_closed() {
         for expr in [
-            literal(1, 65, false),
+            literal(1, 129, false),
             binary(BinOp::Div, literal(4, 8, false), literal(2, 8, false)),
         ] {
             let typed = resolve(&expr, &|_| None, None).unwrap();
@@ -202,7 +202,7 @@ mod tests {
         ];
         let path = std::env::temp_dir().join(format!("harc-sv-render-{}", std::process::id()));
         std::fs::create_dir_all(&path).unwrap();
-        let mut source = String::from("#include <cstdint>\n#include <cassert>\nint main(){\n");
+        let mut source = String::from("#include <cstdint>\n#include <cassert>\nusing _harc_u128 = unsigned __int128;\nint main(){\n");
         for (expr, width, signed, expected) in cases {
             let ty = if signed {
                 IrType::SInt(Some(width))
@@ -212,6 +212,55 @@ mod tests {
             let typed = resolve(&expr, &|_| None, Some(ty)).unwrap();
             let cpp = render_sink(&typed, &|_| unreachable!()).unwrap();
             source.push_str(&format!("assert((uint64_t)({cpp}) == {expected}ULL);\n"));
+        }
+        let wide_cases = [
+            (
+                binary(BinOp::Shl, literal(1, 128, false), literal(127, 32, false)),
+                "(static_cast<_harc_u128>(1) << 127)",
+            ),
+            (
+                binary(BinOp::Shl, literal(1, 128, false), literal(128, 32, false)),
+                "0",
+            ),
+            (
+                binary(
+                    BinOp::Shl,
+                    literal(1, 128, false),
+                    binary(BinOp::Shl, literal(1, 128, false), literal(100, 32, false)),
+                ),
+                "0",
+            ),
+            (
+                Expr::Unary(UnOp::BitNot, Box::new(literal(0, 128, false))),
+                "~static_cast<_harc_u128>(0)",
+            ),
+            (
+                Expr::Unary(UnOp::Neg, Box::new(literal(1, 65, true))),
+                "((static_cast<_harc_u128>(1) << 65)-1)",
+            ),
+            (
+                binary(
+                    BinOp::Lt,
+                    Expr::Unary(UnOp::Neg, Box::new(literal(1, 128, true))),
+                    literal(0, 128, true),
+                ),
+                "1",
+            ),
+            (
+                binary(
+                    BinOp::Mul,
+                    Expr::Unary(UnOp::BitNot, Box::new(literal(0, 128, false))),
+                    literal(2, 128, false),
+                ),
+                "(~static_cast<_harc_u128>(0)-1)",
+            ),
+        ];
+        for (expr, expected) in wide_cases {
+            let typed = resolve(&expr, &|_| None, None).unwrap();
+            let cpp = render_sink(&typed, &|_| unreachable!()).unwrap();
+            source.push_str(&format!(
+                "assert(static_cast<_harc_u128>({cpp}) == ({expected}));\n"
+            ));
         }
         // Lambda temporaries must not shadow user locals in argument expressions.
         source.push_str("uint64_t v=1, n=1; int64_t bits=-128;\n");

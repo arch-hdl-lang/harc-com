@@ -139,7 +139,7 @@ fn incomplete_or_unsupported_dut_metadata_fails_closed() {
         Some(DutInterfacePort::new(
             "narrow_out",
             PortDirection::Out,
-            65,
+            129,
             None,
             None,
         )),

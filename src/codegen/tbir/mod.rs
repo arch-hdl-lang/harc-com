@@ -374,11 +374,22 @@ pub fn emit(prog: &TbProgram, file: &SourceFile, opts: &EmitOpts) -> Result<Stri
         if opts.mt || opts.cosim.is_some() {
             return Err(EmitError("SV integer semantics currently requires monolithic single-thread emission without cosim".into()));
         }
-        let prepared = sv_prepare::prepare(prog, opts)?;
         let mut inner_opts = opts.clone();
+        if let Some(interface) = &opts.dut_interface {
+            let ports = interface.ports().iter().cloned().map(|port| {
+                if let Some(width) = port.packed_lane_width() {
+                    let ty = port.sv_packed_lane_type().or_else(|| port.packed_lane_type()).cloned()
+                        .unwrap_or(ir::IrType::UInt(Some(width)));
+                    port.with_packed_lane_type(ty)
+                } else { port }
+            }).collect();
+            inner_opts.dut_interface = Some(ir::passes::dut_access::DutInterfaceCatalog::new(interface.dut_type(), ports)
+                .map_err(|e| EmitError(e.to_string()))?);
+        }
+        let prepared = sv_prepare::prepare(prog, &inner_opts)?;
         inner_opts.sv_integer_semantics = false;
         let cpp = emit(&prepared, file, &inner_opts)?;
-        return Ok(format!("// HARC integer semantics: sv-scalar-v1 (experimental)\n{cpp}"));
+        return Ok(format!("// HARC integer semantics: sv-scalar-v1 (experimental)\n#include <iterator>\n{cpp}"));
     }
     if prog.requires_sv_preparation {
         return Err(EmitError("SV-lowered IR requires SV integer semantics preparation".into()));

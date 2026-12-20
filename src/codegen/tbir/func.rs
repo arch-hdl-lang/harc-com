@@ -3807,7 +3807,15 @@ fn emit_stmt(
                 let row = rows.iter().find(|row| row.statement.is_some_and(|i| std::ptr::eq(&func.blocks[row.block.index()].stmts[i], s)))
                     .ok_or_else(|| EmitError("SV DUT write has no resolved expression".into()))?;
                 let value = super::sv_integer::render(&row.expression, &|leaf| super::expr::sv_leaf_cpp(cx, leaf))?;
-                writeln!(out, "{pad}harc_rt::harc_assign({sig}, {value});").ok();
+                if let Some((index,bound,packed)) = super::expr::sv_index_cpp(cx,p)? {
+                    let write = if let Some(width) = packed {
+                        let mask = if width == 128 { "~static_cast<_harc_u128>(0)".to_string() }
+                            else { format!("((static_cast<_harc_u128>(1) << {width}) - 1)") };
+                        format!("unsigned shift = static_cast<unsigned>(idx) * {width}; auto mask = ({mask}) << shift; harc_rt::harc_assign(signal, (static_cast<_harc_u128>(harc_rt::harc_read(signal)) & ~mask) | ((bits << shift) & mask));")
+                    } else { "harc_rt::harc_assign(signal[static_cast<size_t>(idx)], bits);".to_string() };
+                    let bound = if packed.is_some() { bound } else { "std::size(signal)".into() };
+                    writeln!(out, "{pad}([](auto& signal, _harc_u128 idx, _harc_u128 bits) {{ if (idx < {bound}) {{ {write} }} }}({sig}, {index}, {value}));").ok();
+                } else { writeln!(out, "{pad}harc_rt::harc_assign({sig}, {value});").ok(); }
                 return Ok(());
             }
             match &p.lane {
