@@ -1003,6 +1003,7 @@ impl Checker {
                 }
             }
             ExprKind::Unary { expr, .. }
+            | ExprKind::Ref(expr)
             | ExprKind::Paren(expr)
             | ExprKind::ForkCall { call: expr }
             | ExprKind::NamedArg { value: expr, .. } => self.expr(expr, scope),
