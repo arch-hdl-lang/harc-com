@@ -1824,11 +1824,7 @@ impl FuncBuilder<'_> {
                 // v1 has no rejection for an unresolved name: it emits
                 // the identifier verbatim (`int64_t x = nosuchthing;`),
                 // which the C++ compiler rejects as undeclared.
-                Err(not_implemented(
-                    &format!("the unresolved name `{}`", id.name),
-                    "",
-                    V1Status::EmitsUncompilable,
-                ))
+                Err(LowerError::Invalid(format!("unknown identifier `{}`", id.name)))
             }
             ExprKind::Field { target, name } => {
                 self.reject_inactive_target_state_root(target)?;

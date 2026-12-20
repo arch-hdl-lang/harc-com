@@ -147,22 +147,22 @@ fn wide_default_out_of_range_is_rejected() {
         (
             "signed_2_pow_64",
             "a : sint<65> default 0x1_0000_0000_0000_0000",
-            "needs 65 bits of magnitude, which does not fit its declared sint<65>",
+            "does not fit sint<65>",
         ),
         (
             "signed_below_min",
             "a : sint<65> default -0x1_0000_0000_0000_0001",
-            "needs 65 bits of magnitude, which does not fit its declared sint<65>",
+            "does not fit sint<65>",
         ),
         (
             "unsigned_too_wide",
             "a : uint<70> default 0x40_0000_0000_0000_0000",
-            "needs 71 bits of magnitude, which does not fit its declared uint<70>",
+            "does not fit uint<70>",
         ),
         (
             "unsigned_negative",
             "a : uint<200> default -1",
-            "is negative, but the field is unsigned (uint<200>)",
+            "does not fit uint<200>",
         ),
     ] {
         let source = write(

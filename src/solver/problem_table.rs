@@ -149,11 +149,11 @@ pub fn build_typed_solver_problem_table(file: &SourceFile) -> TypedSolverProblem
 /// does **not** collect: those in component method bodies, `on`
 /// handlers, lifecycle phases, transactor bodies and free functions.
 ///
-/// This is a **validation-only** table and deliberately a separate
+/// This is a component validation and semantic site-identity table, deliberately separate
 /// function rather than more arms in `collect_randomize_sites`. The
 /// main table assigns stable semantic `problem_id`s that both backends
 /// bake into emitted symbol names. These entries are built purely to be
-/// read for their `LowerError`s and never reach emission.
+/// checked for `LowerError`s; valid IDs also seed component randomization.
 pub fn build_component_scope_problem_table(file: &SourceFile) -> TypedSolverProblemTable {
     let sites = collect_component_randomize_sites(file);
     // Collect first, and return before `elaborate_constraints` when
@@ -384,15 +384,18 @@ fn collect_component_items(
                         }
                     }
                 }
-                collect_block(&h.body, &mut env, owner, source_id, out);
+                let mut trigger = String::new();
+                crate::pretty::print_expr(&mut trigger, &h.event);
+                collect_block(&h.body, &mut env, &format!("{owner} on {trigger}"), source_id, out);
             }
             ComponentItem::Hookable(h) => {
                 extend_env_with_params(&mut env, &h.params);
-                collect_block(&h.body, &mut env, owner, source_id, out);
+                collect_block(&h.body, &mut env, &format!("{owner} method {}", h.name.name), source_id, out);
             }
             ComponentItem::TargetTlmThread(t) => {
                 extend_env_with_params(&mut env, &t.params);
-                collect_block(&t.body, &mut env, owner, source_id, out);
+                let method = t.method.segments.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(".");
+                collect_block(&t.body, &mut env, &format!("{owner} thread {method}"), source_id, out);
             }
             // Reached only from a `testbench`, and a `testbench` is
             // either bound by `impl ... for` — in which case
@@ -405,8 +408,8 @@ fn collect_component_items(
             // property of the desugarer, not of this walk, and a
             // duplicate diagnostic costs a caller nothing: both tables
             // produce the same error and the first one wins.
-            ComponentItem::Lifecycle(_, block) => {
-                collect_block(block, &mut env, owner, source_id, out);
+            ComponentItem::Lifecycle(phase, block) => {
+                collect_block(block, &mut env, &format!("{owner} lifecycle {phase:?}"), source_id, out);
             }
             // `watchdog disabled` suppresses all codegen for the
             // block, body included, so nothing written there can reach
@@ -418,7 +421,7 @@ fn collect_component_items(
             // way. It stays so that allowing a body later cannot
             // silently start refusing a suppressed block.
             ComponentItem::Watchdog(w) if !w.disabled => {
-                collect_block(&w.body, &mut env, owner, source_id, out);
+                collect_block(&w.body, &mut env, &format!("{owner} watchdog"), source_id, out);
             }
             ComponentItem::Field(_)
             | ComponentItem::Connect(_)

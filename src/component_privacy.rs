@@ -50,7 +50,7 @@ struct Member {
     params: Vec<Param>,
     method: bool,
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Model {
     members: HashMap<String, HashMap<String, Member>>,
     functions: HashMap<String, Option<String>>,
@@ -59,6 +59,9 @@ struct Model {
     records: HashMap<String, HashMap<String, Option<String>>>,
     has_private: bool,
     templates: HashMap<String, (Vec<Param>, Expr, SourceId)>,
+    packages: HashMap<String, (PackageDecl, SourceId)>,
+    components: HashMap<String, (Item, SourceId)>,
+    extensions: Vec<(ExtendDecl, SourceId)>,
 }
 impl Model {
     fn add(&mut self, owner: &str, items: &[ComponentItem]) {
@@ -86,14 +89,43 @@ impl Model {
                 _ => continue,
             };
             self.has_private |= member.private;
-            members.insert(name.clone(), member);
+            // A duplicate declaration must never make a private member public.
+            match members.entry(name.clone()) {
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    if !entry.get().private {
+                        entry.insert(member);
+                    }
+                }
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(member);
+                }
+            }
         }
     }
     fn build(files: &[SourceFile]) -> Self {
         let mut m = Self::default();
         for file in files {
             for (item_index, item) in file.items.iter().enumerate() {
+                if matches!(
+                    item,
+                    Item::Agent(_)
+                        | Item::Env(_)
+                        | Item::Scoreboard(_)
+                        | Item::Sequencer(_)
+                        | Item::Transactor(_)
+                ) {
+                    m.components.insert(
+                        item.as_construct().name().name.clone(),
+                        (item.clone(), file.item_source(item_index)),
+                    );
+                }
                 match item {
+                    Item::Package(p) => {
+                        m.packages.insert(
+                            p.name.name.clone(),
+                            (p.clone(), file.item_source(item_index)),
+                        );
+                    }
                     Item::Property(p) => {
                         m.templates.insert(
                             p.name.name.clone(),
@@ -189,8 +221,9 @@ impl Model {
             }
         }
         for file in files {
-            for item in &file.items {
+            for (i, item) in file.items.iter().enumerate() {
                 if let Item::Extend(e) = item {
+                    m.extensions.push((e.clone(), file.item_source(i)));
                     if let ExtendBody::Test(items) = &e.body {
                         if let Some(name) = e.target.segments.last() {
                             if let Some(lets) = m.test_lets.get_mut(&name.name) {
@@ -210,6 +243,35 @@ impl Model {
             }
         }
         m
+    }
+    fn activate(&mut self, apply: &ApplyDecl, seen: &mut std::collections::HashSet<String>) {
+        let name = apply
+            .path
+            .segments
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>()
+            .join(".");
+        if !seen.insert(name.clone()) {
+            return;
+        }
+        let Some((package, source)) = self.packages.get(&name).cloned() else {
+            return;
+        };
+        for item in package.items {
+            match item {
+                Item::Extend(e) => {
+                    if e.target.segments.len() == 1 {
+                        if let ExtendBody::Component(items) = &e.body {
+                            self.add(&e.target.segments[0].name, items);
+                        }
+                        self.extensions.push((e, source));
+                    }
+                }
+                Item::Apply(a) => self.activate(&a, seen),
+                _ => {}
+            }
+        }
     }
     fn member(&self, owner: &str, name: &str) -> Option<&Member> {
         self.members.get(owner)?.get(name)
@@ -916,7 +978,10 @@ impl Walk<'_> {
         match item {
             Item::Package(p) => {
                 for item in &p.items {
-                    self.declaration(item, false);
+                    // Package extensions are checked when explicitly applied.
+                    if !matches!(item, Item::Extend(_) | Item::Apply(_)) {
+                        self.declaration(item, false);
+                    }
                 }
             }
             Item::Agent(c) | Item::Env(c) | Item::Scoreboard(c) | Item::Sequencer(c) => {
@@ -1039,7 +1104,8 @@ impl Walk<'_> {
 /// Validate original sources before testbench expansion or backend emission.
 /// Access is granted by the enclosing component type, never by the receiver's
 /// storage location, its reference binding, or the source file.
-pub fn validate(files: &[SourceFile]) -> Result<(), PrivacyError> {
+pub fn diagnostics(files: &[SourceFile]) -> Vec<PrivacyError> {
+    let mut errors = Vec::new();
     // Package-contained component types are not lowered as component
     // implementations today. Reject private declarations there rather than
     // conflating a package member with a same-named top-level type.
@@ -1098,19 +1164,38 @@ pub fn validate(files: &[SourceFile]) -> Result<(), PrivacyError> {
             if let Some(e) =
                 packaged_private(std::slice::from_ref(item), file.item_source(i), false)
             {
-                return Err(e);
+                errors.push(e);
             }
         }
     }
-    let model = Model::build(files);
-    if !model.has_private {
-        return Ok(());
+    let mut model = Model::build(files);
+    let mut global_applies = std::collections::HashSet::new();
+    for file in files {
+        for item in &file.items {
+            if let Item::Apply(apply) = item {
+                model.activate(apply, &mut global_applies);
+            }
+        }
     }
-    let mut errors = Vec::new();
+    if !model.has_private {
+        return errors;
+    }
     for file in files {
         for (i, item) in file.items.iter().enumerate() {
+            let scoped = if let Item::Test(test) = item {
+                let mut scoped = model.clone();
+                let mut seen = global_applies.clone();
+                for item in &test.items {
+                    if let TestItem::Apply(apply) = item {
+                        scoped.activate(apply, &mut seen);
+                    }
+                }
+                Some(scoped)
+            } else {
+                None
+            };
             let mut w = Walk {
-                model: &model,
+                model: scoped.as_ref().unwrap_or(&model),
                 owner: None,
                 implicit: None,
                 scopes: vec![HashMap::new()],
@@ -1130,12 +1215,19 @@ pub fn validate(files: &[SourceFile]) -> Result<(), PrivacyError> {
             let Item::Test(test) = item else {
                 continue;
             };
+            let mut scoped = model.clone();
+            let mut seen = global_applies.clone();
+            for item in &test.items {
+                if let TestItem::Apply(apply) = item {
+                    scoped.activate(apply, &mut seen);
+                }
+            }
             let implicit = test.for_testbench.as_ref().map(|n| n.name.clone());
             let mut scope = HashMap::new();
-            if let Some(lets) = model.test_lets.get(&test.name.name) {
+            if let Some(lets) = scoped.test_lets.get(&test.name.name) {
                 for l in lets {
                     let resolver = Walk {
-                        model: &model,
+                        model: &scoped,
                         owner: None,
                         implicit: implicit.clone(),
                         scopes: vec![scope.clone()],
@@ -1149,8 +1241,57 @@ pub fn validate(files: &[SourceFile]) -> Result<(), PrivacyError> {
                     scope.insert(l.name.name.clone(), ty);
                 }
             }
+            // Component implementations can capture test instances. Check
+            // each reachable implementation and its active extensions in that
+            // test's scope, granting rights only to the implementation owner.
+            let mut pending: Vec<String> = scope.values().flatten().cloned().collect();
+            pending.extend(implicit.iter().cloned());
+            let mut visited = std::collections::HashSet::new();
+            while let Some(owner) = pending.pop() {
+                if !visited.insert(owner.clone()) {
+                    continue;
+                }
+                if let Some(members) = scoped.members.get(&owner) {
+                    pending.extend(members.values().filter_map(|m| m.ty.clone()));
+                }
+                let mut captures = scope.clone();
+                if let Some(members) = scoped.members.get(&owner) {
+                    captures.retain(|name, _| !members.contains_key(name));
+                }
+                if let Some((component, source)) = scoped.components.get(&owner) {
+                    let mut w = Walk {
+                        model: &scoped,
+                        owner: None,
+                        implicit: None,
+                        scopes: vec![captures.clone()],
+                        source: *source,
+                        literal_span: None,
+                        errors: &mut errors,
+                        expanding: Vec::new(),
+                    };
+                    w.declaration(component, true);
+                }
+                for (extension, source) in &scoped.extensions {
+                    if extension.target.segments.len() != 1
+                        || extension.target.segments[0].name != owner
+                    {
+                        continue;
+                    }
+                    let mut w = Walk {
+                        model: &scoped,
+                        owner: None,
+                        implicit: None,
+                        scopes: vec![captures.clone()],
+                        source: *source,
+                        literal_span: None,
+                        errors: &mut errors,
+                        expanding: Vec::new(),
+                    };
+                    w.declaration(&Item::Extend(extension.clone()), true);
+                }
+            }
             let mut group_types: Vec<String> = scope.values().flatten().cloned().collect();
-            if let Some(members) = implicit.as_ref().and_then(|name| model.members.get(name)) {
+            if let Some(members) = implicit.as_ref().and_then(|name| scoped.members.get(name)) {
                 group_types.extend(members.values().filter_map(|m| m.ty.clone()));
             }
             for definition in files {
@@ -1162,7 +1303,7 @@ pub fn validate(files: &[SourceFile]) -> Result<(), PrivacyError> {
                         continue;
                     }
                     let mut walker = Walk {
-                        model: &model,
+                        model: &scoped,
                         owner: None,
                         implicit: implicit.clone(),
                         scopes: vec![scope.clone()],
@@ -1176,5 +1317,10 @@ pub fn validate(files: &[SourceFile]) -> Result<(), PrivacyError> {
             }
         }
     }
-    errors.into_iter().next().map_or(Ok(()), Err)
+    errors
+}
+
+/// Validate access for callers that need an immediate failure.
+pub fn validate(files: &[SourceFile]) -> Result<(), PrivacyError> {
+    diagnostics(files).into_iter().next().map_or(Ok(()), Err)
 }

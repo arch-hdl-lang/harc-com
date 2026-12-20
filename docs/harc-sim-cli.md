@@ -246,3 +246,19 @@ recomputes every shard and `write_if_changed` reuses whatever matches.
 ### Log buffering
 
 File reports are buffered until close. Error, fatal and assertion failure reports flush immediately. Set `HARC_LOG_FLUSH=1` to flush each file report immediately.
+
+### Randomize stream stability
+
+For a fixed seed, source filename, and solver/toolchain version, comments,
+whitespace, unrelated declarations, and logging that does not change execution
+order preserve randomize draws. This includes sites in component methods.
+Site identity uses the source name, owning context, target, transaction type,
+and occurrence within that owner's target-and-transaction group, rather than source
+byte offsets. Each site's call count still determines its next draw.
+
+Renaming a source, owner, target, or transaction, inserting/reordering randomize
+sites in the same group, changing constraints, or changing execution/call order
+can change draws. Streams are not guaranteed identical across compiler or solver
+versions. This change intentionally updates the old offset-based component
+streams; replay older failures with the original compiler. Trace source-location
+metadata may change after edits even when the sampled values stay identical.

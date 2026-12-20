@@ -1394,7 +1394,7 @@ tseq ForwardTimed(seed: uint<8>) -> TSeq<uint<16>>
     end for
 end tseq ForwardTimed
 
-tseq CopyScalarValues(values: TSeq<uint<32>>) -> TSeq<uint<32>>
+tseq CopyScalarValues(values: TSeq<uint<16>>) -> TSeq<uint<16>>
     for value in values
         yield value
     end for
@@ -8700,7 +8700,7 @@ end test WrongArity
     );
     assert!(!output.status.success(), "wrong-arity suite passed");
     assert!(
-        log.contains("tseq `Pair` takes 2 argument(s), call passes 1"),
+        log.contains("E_ARITY") && log.contains("`Pair` expects 2 arguments, but 1 supplied"),
         "wrong diagnostic:\n{log}"
     );
     assert!(

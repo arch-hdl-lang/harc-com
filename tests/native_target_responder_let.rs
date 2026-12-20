@@ -15,7 +15,7 @@ transactor B10Target bound to B10Bus
 
     thread bus.read(addr: uint<8>)
         let snapshot : uint<32> = reads
-        reads = reads + 1
+        reads = (reads as uint<32>) +% 1
         if addr < 8
             return 100 + snapshot
         else

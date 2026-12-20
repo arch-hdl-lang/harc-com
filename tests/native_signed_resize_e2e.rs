@@ -188,7 +188,7 @@ end impl SignedResizeType
         .expect("run harc");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        !output.status.success() && stderr.contains("signed 16-bit value"),
+        !output.status.success() && stderr.contains("signedness mismatch") && stderr.contains("sint<16>"),
         "signed resize result must be typed sint<16>:\nstdout:\n{}\nstderr:\n{stderr}",
         String::from_utf8_lossy(&output.stdout)
     );

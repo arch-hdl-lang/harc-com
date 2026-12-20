@@ -19,14 +19,9 @@ clone:
 cp ../arch-com/stdlib/Bus*.arch stdlib/
 ```
 
-## Search order in `harc sim`
+## Search order
 
-1. `$HARC_LIB_PATH` (colon-separated, like `PATH`)
-2. `<input-dir>/stdlib/`, `./stdlib/`
-3. `<input-dir>/../arch-com/stdlib/`, `<input-dir>/../arch-com/examples/`
-4. `../arch-com/stdlib/`, `../arch-com/examples/`
-
-The vendored copies in this directory cover paths 2-3 — CI uses them
-when no sibling arch-com is available. A developer with a sibling
-arch-com clone gets fresh upstream copies via the higher-priority
-search entries automatically.
+Imports resolve relative to each importing file. See
+[Source semantic checking](../docs/semantic-checking.md#strict-imports) for the
+strict resolution rules and search order. Missing imports are errors;
+`HARC_LIB_PATH` supplies additional library roots.
