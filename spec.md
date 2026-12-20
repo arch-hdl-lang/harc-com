@@ -227,7 +227,7 @@ for _ in 1 .. 10
 end for
 ```
 
-A bare `wait N cycles` (§7.4) is the cleaner form when the loop body is *only* the wait. Use a real loop variable name (`for i in 0 .. N`) when the body actually consumes the index; use `_` when the body does not. **The range is inclusive of both endpoints** — `for i in 0 .. N` runs `i = 0, 1, …, N` (that is `N + 1` iterations), matching ARCH's `..` so the two co-authored languages agree. This differs from Rust/Python's half-open `range`. To spin exactly `N` times with an unused index, write `for _ in 1 .. N` (or prefer `wait N cycles`); to walk the `N` zero-based indices of an `N`-element structure, write `for i in 0 .. N - 1`.
+A bare `wait N cycles` (§7.4) is the cleaner form when the loop body is *only* the wait. Use a real loop variable name (`for i in 0 .. N`) when the body actually consumes the index; use `_` when the body does not. **The range is inclusive of both endpoints** — `for i in 0 .. N` runs `i = 0, 1, …, N` (that is `N + 1` iterations), matching ARCH's `..` so the two co-authored languages agree. This differs from Rust/Python's half-open `range`. To spin exactly `N` times with an unused index, write `for _ in 1 .. N` (or prefer `wait N cycles`); to walk the `N` zero-based indices of an `N`-element structure, prefer `for i in 0 ..< N` (also safe when `N` is zero).
 
 **Ternary `cond ? then : else`.** A C/SystemVerilog-style conditional expression. Right-associative; precedence is just above implication (`|->`, `|=>`) and below every other operator, so `a + b ? x : y` parses as `(a + b) ? x : y` and `a ? b : c ? d : e` parses as `a ? b : (c ? d : e)`. There is no `if`-as-expression in HARC; for value selection inside an expression context, use ternary.
 
@@ -1521,7 +1521,9 @@ Compiles to one coroutine per branch with explicit suspend points at each cycle 
 
 **Loops.** Four loop forms cover the common cases:
 
-- `for i in lo .. hi ... end for` — bounded count, **inclusive of both `lo` and `hi`** (`i = lo, lo+1, …, hi`, i.e. `hi - lo + 1` iterations), matching ARCH's `..`; `i` available in the body, or `_` when unused. (To repeat exactly `N` times, `for _ in 1 .. N` or `repeat N`; to index an `N`-element structure, `for i in 0 .. N - 1`.)
+- Numeric loops support `for i in lo ..< hi` (upper endpoint excluded) and `for i in lo ..= hi` (upper endpoint included). Thus `0 ..< 5` and `0 ..= 4` both visit five indices. Equal endpoints give zero iterations for `..<` and one for `..=`; reversed endpoints give zero iterations. Explicit ranges use 64-bit counters (signed when either bound requires signed values) and evaluate both bounds once, in left-to-right order, before the loop. Inclusive loops stop at the endpoint without incrementing past it, including after `continue`. Use bounds representable in the selected counter type.
+- Bare `lo .. hi` retains its existing inclusive behavior. CLI compilation warns at the operator; `--allow-bare-ranges` suppresses this warning. Replace `..` with `..=` to make the current endpoint semantics explicit; use `..<` when exclusion is intended. For zero-based count loops prefer `0 ..< N`, which is empty when `N` is zero.
+- Explicit `..<` / `..=` operators are currently supported only in numeric `for` headers, not bins, slices, constraints, or general range expressions.
 - `repeat <expr> ... end repeat` — fixed iteration count; no induction variable. A count that is a negative compile-time constant is a compile error; a count that is negative at run time runs the body zero times.
 - `while <cond> ... end while` — pre-tested loop; the body re-checks `cond` on each iteration.
 - `loop ... end loop` — infinite; exit via `break` (typically inside an `if`).

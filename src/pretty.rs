@@ -1128,7 +1128,29 @@ fn print_stmt(out: &mut String, s: &Stmt, depth: usize) {
         StmtKind::For(f) => {
             pad(out, depth);
             write!(out, "for {} in ", f.var.name).ok();
-            print_expr(out, &f.iter);
+            if let (
+                Some(end),
+                ExprKind::RangeLit {
+                    lo: Some(lo),
+                    hi: Some(hi),
+                },
+            ) = (f.range_end, &*f.iter.kind)
+            {
+                print_expr(out, lo);
+                write!(
+                    out,
+                    " {} ",
+                    if end == RangeEnd::Exclusive {
+                        "..<"
+                    } else {
+                        "..="
+                    }
+                )
+                .ok();
+                print_expr(out, hi);
+            } else {
+                print_expr(out, &f.iter);
+            }
             writeln!(out).ok();
             print_block_inner(out, &f.body, depth + 1);
             pad(out, depth);

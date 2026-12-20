@@ -1655,8 +1655,16 @@ pub struct Probe {
     pub span: Span,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RangeEnd {
+    Exclusive,
+    Inclusive,
+}
+
 #[derive(Debug, Clone)]
 pub struct ForStmt {
+    /// Explicit endpoint semantics; None retains legacy inclusive behavior.
+    pub range_end: Option<RangeEnd>,
     pub var: Ident,
     pub iter: Expr,
     pub body: Block,
