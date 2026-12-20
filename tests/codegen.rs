@@ -13519,3 +13519,56 @@ fn persistent_solver_keeps_static_base_outside_dynamic_scope() {
     assert_eq!(cpp[..call_scope].matches("if (_harc_ctx_lease.initializing())").count(), 3);
     assert_eq!(cpp.matches("HarcZ3SolverCall _harc_solver_call(").count(), 1);
 }
+
+fn v1_captured_constraint_source(field_type: &str, condition: &str) -> String {
+    format!(
+        r#"enum CaptureMode {{ A, B }}
+transaction Inner
+    flag : {field_type}
+end transaction Inner
+transaction Capture
+    flag : {field_type}
+    inner : Inner
+end transaction Capture
+transaction Req
+    flag : bool
+end transaction Req
+test CapturePredicate
+    let dut : Top
+    run
+        let c : Capture
+        let p : Req
+        blocking randomize(p) with
+            {condition}
+        end randomize
+    end run
+end test CapturePredicate"#
+    )
+}
+
+#[test]
+fn v1_captured_flag_predicates_use_declared_field_types() {
+    for field_type in ["bool", "uint<1>"] {
+        for field in ["c.flag", "c.inner.flag"] {
+            let cpp = v1_cpp(&v1_captured_constraint_source(field_type, field));
+            assert!(
+                cpp.contains(&format!("_s.add(_ctx.bool_val((bool)({field})))")),
+                "captured {field_type} {field} must be a Z3 Boolean:\n{cpp}"
+            );
+        }
+    }
+    for field_type in ["uint<8>", "sint<1>", "CaptureMode"] {
+        for field in ["c.flag", "c.inner.flag"] {
+            let error = v1_emit_err(&v1_captured_constraint_source(field_type, field));
+            assert!(
+                error.contains(&format!("`{field}` is a value, not a condition")),
+                "captured {field_type} {field} must not be coerced to bool: {error}"
+            );
+        }
+    }
+    let error = v1_emit_err(&v1_captured_constraint_source("bool", "c.missing"));
+    assert!(
+        error.contains("unknown captured field `c.missing`"),
+        "{error}"
+    );
+}
