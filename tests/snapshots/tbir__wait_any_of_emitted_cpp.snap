@@ -228,7 +228,9 @@ int run_WaitAnyOfTest(int argc, char** argv) {
                     }
                     harc_rt::harc_assign(dut->rst, 0);
                     harc_rt::harc_assign(dut->en, 1);
-                    sim_log_line("INFO", "released reset, counting");
+                    if (harc_rt::log::harc_log_enabled("INFO")) {
+                        sim_log_line("INFO", "released reset, counting");
+                    }
                     co_await harc_rt::wait_until(_slot, [&]{ return ((harc_rt::harc_read(dut->count_out) == 200)) || ((harc_rt::harc_read(dut->count_out) == 6)); });
                     __bb = 2;
                     break;
@@ -238,7 +240,9 @@ int run_WaitAnyOfTest(int argc, char** argv) {
                         sim_log_line("FAIL", "after any-of wait: count_out=%lld, expected 6", harc_rt::harc_printf_ll(harc_rt::harc_read(dut->count_out)));
                         ctx.errors++;
                     }
-                    sim_log_line("INFO", "PASS: any-of fired on count==6");
+                    if (harc_rt::log::harc_log_enabled("INFO")) {
+                        sim_log_line("INFO", "PASS: any-of fired on count==6");
+                    }
                     __t0 = 100;
                     int64_t _wu_budget = (int64_t)(harc_rt::harc_u64_shift_count((uint64_t)(__t0), 4294967295ULL));
                     bool _wu_satisfied = co_await harc_rt::wait_until_timeout(_slot, [&]{ return ((harc_rt::harc_read(dut->count_out) == 10)) || ((harc_rt::harc_read(dut->count_out) == 250)); }, (uint32_t)_wu_budget);
@@ -250,7 +254,9 @@ int run_WaitAnyOfTest(int argc, char** argv) {
                         sim_log_line("FAIL", "after timed any-of: count_out=%lld, expected 10", harc_rt::harc_printf_ll(harc_rt::harc_read(dut->count_out)));
                         ctx.errors++;
                     }
-                    sim_log_line("INFO", "PASS: timed any-of fired at count_out=%lld", harc_rt::harc_printf_ll(harc_rt::harc_read(dut->count_out)));
+                    if (harc_rt::log::harc_log_enabled("INFO")) {
+                        sim_log_line("INFO", "PASS: timed any-of fired at count_out=%lld", harc_rt::harc_printf_ll(harc_rt::harc_read(dut->count_out)));
+                    }
                     __done = true;
                     break;
                 }

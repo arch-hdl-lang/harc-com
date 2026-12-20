@@ -662,7 +662,7 @@ fn per_message_verbosity_and_verbosity_of_filter_at_runtime() {
         run(&["--verbosity", "HIGH", "--verbosity-of", "AXI_DRV=LOW"]),
         ["INFO_HIGH", "DEBUG_LOW", "MON_DEBUG"]
     );
-    // Hidden messages still reach the semantic trace.
+    // Hidden reports are absent from the semantic trace too.
     let trace = dir.join("trace.jsonl");
     let out = harc()
         .args(["sim", "--top", "Top", "--sv"])
@@ -676,7 +676,7 @@ fn per_message_verbosity_and_verbosity_of_filter_at_runtime() {
         .expect("run harc sim");
     assert!(out.status.success(), "{}", text(&out));
     let recorded = fs::read_to_string(&trace).expect("trace written");
-    assert!(recorded.contains("MON_DEBUG") && recorded.contains("INFO_HIGH"), "{recorded}");
+    assert!(!recorded.contains("MON_DEBUG") && !recorded.contains("INFO_HIGH"), "{recorded}");
 }
 
 #[test]

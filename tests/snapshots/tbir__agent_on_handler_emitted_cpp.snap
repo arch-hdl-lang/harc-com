@@ -312,7 +312,9 @@ int run_AgentOnHandlerTest(int argc, char** argv) {
                         sim_log_line("FAIL", "agent never reported idle_in(4); waited=%llu", harc_rt::harc_printf_ull(waited));
                         ctx.errors++;
                     }
-                    sim_log_line("INFO", "PASS: agent handled %lld events, idle_in(4) after %llu cycles", harc_rt::harc_printf_ll(tagger.seen), harc_rt::harc_printf_ull(waited));
+                    if (harc_rt::log::harc_log_enabled("INFO")) {
+                        sim_log_line("INFO", "PASS: agent handled %lld events, idle_in(4) after %llu cycles", harc_rt::harc_printf_ll(tagger.seen), harc_rt::harc_printf_ull(waited));
+                    }
                     __done = true;
                     break;
                 }

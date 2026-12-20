@@ -11,6 +11,14 @@
 #include <set>
 #include <string>
 
+inline bool harc_rt_log_immediate_flush() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("HARC_LOG_FLUSH");
+        return v && *v && std::strcmp(v, "0") != 0;
+    }();
+    return enabled;
+}
+
 namespace harc_rt {
 
 // Suite mode: with no `--test` / `HARC_TEST`, the generated `main()` runs
@@ -162,7 +170,7 @@ struct HarcTraceWriter {
             static_cast<unsigned long long>(clock_cycle),
             payload.empty() ? "" : ",",
             payload.c_str());
-        std::fflush(out);
+        if (harc_rt_log_immediate_flush()) std::fflush(out);
     }
 
     void sim_start(uint64_t cycle) {
@@ -202,10 +210,14 @@ struct HarcTraceWriter {
             "\"severity\":\"" + harc_trace_escape(sev ? sev : "") +
             "\",\"message\":\"" + harc_trace_escape(msg) + "\"";
         raw("log", cycle, payload);
+        if (out && sev && (std::strcmp(sev, "ERROR") == 0 ||
+            std::strcmp(sev, "FATAL") == 0 || std::strcmp(sev, "FAIL") == 0))
+            std::fflush(out);
         if (sev && std::strcmp(sev, "FAIL") == 0) {
             std::string fail_payload =
                 "\"failure_id\":\"fail\",\"message\":\"" + harc_trace_escape(msg) + "\"";
             raw("assertion_failure", cycle, fail_payload);
+            if (out) std::fflush(out);
         }
     }
 };

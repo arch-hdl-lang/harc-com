@@ -648,7 +648,7 @@ fn emit_runtime_decls(
     writeln!(o, "{INDENT}uint64_t _trace_time = 0;").ok();
     writeln!(o, "{INDENT}int errors = 0;").ok();
     writeln!(o, "{INDENT}bool _fatal = false;").ok();
-    writeln!(o, "{INDENT}int cycle_count = 0;").ok();
+    writeln!(o, "{INDENT}uint64_t cycle_count = 0;").ok();
     writeln!(o, "{INDENT}harc_rt::trace::HarcTraceWriter trace;").ok();
     writeln!(o, "{INDENT}harc_rt::log::HarcLogContext log_ctx;").ok();
     writeln!(o, "{INDENT}std::vector<std::function<void()>> _checkers;").ok();
@@ -736,7 +736,7 @@ fn emit_runtime_decls(
     writeln!(o, "{INDENT}HarcSuiteRuntime& ctx;").ok();
     writeln!(o, "{INDENT}V{dut}*& dut;", dut = dut).ok();
     writeln!(o, "{INDENT}harc_rt::random::HarcRng& harc_rng;").ok();
-    writeln!(o, "{INDENT}int& cycle_count;").ok();
+    writeln!(o, "{INDENT}uint64_t& cycle_count;").ok();
     writeln!(o, "{INDENT}int& errors;").ok();
     writeln!(o, "{INDENT}bool& _fatal;").ok();
     writeln!(o, "{INDENT}uint64_t& _trace_time;").ok();

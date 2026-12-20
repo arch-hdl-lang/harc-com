@@ -251,7 +251,9 @@ int run_ScoreboardBasicTest(int argc, char** argv) {
             while (!__done) {
                 switch (__bb) {
                 case 0: {
-                    sim_log_line("INFO", "scoreboard basic: queue + counters on counter DUT");
+                    if (harc_rt::log::harc_log_enabled("INFO")) {
+                        sim_log_line("INFO", "scoreboard basic: queue + counters on counter DUT");
+                    }
                     one = 1;
                     _tb.sb.wide = harc_rt::harc_wide_mask_bits(harc_rt::harc_wide_mask_bits(((one) << (200)), 256), 256);
                     if (!((harc_rt::harc_bits((_tb.sb.wide), 207, 193) == 128))) {
@@ -351,7 +353,9 @@ int run_ScoreboardBasicTest(int argc, char** argv) {
                         sim_log_line("FAIL", "run[%lld]: count_out=%lld, expected %lld", harc_rt::harc_printf_ll(i), harc_rt::harc_printf_ll(got), harc_rt::harc_printf_ll(want));
                         ctx.errors++;
                     }
-                    sim_log_line("INFO", "run[%lld] bump=%lld count_out=%lld matched expected=%lld", harc_rt::harc_printf_ll(i), harc_rt::harc_printf_ll(bump), harc_rt::harc_printf_ll(got), harc_rt::harc_printf_ll(want));
+                    if (harc_rt::log::harc_log_enabled("INFO")) {
+                        sim_log_line("INFO", "run[%lld] bump=%lld count_out=%lld matched expected=%lld", harc_rt::harc_printf_ll(i), harc_rt::harc_printf_ll(bump), harc_rt::harc_printf_ll(got), harc_rt::harc_printf_ll(want));
+                    }
                     __bb = 4;
                     break;
                 }
@@ -394,7 +398,9 @@ int run_ScoreboardBasicTest(int argc, char** argv) {
                         sim_log_line("FAIL", "sized wide scoreboard default did not persist into check");
                         ctx.errors++;
                     }
-                    sim_log_line("INFO", "PASS: scoreboard drained, %lld reads matched %lld writes", harc_rt::harc_printf_ll(_tb.sb.reads), harc_rt::harc_printf_ll(_tb.sb.writes));
+                    if (harc_rt::log::harc_log_enabled("INFO")) {
+                        sim_log_line("INFO", "PASS: scoreboard drained, %lld reads matched %lld writes", harc_rt::harc_printf_ll(_tb.sb.reads), harc_rt::harc_printf_ll(_tb.sb.writes));
+                    }
                     __done = true;
                     break;
                 }

@@ -278,7 +278,9 @@ int run_SyncFifoTest(int argc, char** argv) {
                         sim_log_line("FAIL", "after reset, full should be 0");
                         ctx.errors++;
                     }
-                    sim_log_line("INFO", "PASS: reset Ã¢ÂÂ empty FIFO");
+                    if (harc_rt::log::harc_log_enabled("INFO")) {
+                        sim_log_line("INFO", "PASS: reset Ã¢ÂÂ empty FIFO");
+                    }
                     harc_rt::harc_assign(dut->rst, 0);
                     i = 0;
                     __bb = 2;
@@ -328,7 +330,9 @@ int run_SyncFifoTest(int argc, char** argv) {
                         sim_log_line("FAIL", "push_ready should be 0 when full");
                         ctx.errors++;
                     }
-                    sim_log_line("INFO", "PASS: FIFO full after 16 pushes");
+                    if (harc_rt::log::harc_log_enabled("INFO")) {
+                        sim_log_line("INFO", "PASS: FIFO full after 16 pushes");
+                    }
                     i_2 = 0;
                     __bb = 9;
                     break;
@@ -376,7 +380,9 @@ int run_SyncFifoTest(int argc, char** argv) {
                         sim_log_line("FAIL", "FIFO should be empty after popping all items");
                         ctx.errors++;
                     }
-                    sim_log_line("INFO", "PASS: 16 items popped in FIFO order, empty after drain");
+                    if (harc_rt::log::harc_log_enabled("INFO")) {
+                        sim_log_line("INFO", "PASS: 16 items popped in FIFO order, empty after drain");
+                    }
                     __done = true;
                     break;
                 }

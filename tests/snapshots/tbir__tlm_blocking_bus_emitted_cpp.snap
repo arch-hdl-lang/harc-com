@@ -298,7 +298,9 @@ int run_TlmMethodBlockingBusTest(int argc, char** argv) {
                         sim_log_line("FAIL", "re-read got 0x%08llx, expected 0x00000105", harc_rt::harc_printf_ll(reread));
                         ctx.errors++;
                     }
-                    sim_log_line("INFO", "PASS: blocking bus tlm_method read/poke call edges");
+                    if (harc_rt::log::harc_log_enabled("INFO")) {
+                        sim_log_line("INFO", "PASS: blocking bus tlm_method read/poke call edges");
+                    }
                     __done = true;
                     break;
                 }

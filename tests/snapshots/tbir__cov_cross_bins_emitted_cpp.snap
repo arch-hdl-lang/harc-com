@@ -335,7 +335,9 @@ int run_CovCrossBinsTest(int argc, char** argv) {
                     break;
                 }
                 case 5: {
-                    sim_log_line("INFO", "PASS: walked 0..15, en toggled at both ends");
+                    if (harc_rt::log::harc_log_enabled("INFO")) {
+                        sim_log_line("INFO", "PASS: walked 0..15, en toggled at both ends");
+                    }
                     __done = true;
                     break;
                 }
@@ -370,7 +372,9 @@ int run_CovCrossBinsTest(int argc, char** argv) {
                         sim_log_line("FAIL", "en=1 bin hole");
                         ctx.errors++;
                     }
-                    sim_log_line("INFO", "coverage assertions passed");
+                    if (harc_rt::log::harc_log_enabled("INFO")) {
+                        sim_log_line("INFO", "coverage assertions passed");
+                    }
                     __done = true;
                     break;
                 }

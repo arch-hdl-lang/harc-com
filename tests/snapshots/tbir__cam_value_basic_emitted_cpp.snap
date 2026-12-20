@@ -277,7 +277,9 @@ int run_CamValueBasicTest(int argc, char** argv) {
             while (!__done) {
                 switch (__bb) {
                 case 0: {
-                    sim_log_line("INFO", "Tag_Value_Cam value-payload CAM test");
+                    if (harc_rt::log::harc_log_enabled("INFO")) {
+                        sim_log_line("INFO", "Tag_Value_Cam value-payload CAM test");
+                    }
                     CamValueXactor_reset_dut(__harc_transactor_state_tb0_f0);
                     co_await harc_rt::wait_cycles(_slot, (uint32_t)(1));
                     __bb = 1;
@@ -294,7 +296,9 @@ int run_CamValueBasicTest(int argc, char** argv) {
                         sim_log_line("FAIL", "empty: search_any=%lld, expected 0", harc_rt::harc_printf_ll(harc_rt::harc_read(dut->search_any)));
                         ctx.errors++;
                     }
-                    sim_log_line("INFO", "PASS: empty CAM rejects all searches");
+                    if (harc_rt::log::harc_log_enabled("INFO")) {
+                        sim_log_line("INFO", "PASS: empty CAM rejects all searches");
+                    }
                     CamValueXactor_write(__harc_transactor_state_tb0_f0, 0, 256, 3735879680, 1);
                     CamValueXactor_write(__harc_transactor_state_tb0_f0, 1, 512, 3735879681, 1);
                     CamValueXactor_write(__harc_transactor_state_tb0_f0, 2, 768, 3735879682, 1);
@@ -316,7 +320,9 @@ int run_CamValueBasicTest(int argc, char** argv) {
                         sim_log_line("FAIL", "key=0x100: read_value=%lld, expected 0xDEAD0000", harc_rt::harc_printf_ll(harc_rt::harc_read(dut->read_value)));
                         ctx.errors++;
                     }
-                    sim_log_line("INFO", "PASS: key=0x100 Ã¢ÂÂ idx 0, value 0xDEAD0000");
+                    if (harc_rt::log::harc_log_enabled("INFO")) {
+                        sim_log_line("INFO", "PASS: key=0x100 Ã¢ÂÂ idx 0, value 0xDEAD0000");
+                    }
                     harc_rt::harc_assign(dut->search_key, 512);
                     co_await harc_rt::wait_cycles(_slot, (uint32_t)(1));
                     __bb = 4;
@@ -335,7 +341,9 @@ int run_CamValueBasicTest(int argc, char** argv) {
                         sim_log_line("FAIL", "key=0x200: read_value=%lld, expected 0xDEAD0001", harc_rt::harc_printf_ll(harc_rt::harc_read(dut->read_value)));
                         ctx.errors++;
                     }
-                    sim_log_line("INFO", "PASS: key=0x200 Ã¢ÂÂ idx 1, value 0xDEAD0001");
+                    if (harc_rt::log::harc_log_enabled("INFO")) {
+                        sim_log_line("INFO", "PASS: key=0x200 Ã¢ÂÂ idx 1, value 0xDEAD0001");
+                    }
                     harc_rt::harc_assign(dut->search_key, 768);
                     co_await harc_rt::wait_cycles(_slot, (uint32_t)(1));
                     __bb = 5;
@@ -354,7 +362,9 @@ int run_CamValueBasicTest(int argc, char** argv) {
                         sim_log_line("FAIL", "key=0x300: read_value=%lld, expected 0xDEAD0002", harc_rt::harc_printf_ll(harc_rt::harc_read(dut->read_value)));
                         ctx.errors++;
                     }
-                    sim_log_line("INFO", "PASS: key=0x300 Ã¢ÂÂ idx 2, value 0xDEAD0002");
+                    if (harc_rt::log::harc_log_enabled("INFO")) {
+                        sim_log_line("INFO", "PASS: key=0x300 Ã¢ÂÂ idx 2, value 0xDEAD0002");
+                    }
                     harc_rt::harc_assign(dut->search_key, 2457);
                     co_await harc_rt::wait_cycles(_slot, (uint32_t)(1));
                     __bb = 6;
@@ -365,7 +375,9 @@ int run_CamValueBasicTest(int argc, char** argv) {
                         sim_log_line("FAIL", "unknown key: search_any=%lld, expected 0", harc_rt::harc_printf_ll(harc_rt::harc_read(dut->search_any)));
                         ctx.errors++;
                     }
-                    sim_log_line("INFO", "PASS: unknown key Ã¢ÂÂ search_any == 0");
+                    if (harc_rt::log::harc_log_enabled("INFO")) {
+                        sim_log_line("INFO", "PASS: unknown key Ã¢ÂÂ search_any == 0");
+                    }
                     CamValueXactor_write(__harc_transactor_state_tb0_f0, 1, 512, 3405939234, 1);
                     harc_rt::harc_assign(dut->search_key, 512);
                     co_await harc_rt::wait_cycles(_slot, (uint32_t)(1));
@@ -377,7 +389,9 @@ int run_CamValueBasicTest(int argc, char** argv) {
                         sim_log_line("FAIL", "update slot 1: read_value=%lld, expected 0xCAFE2222", harc_rt::harc_printf_ll(harc_rt::harc_read(dut->read_value)));
                         ctx.errors++;
                     }
-                    sim_log_line("INFO", "PASS: update slot 1 value to 0xCAFE2222");
+                    if (harc_rt::log::harc_log_enabled("INFO")) {
+                        sim_log_line("INFO", "PASS: update slot 1 value to 0xCAFE2222");
+                    }
                     CamValueXactor_write(__harc_transactor_state_tb0_f0, 0, 0, 0, 0);
                     harc_rt::harc_assign(dut->search_key, 256);
                     co_await harc_rt::wait_cycles(_slot, (uint32_t)(1));
@@ -389,7 +403,9 @@ int run_CamValueBasicTest(int argc, char** argv) {
                         sim_log_line("FAIL", "post-clear: key 0x100 search_any=%lld, expected 0", harc_rt::harc_printf_ll(harc_rt::harc_read(dut->search_any)));
                         ctx.errors++;
                     }
-                    sim_log_line("INFO", "PASS: post-clear: key 0x100 misses");
+                    if (harc_rt::log::harc_log_enabled("INFO")) {
+                        sim_log_line("INFO", "PASS: post-clear: key 0x100 misses");
+                    }
                     CamValueXactor_reset_dut(__harc_transactor_state_tb0_f0);
                     harc_rt::harc_assign(dut->search_key, 512);
                     co_await harc_rt::wait_cycles(_slot, (uint32_t)(1));
@@ -401,7 +417,9 @@ int run_CamValueBasicTest(int argc, char** argv) {
                         sim_log_line("FAIL", "post-reset: search_any=%lld, expected 0", harc_rt::harc_printf_ll(harc_rt::harc_read(dut->search_any)));
                         ctx.errors++;
                     }
-                    sim_log_line("INFO", "PASS: post-reset: empty");
+                    if (harc_rt::log::harc_log_enabled("INFO")) {
+                        sim_log_line("INFO", "PASS: post-reset: empty");
+                    }
                     __done = true;
                     break;
                 }

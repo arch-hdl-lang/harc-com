@@ -3182,8 +3182,7 @@ pub enum LogLevel {
 
 /// Per-message `log` attributes (spec §7.7). `verbosity` overrides the
 /// severity's default verbosity; `id` selects a `--verbosity-of ID=LEVEL`
-/// threshold. Both only affect whether the message prints — a hidden
-/// message is still recorded in the semantic trace.
+/// threshold. Hidden messages are omitted from all report destinations.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LogAttrs {
     pub verbosity: Option<LogVerbosity>,
