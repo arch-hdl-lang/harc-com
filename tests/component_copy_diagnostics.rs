@@ -278,3 +278,79 @@ fn explicit_copy_preserves_independent_values_on_both_backends() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn extension_warnings_resolve_base_test_scope_across_files() {
+    let base = parse(
+        "base.harc",
+        r#"
+scoreboard Board
+    count : uint<8>
+end scoreboard Board
+test Base
+    let a : Board
+    let b : Board
+end test Base
+"#,
+    );
+    let extension = parse(
+        "extension.harc",
+        r#"
+extend Base
+    let sentinel : uint<8>
+    a = b
+    a = copy(b)
+end extend Base
+"#,
+    );
+    let warnings = component_copies::warnings(&[base, extension.clone()]);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(warnings[0].source, extension.item_source(0));
+    assert_eq!(warnings[0].component, "Board");
+}
+
+#[test]
+fn component_field_named_copy_is_not_erased_as_intrinsic() {
+    let mut file = parse(
+        "field.harc",
+        r#"
+scoreboard Board
+end scoreboard Board
+agent Owner
+    copy : uint<8>
+    a : Board
+    b : Board
+    function run_it()
+        a = copy(b)
+    end function run_it
+end agent Owner
+"#,
+    );
+    let before = format!("{file:?}");
+    component_copies::analyze(std::slice::from_mut(&mut file), true);
+    assert_eq!(
+        format!("{file:?}"),
+        before,
+        "must retain invalid field call for semantic checking"
+    );
+}
+
+#[test]
+fn handler_payload_shadows_component_fields() {
+    let source = parse(
+        "handler.harc",
+        r#"
+scoreboard Board
+end scoreboard Board
+agent Owner
+    payload : Board
+    snapshot : Board
+    incoming : event<uint<8>>
+    on incoming(payload)
+        snapshot = payload
+    end on
+end agent Owner
+"#,
+    );
+    assert!(component_copies::warnings(&[source]).is_empty());
+}

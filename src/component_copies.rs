@@ -27,6 +27,7 @@ struct Model {
     shapes: BTreeMap<String, Shape>,
     functions: HashMap<String, Signature>,
     reasons: HashMap<String, String>,
+    tests: HashMap<String, (Option<String>, HashMap<String, Option<String>>)>,
 }
 fn named(ty: Option<&TypeExpr>) -> Option<String> {
     match ty? {
@@ -159,6 +160,28 @@ impl Model {
                 }
             }
         }
+        // Extension bodies share the base test's declarations and testbench
+        // receiver even when analyzed before cross-file test merging.
+        for file in files {
+            for item in &file.items {
+                if let Item::Test(t) = item {
+                    let fields = t
+                        .items
+                        .iter()
+                        .filter_map(|item| match item {
+                            TestItem::Let(l) => {
+                                Some((l.name.name.clone(), m.component(named(l.ty.as_ref()))))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    m.tests.insert(
+                        t.name.name.clone(),
+                        (t.for_testbench.as_ref().map(|n| n.name.clone()), fields),
+                    );
+                }
+            }
+        }
         for (name, shape) in &m.shapes {
             if let Some(reason) = shape.marker {
                 m.reasons.insert(name.clone(), format!("{name}: {reason}"));
@@ -253,6 +276,11 @@ impl Walk<'_> {
         if i.name != "copy"
             || self.signature(callee).is_some()
             || self.scopes.iter().rev().any(|s| s.contains_key("copy"))
+            || self
+                .owner
+                .as_ref()
+                .and_then(|o| self.model.shapes.get(o))
+                .is_some_and(|s| s.fields.contains_key("copy"))
         {
             return None;
         }
@@ -347,7 +375,8 @@ impl Walk<'_> {
                     self.expr(value);
                 }
             }
-            ExprKind::Field { target, .. }
+            ExprKind::ForkCall { call: target }
+            | ExprKind::Field { target, .. }
             | ExprKind::Paren(target)
             | ExprKind::Ref(target)
             | ExprKind::Unary { expr: target, .. }
@@ -484,10 +513,7 @@ impl Walk<'_> {
                     self.block(&mut x.action);
                 }
             }
-            StmtKind::On(x) => {
-                self.expr(&mut x.event);
-                self.block(&mut x.body);
-            }
+            StmtKind::On(x) => self.handler(x),
             StmtKind::Wait { duration, .. } => self.expr(duration),
             StmtKind::WaitUntil {
                 conditions,
@@ -543,6 +569,30 @@ impl Walk<'_> {
         self.scopes.pop();
         self.source = old;
     }
+    fn handler(&mut self, handler: &mut OnHandler) {
+        let mut bindings = HashMap::new();
+        if let ExprKind::Call { callee, args } = &*handler.event.kind {
+            let signature = self.signature(callee);
+            for (index, arg) in args.iter().enumerate() {
+                if let CallArg::Expr(expr) = arg {
+                    if let ExprKind::Ident(name) = &*expr.kind {
+                        // Event/hook arguments declare handler-local payloads,
+                        // not references to same-named component fields.
+                        let ty = signature
+                            .as_ref()
+                            .and_then(|s| s.params.get(index))
+                            .and_then(|p| self.model.component(named(p.ty.as_ref())));
+                        bindings.insert(name.name.clone(), ty);
+                    }
+                }
+            }
+        } else {
+            self.expr(&mut handler.event);
+        }
+        self.scopes.push(bindings);
+        self.block(&mut handler.body);
+        self.scopes.pop();
+    }
     fn method(&mut self, m: &mut HookableMethod) {
         self.result = self.model.component(named(m.return_ty.as_ref()));
         self.scopes.push(
@@ -564,7 +614,7 @@ impl Walk<'_> {
         for item in items {
             match item {
                 ComponentItem::Hookable(m) => self.method(m),
-                ComponentItem::OnHandler(h) => self.block(&mut h.body),
+                ComponentItem::OnHandler(h) => self.handler(h),
                 ComponentItem::TargetTlmThread(t) => {
                     self.scopes.push(
                         t.params
@@ -674,7 +724,15 @@ pub fn analyze(files: &mut [SourceFile], normalize: bool) -> Vec<CopyWarning> {
                     walk.owner = Some(e.target.segments[0].name.clone());
                     match &mut e.body {
                         ExtendBody::Component(items) => walk.items(items),
-                        ExtendBody::Test(items) => walk.test_items(items, &[]),
+                        ExtendBody::Test(items) => {
+                            if let Some((owner, scope)) =
+                                model.tests.get(&e.target.segments[0].name)
+                            {
+                                walk.owner = owner.clone();
+                                walk.scopes.push(scope.clone());
+                            }
+                            walk.test_items(items, &[]);
+                        }
                         _ => {}
                     }
                 }
