@@ -615,6 +615,12 @@ fn print_component_item(out: &mut String, it: &ComponentItem, depth: usize) {
                 };
                 write!(out, "{s} ").ok();
             }
+            if f.is_const {
+                write!(out, "const ").ok();
+            }
+            if f.is_ref {
+                write!(out, "ref ").ok();
+            }
             print_type(out, &f.ty);
             if let Some(b) = &f.bound_to {
                 write!(out, " bound to ").ok();
@@ -1544,6 +1550,10 @@ pub fn print_expr(out: &mut String, e: &Expr) {
         ExprKind::ForkCall { call } => {
             write!(out, "fork ").ok();
             print_expr(out, call);
+        }
+        ExprKind::Ref(inner) => {
+            write!(out, "ref ").ok();
+            print_expr(out, inner);
         }
         ExprKind::Cast { expr, ty } => {
             print_expr(out, expr);

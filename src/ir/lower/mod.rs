@@ -2184,6 +2184,34 @@ fn lower_program_impl(
     file: &SourceFile,
     diagnostics: LowerDiagnosticRecorder,
 ) -> Result<TbProgram, LowerError> {
+    // Testbench desugaring turns fields into test-owned storage and does not
+    // retain handle qualifiers. Reject unsupported qualifiers before that
+    // transformation, rather than silently constructing an owned value.
+    let testbench_names: std::collections::HashSet<&str> = file.items.iter().filter_map(|item| {
+        match item {
+            Item::Env(c) if c.kind == crate::ast::ComponentKind::Testbench => Some(c.name.name.as_str()),
+            _ => None,
+        }
+    }).collect();
+    for item in &file.items {
+        let fields = match item {
+            Item::Env(c) if c.kind == crate::ast::ComponentKind::Testbench => Some(&c.items),
+            Item::Extend(e) if e.target.segments.last().is_some_and(|n| testbench_names.contains(n.name.as_str())) => {
+                match &e.body { crate::ast::ExtendBody::Component(items) => Some(items), _ => None }
+            }
+            _ => None,
+        };
+        if let Some(fields) = fields {
+            for field in fields {
+                if let crate::ast::ComponentItem::Field(f) = field {
+                    if f.is_ref {
+                        return Err(LowerError::Invalid(format!("testbench ref field `{}` is not supported; keep testbench-owned storage and declare ref fields in a child component", f.name.name)));
+                    }
+                }
+            }
+        }
+    }
+
     // Capture impl-form testbench bindings BEFORE desugaring clears
     // `for_testbench`.
     let mut tb_of_test: HashMap<String, String> = HashMap::new();
