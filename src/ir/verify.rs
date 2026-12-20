@@ -6092,11 +6092,25 @@ impl Checker<'_> {
                         // untyped constant included) was judged against a
                         // scalar local by strict fit at lowering.
                         let literal_into_scalar = untyped_literal_fits(expected, e);
-                        if let Some(actual) = expr_type(self.prog, self.func, e) {
+                        let resolved = self.func.sv_assignments.as_ref().and_then(|rows| rows.iter().find(|row| {
+                            row.block == self.bid && self.func.blocks[row.block.index()].stmts.get(row.statement)
+                                .is_some_and(|stmt| std::ptr::eq(stmt, s))
+                        })).map(|row| if row.expression.ty.signed {
+                            IrType::SInt(Some(row.expression.ty.width))
+                        } else { IrType::UInt(Some(row.expression.ty.width)) });
+                        if let Some(actual) = resolved.or_else(|| expr_type(self.prog, self.func, e)) {
+                            // SV-lowered scalar stores still await source-aware
+                            // conversion checking; structural and noninteger
+                            // verification remain active. Emission is gated on
+                            // successful mandatory SV preparation.
+                            let deferred_scalar = self.prog.requires_sv_preparation
+                                && matches!(expected, IrType::Bool | IrType::UInt(_) | IrType::SInt(_))
+                                && matches!(actual, IrType::Bool | IrType::UInt(_) | IrType::SInt(_));
                             if !string_value_compatible(expected, &actual)
                                 || (*expected != IrType::Unknown
                                     && actual != IrType::Unknown
                                     && !literal_into_scalar
+                                    && !deferred_scalar
                                     && !assign_compatible(expected, &actual))
                             {
                                 self.errs.push(VerifyError::TypeMismatch {

@@ -3917,6 +3917,9 @@ fn validate_test_function(
         sv_assignments: _,
         condition_sources: _,
         sv_conditions: _,
+        write_sources: _,
+        port_snapshots: _,
+        sv_writes: _,
         assignment_sources: _, // Read-only source sizing metadata; no runtime effect.
     } = function;
     let expected_kind = FunctionKind::TestBody {

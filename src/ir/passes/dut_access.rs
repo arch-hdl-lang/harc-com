@@ -1138,7 +1138,14 @@ fn analyze_impl(
         }
 
         for (block_index, block) in function.blocks.iter().enumerate() {
-            for stmt in &block.stmts {
+            for (statement, stmt) in block.stmts.iter().enumerate() {
+                let resolved_type = |expression: &crate::ir::integer_semantics::TypedExpr| {
+                    if expression.ty.signed { IrType::SInt(Some(expression.ty.width)) }
+                    else { IrType::UInt(Some(expression.ty.width)) }
+                };
+                let sv_write_type = function.sv_writes.as_ref().and_then(|rows| rows.iter().find(|row| {
+                    row.block.index() == block_index && row.statement == Some(statement)
+                })).map(|row| resolved_type(&row.expression));
                 match stmt {
                     Stmt::DutWrite(port, value) => record_use(
                         prog,
@@ -1153,13 +1160,26 @@ fn analyze_impl(
                         } else {
                             DutAccessOperation::Write
                         },
-                        super::super::verify::assignment_expr_type(prog, function, value),
+                        sv_write_type.or_else(|| super::super::verify::assignment_expr_type(prog, function, value)),
                     )?,
                     Stmt::DutRead(destination, port) => {
                         let local_type = function
                             .locals
                             .get(destination.index())
                             .map(|local| local.ty.clone());
+                        // Prepared SV reads have a checked, explicit conversion
+                        // after sampling. Validate the access at its source type;
+                        // the converted result must still match the local type.
+                        let access_type = if let Some(row) = function.sv_assignments.as_ref().and_then(|rows| rows.iter().find(|row| {
+                            row.block.index() == block_index && row.statement == statement && row.destination == *destination
+                        })) {
+                            let converted = resolved_type(&row.expression);
+                            if local_type.as_ref() != Some(&converted)
+                                && !(local_type == Some(IrType::Bool) && converted == IrType::UInt(Some(1))) {
+                                return Err(use_error(function.id, &function.name, block_index, port, "SV read conversion does not match destination type"));
+                            }
+                            port.value_type.clone()
+                        } else { local_type.clone() };
                         record_use(
                             prog,
                             interface,
@@ -1169,7 +1189,7 @@ fn analyze_impl(
                             block_index,
                             port,
                             DutAccessOperation::Read,
-                            local_type.clone(),
+                            access_type,
                         )?;
                         if matches!(local_type, Some(IrType::Unknown)) {
                             let resolved = if port.origin == PortOrigin::Dut {

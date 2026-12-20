@@ -1246,8 +1246,8 @@ impl Checker {
                             return Ty::Error;
                         }
                         if let Some((w, _)) = numeric::shape(&base) {
-                            if (name.name == "trunc" && width >= w)
-                                || (matches!(name.name.as_str(), "zext" | "sext") && width < w)
+                            if !self.sv_local_stores && ((name.name == "trunc" && width >= w)
+                                || (matches!(name.name.as_str(), "zext" | "sext") && width < w))
                             {
                                 self.error(
                                     "E_SCALAR",

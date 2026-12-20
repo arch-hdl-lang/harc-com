@@ -1,0 +1,46 @@
+testbench SvIntegerPortsTb
+    dut : SvIntegerPorts
+end testbench SvIntegerPortsTb
+
+impl SvIntegerPortsTest for SvIntegerPortsTb
+    run
+        let one : uint<8> = 1
+        dut.wide_in = one << 40
+        dut.narrow_in = 128
+        dut.signed_in = -128
+        wait 1 cycle
+        assert dut.wide_out == 64'h10000000000 else fail("wide=${dut.wide_out:x}")
+        assert dut.narrow_out else fail("high bit truth")
+        assert dut.signed_out < 0 else fail("signed DUT type")
+        let sampled = dut.narrow_out
+        let declared : uint<4> = dut.narrow_out
+        assert declared == 0 else fail("declared read truncation")
+        let signed_sample = dut.signed_out
+        let z : uint<16> = dut.signed_out.zext<16>()
+        let s : sint<16> = dut.narrow_out.sext<16>()
+        let resized : sint<16> = signed_sample.resize<16>()
+        let cast_u : uint<16> = signed_sample as uint<16>
+        let cast_s : sint<16> = sampled as sint<16>
+        let trunc : uint<4> = sampled.trunc<4>()
+        assert z == 128 && s == -128 && resized == -128 else fail("extensions")
+        assert cast_u == 65535 - 127 && cast_s == 128 && trunc == 0 else fail("casts")
+        let cast_boundary : uint<64> = (one << 40) as uint<64>
+        assert cast_boundary == 0 else fail("as preserves source boundary")
+        let bounded : uint<64> = (~sampled).zext<64>()
+        assert bounded == 127 else fail("conversion boundary")
+        assert ~dut.narrow_out == 64'hffffffffffffff7f else fail("port context")
+        let visits : uint<8> = 0
+        while dut.narrow_out
+            visits = visits + 1
+            break
+        end while
+        assert visits == 1 else fail("port loop")
+        dut.wide_in = ~sampled
+        dut.narrow_in = (sampled << 1) >> 1
+        wait 1 cycle
+        assert dut.wide_out == 64'hffffffffffffff7f else fail("write context")
+        assert dut.narrow_out == 0 else fail("narrow write context")
+        assert sampled == 128 else fail("snapshot must remain sampled")
+        log(info, "SV_PORTS_PASS z=${z:x} s=${s:d} resized=${resized:d} cast_u=${cast_u:x} bounded=${bounded:x}")
+    end run
+end impl SvIntegerPortsTest

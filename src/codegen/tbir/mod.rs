@@ -374,7 +374,7 @@ pub fn emit(prog: &TbProgram, file: &SourceFile, opts: &EmitOpts) -> Result<Stri
         if opts.mt || opts.cosim.is_some() {
             return Err(EmitError("SV integer semantics currently requires monolithic single-thread emission without cosim".into()));
         }
-        let prepared = sv_prepare::prepare(prog)?;
+        let prepared = sv_prepare::prepare(prog, opts)?;
         let mut inner_opts = opts.clone();
         inner_opts.sv_integer_semantics = false;
         let cpp = emit(&prepared, file, &inner_opts)?;

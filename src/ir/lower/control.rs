@@ -35,11 +35,13 @@ impl FuncBuilder<'_> {
     ) -> Result<(), LowerError> {
         // Condition (DUT reads hoisted into the current block).
         let bindings = self.source_bindings(cond);
+        let ports = self.source_ports(cond);
         let cond_ir = self.lower_expr_no_ports(cond)?;
         self.validate_truth_expr(&cond_ir, "if/elsif condition")?;
         let then_b = self.new_block();
         let else_b = self.new_block();
         self.condition_sources.push(crate::ir::ConditionSource {
+            ports,
             block: BlockId(self.current as u32),
             statement: None,
             expression: cond.clone(),
@@ -726,9 +728,11 @@ impl FuncBuilder<'_> {
         // every iteration.
         self.start_block(header);
         let bindings = self.source_bindings(cond);
+        let ports = self.source_ports(cond);
         let cond_ir = self.lower_expr_no_ports(cond)?;
         self.validate_truth_expr(&cond_ir, "while condition")?;
         self.condition_sources.push(crate::ir::ConditionSource {
+            ports,
             block: BlockId(self.current as u32),
             statement: None,
             expression: cond.clone(),
