@@ -153,6 +153,8 @@ impl TseqElem {
 /// `merge_for_sim` + impl-for desugaring).
 #[derive(Debug, Clone, Default)]
 pub struct TbProgram {
+    /// Lowered with deferred SV checks; executable emission must prepare it first.
+    pub requires_sv_preparation: bool,
     pub functions: Vec<TbFunction>,
     /// Canonical reusable testbench declarations. Multiple `impl` tests may
     /// point at one type while each keeps its own per-run `TestbenchSchema`.
@@ -2589,11 +2591,30 @@ pub struct ResolvedAssignment {
     pub expression: integer_semantics::TypedExpr,
 }
 
+/// Original condition syntax and lexical bindings, before runtime lowering.
+/// None identifies a branch terminator; Some identifies an immediate check.
+#[derive(Debug, Clone)]
+pub struct ConditionSource {
+    pub block: BlockId,
+    pub statement: Option<usize>,
+    pub expression: crate::ast::Expr,
+    pub bindings: std::collections::BTreeMap<String, LocalId>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedCondition {
+    pub block: BlockId,
+    pub statement: Option<usize>,
+    pub expression: integer_semantics::TypedExpr,
+}
+
 #[derive(Debug, Clone)]
 pub struct TbFunction {
     /// Present only in a prepared experimental SV codegen clone.
     pub sv_assignments: Option<Vec<ResolvedAssignment>>,
     pub assignment_sources: Vec<AssignmentSource>,
+    pub sv_conditions: Option<Vec<ResolvedCondition>>,
+    pub condition_sources: Vec<ConditionSource>,
     pub id: FunctionId,
     pub name: String,
     pub kind: FunctionKind,

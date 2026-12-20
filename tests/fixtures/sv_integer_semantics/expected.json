@@ -94,5 +94,29 @@
   "edge129": {
     "width": 129,
     "hex": "100000000000000000000000000000000"
+  },
+  "truth_high": {
+    "width": 1,
+    "hex": "1"
+  },
+  "predicate_shift": {
+    "width": 1,
+    "hex": "1"
+  },
+  "predicate_not": {
+    "width": 1,
+    "hex": "1"
+  },
+  "predicate_ternary": {
+    "width": 1,
+    "hex": "1"
+  },
+  "control_count": {
+    "width": 8,
+    "hex": "03"
+  },
+  "control_sum": {
+    "width": 8,
+    "hex": "04"
   }
 }

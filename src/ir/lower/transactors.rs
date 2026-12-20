@@ -444,6 +444,7 @@ pub(crate) fn lower_transactor(
     let method_ctx = LowerCtx {
         source_id: record_ctx.source_id,
         diagnostics: record_ctx.diagnostics.clone(),
+        sv_semantics: record_ctx.sv_semantics,
         dut_field: dut_field.clone(),
         tb_field: None,
         cov_fields: HashMap::new(),
@@ -909,6 +910,7 @@ fn lower_bound_target_transactor(
     let body_ctx = LowerCtx {
         source_id: record_ctx.source_id,
         diagnostics: record_ctx.diagnostics.clone(),
+        sv_semantics: record_ctx.sv_semantics,
         dut_field: String::new(),
         tb_field: None,
         cov_fields: HashMap::new(),
@@ -1534,6 +1536,7 @@ fn lower_bound_initiator_transactor(
     let method_ctx = LowerCtx {
         source_id: record_ctx.source_id,
         diagnostics: record_ctx.diagnostics.clone(),
+        sv_semantics: record_ctx.sv_semantics,
         dut_field: "dut".to_string(),
         tb_field: None,
         cov_fields: HashMap::new(),

@@ -33,6 +33,8 @@ module sv_integer_semantics;
   logic [64:0] r_edge65;
   logic [127:0] r_edge128;
   logic [128:0] r_edge129;
+  logic r_truth_high, r_predicate_shift, r_predicate_not, r_predicate_ternary;
+  logic [7:0] control_count = 0, control_sum = 0;
   initial begin
     r_issue_shift = one << 40;
     $display("CASE issue_shift 64 %h", r_issue_shift);
@@ -82,6 +84,22 @@ module sv_integer_semantics;
     $display("CASE edge128 128 %h", r_edge128);
     r_edge129 = one129 << 128;
     $display("CASE edge129 129 %h", r_edge129);
+    r_truth_high = 0;
+    if (s) r_truth_high = 1;
+    r_predicate_shift = (one << 40) == 64'h10000000000;
+    r_predicate_not = ~m == 64'hfffffffffffffff0;
+    r_predicate_ternary = 0;
+    if (s ? one : 0) r_predicate_ternary = 1;
+    while (control_count < 3) begin
+      control_count = control_count + 1;
+      if (control_count != 2) control_sum = control_sum + control_count;
+    end
+    $display("CASE truth_high 1 %h", r_truth_high);
+    $display("CASE predicate_shift 1 %h", r_predicate_shift);
+    $display("CASE predicate_not 1 %h", r_predicate_not);
+    $display("CASE predicate_ternary 1 %h", r_predicate_ternary);
+    $display("CASE control_count 8 %h", control_count);
+    $display("CASE control_sum 8 %h", control_sum);
     $finish;
   end
 endmodule

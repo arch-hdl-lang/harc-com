@@ -119,6 +119,8 @@ struct Signature {
 type Scope = BTreeMap<String, Ty>;
 #[derive(Default)]
 struct Checker {
+    sv_local_stores: bool,
+    local_store_names: std::collections::HashSet<String>,
     globals: Scope,
     calls: BTreeMap<String, Signature>,
     members: BTreeMap<String, Scope>,
@@ -135,7 +137,21 @@ struct Checker {
 }
 /// Check all supplied files together, preserving their original source spans.
 pub fn check(files: &[SourceFile]) -> Vec<Diagnostic> {
-    let mut c = Checker::default();
+    check_with_local_store_mode(files, false)
+}
+
+/// Experimental SV simulation precheck. Only integral local storage checks are
+/// deferred to the mandatory source-aware SV sizing pass; all other checks stay
+/// active. Callers must run SV preparation before emitting executable code.
+pub fn check_sv_integer_locals(files: &[SourceFile]) -> Vec<Diagnostic> {
+    check_with_local_store_mode(files, true)
+}
+
+fn check_with_local_store_mode(files: &[SourceFile], sv_local_stores: bool) -> Vec<Diagnostic> {
+    let mut c = Checker {
+        sv_local_stores,
+        ..Checker::default()
+    };
     for file in files {
         for item in &file.items {
             if let Item::Function(f) = item {
@@ -371,6 +387,15 @@ impl Checker {
         if let Some(message) = numeric::store(expected, actual) {
             self.error("E_SCALAR", message, span, None);
         }
+    }
+    fn fit_local(&mut self, expected: &Ty, actual: &Ty, span: Span) {
+        if self.sv_local_stores
+            && numeric::shape(expected).is_some()
+            && numeric::shape(actual).is_some()
+        {
+            return;
+        }
+        self.fit(expected, actual, span);
     }
     fn body(&mut self, b: &Block, scope: &Scope, result: &Option<TypeExpr>) {
         let previous = self.return_type.take();
@@ -784,7 +809,7 @@ impl Checker {
                 for (i, item) in t.items.iter().enumerate() {
                     self.source = t.item_source(i);
                     match item {
-                        TestItem::Let(l) => self.let_stmt(l, &mut scope),
+                        TestItem::Let(l) => self.let_stmt(l, &mut scope, false),
                         TestItem::Clock(c) => {
                             self.expr(&c.period, &scope);
                             scope.insert(c.name.name.clone(), Ty::Unknown);
@@ -928,14 +953,16 @@ impl Checker {
     }
     fn block(&mut self, b: &Block, parent: &Scope) {
         let saved = self.source;
+        let saved_locals = self.local_store_names.clone();
         let mut scope = parent.clone();
         for (i, stmt) in b.stmts.iter().enumerate() {
             self.source = b.stmt_source(i);
             self.stmt(stmt, &mut scope);
         }
         self.source = saved;
+        self.local_store_names = saved_locals;
     }
-    fn let_stmt(&mut self, l: &LetStmt, scope: &mut Scope) {
+    fn let_stmt(&mut self, l: &LetStmt, scope: &mut Scope, local_store: bool) {
         if let Some(t) = &l.ty {
             self.validate_type(t);
         }
@@ -945,11 +972,12 @@ impl Checker {
             .map(|e| self.expr(e, scope))
             .unwrap_or(Ty::Unknown);
         if let Some(t) = &l.ty {
-            self.fit(
-                &self.type_of(t),
-                &actual,
-                l.value.as_ref().map(|e| e.span).unwrap_or(l.span),
-            );
+            let span = l.value.as_ref().map(|e| e.span).unwrap_or(l.span);
+            if local_store {
+                self.fit_local(&self.type_of(t), &actual, span);
+            } else {
+                self.fit(&self.type_of(t), &actual, span);
+            }
         } else if numeric::literal_only(&actual) {
             self.error(
                 "E_SCALAR",
@@ -957,6 +985,9 @@ impl Checker {
                 l.span,
                 None,
             );
+        }
+        if local_store {
+            self.local_store_names.insert(l.name.name.clone());
         }
         scope.insert(
             l.name.name.clone(),
@@ -968,7 +999,7 @@ impl Checker {
     }
     fn stmt(&mut self, s: &Stmt, scope: &mut Scope) {
         match &s.kind {
-            StmtKind::Let(l) => self.let_stmt(l, scope),
+            StmtKind::Let(l) => self.let_stmt(l, scope, true),
             StmtKind::Expr(e) | StmtKind::Yield(e) | StmtKind::Release(e) => {
                 self.expr(e, scope);
             }
@@ -983,7 +1014,13 @@ impl Checker {
             StmtKind::Assign { target, value } | StmtKind::Send { target, value } => {
                 let expected = self.expr(target, scope);
                 let actual = self.expr(value, scope);
-                self.fit(&expected, &actual, value.span);
+                let local_store = matches!(&s.kind, StmtKind::Assign { .. })
+                    && matches!(target.kind.as_ref(), ExprKind::Ident(id) if self.local_store_names.contains(&id.name));
+                if local_store {
+                    self.fit_local(&expected, &actual, value.span);
+                } else {
+                    self.fit(&expected, &actual, value.span);
+                }
             }
             StmtKind::For(f) => {
                 let iter_type = self.expr(&f.iter, scope);

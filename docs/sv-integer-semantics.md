@@ -12,7 +12,7 @@ harc sim --integer-semantics sv --sv tests/dut/top_counter.sv --top Top \
 ```
 
 `--integer-semantics legacy` is the default. SV mode prepares a separate program
-with resolved assignment trees and corrected inferred local storage types. TB-IR
+with resolved assignment and condition trees and corrected inferred local storage types. TB-IR
 renders explicit extensions, truncations and signedness conversions, masks each
 operation to its effective width, guards oversized shifts, and implements signed
 comparisons/storage without C++ signed overflow or out-of-range signed casts.
@@ -21,19 +21,35 @@ mode participates in the CLI native build fingerprint to prevent cross-mode
 binary reuse.
 
 This stage supports 1–64-bit scalar local assignments, ordinary arithmetic except
-`/` and `%`, bitwise/logical/comparison/conditional expressions within assignments,
-logging of local values, and fixed cycle waits. `>>` is logical in SV mode even
-for signed values. Arithmetic-right-shift `>>>` syntax is not implemented yet.
+`/` and `%`, bitwise/logical/comparison/conditional expressions, immediate
+`assert`/`assume`,
+`if`/`elsif`/`else`, `while`, `break`/`continue`, logging of local values, and fixed
+cycle waits. Conditions resolve without an assignment context, then test the
+entire result for nonzero. Failure messages support literal text and local-value
+interpolation; diagnostic expressions must first be computed in a local. `>>`
+is logical in SV mode even for signed values. Arithmetic-right-shift `>>>` syntax is not implemented yet.
 Fixed waits retain their existing lowered literal scheduling behavior; they are
 not an additional source-expression sizing context.
 
-Unresolved assignments, wider values, division/remainder, assertion/branch/loop
-statements, DUT accesses, host state, constraints, and other schemas are rejected.
+Unresolved assignments or conditions, wider values, division/remainder,
+`for`/`repeat` synthetic counters, `wait until`, concurrent assertions, DUT accesses,
+host state, constraints, and other schemas are rejected.
 Calls and explicit source width methods/casts remain outside the source adapter.
 Only monolithic TB-IR emission is enabled; native/v1, split/common layouts,
 multithreaded emission, cosimulation, and `--check-backends` are rejected. The mode
-never falls back silently to legacy expression emission. `harc check` still uses
-the existing lowering rules; it does not certify SV-mode support.
+never falls back silently to legacy expression emission. SV simulation defers
+integral local declaration/assignment storage checks to
+the resolved sizing pass, allowing narrow counters such as `count = count + 1`.
+The opt-in lowering entry also defers local scalar storage and literal-peer
+fit rules to SV preparation; direct sized literals in predicates retain their
+source width. Other frontend checks remain in force, including legacy
+mixed-sign operand restrictions. `harc check` still uses the existing rules; it
+does not certify SV-mode support.
+
+The control-flow regression is `tests/fixtures/sv_integer_control_test.harc`; run
+it with the same command above, substituting that fixture path. Runtime tests
+exercise both passing checks and a deliberately failing assertion, including
+failure status propagation.
 
 The original reporter must run their regression suite before #941 is closed.
 The current subset is sufficient for the issue's small reproducer, not a general

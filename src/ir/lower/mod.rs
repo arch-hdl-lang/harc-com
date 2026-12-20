@@ -2198,7 +2198,7 @@ fn native_lifecycle_enabled() -> bool {
 /// shape `TbProgram`. Callers should run `verify::verify_program` on
 /// the result before emission.
 pub fn lower_program(file: &SourceFile) -> Result<TbProgram, LowerError> {
-    lower_program_impl(file, LowerDiagnosticRecorder::default())
+    lower_program_impl(file, LowerDiagnosticRecorder::default(), false)
 }
 
 /// Lower a merged source file while retaining the narrowest source location
@@ -2206,12 +2206,29 @@ pub fn lower_program(file: &SourceFile) -> Result<TbProgram, LowerError> {
 /// existing `LowerError` classification is rendered against the right input.
 pub fn lower_program_diagnostic(file: &SourceFile) -> Result<TbProgram, LowerDiagnostic> {
     let diagnostics = LowerDiagnosticRecorder::default();
-    lower_program_impl(file, diagnostics.clone()).map_err(|error| diagnostics.finish(error))
+    lower_program_impl(file, diagnostics.clone(), false).map_err(|error| diagnostics.finish(error))
+}
+
+/// Lower for experimental SV preparation, deferring scalar local storage
+/// conversions to the source-typed resolver. After structural IR verification,
+/// callers must emit through `codegen::tbir::emit` with SV `EmitOpts`, which
+/// performs mandatory fail-closed source sizing and conversion preparation.
+/// The result must never be emitted using legacy integer semantics.
+pub fn lower_program_sv(file: &SourceFile) -> Result<TbProgram, LowerError> {
+    lower_program_impl(file, LowerDiagnosticRecorder::default(), true)
+}
+
+/// Diagnostic-preserving form of `lower_program_sv`, with the same mandatory
+/// SV preparation contract.
+pub fn lower_program_sv_diagnostic(file: &SourceFile) -> Result<TbProgram, LowerDiagnostic> {
+    let diagnostics = LowerDiagnosticRecorder::default();
+    lower_program_impl(file, diagnostics.clone(), true).map_err(|error| diagnostics.finish(error))
 }
 
 fn lower_program_impl(
     file: &SourceFile,
     diagnostics: LowerDiagnosticRecorder,
+    sv_semantics: bool,
 ) -> Result<TbProgram, LowerError> {
     // Testbench desugaring turns fields into test-owned storage and does not
     // retain handle qualifiers. Reject unsupported qualifiers before that
@@ -3413,6 +3430,7 @@ fn lower_program_impl(
     }
 
     let mut prog = TbProgram {
+        requires_sv_preparation: sv_semantics,
         probes: program_probes,
         covgroups,
         records: record_schemas,
@@ -3579,6 +3597,7 @@ fn lower_program_impl(
     let mut helper_ctx = LowerCtx {
         source_id: SourceId::default(),
         diagnostics: diagnostics.clone(),
+        sv_semantics,
         dut_field: "dut".to_string(),
         tb_field: None,
         cov_fields: HashMap::new(),
@@ -3666,6 +3685,7 @@ fn lower_program_impl(
     let mut tseq_ctx = LowerCtx {
         source_id: SourceId::default(),
         diagnostics: diagnostics.clone(),
+        sv_semantics,
         dut_field: "dut".to_string(),
         tb_field: None,
         cov_fields: HashMap::new(),
@@ -3898,6 +3918,7 @@ fn lower_program_impl(
     let mut method_ctx = LowerCtx {
         source_id: SourceId::default(),
         diagnostics: diagnostics.clone(),
+        sv_semantics,
         dut_field: "dut".to_string(),
         tb_field: None,
         cov_fields: HashMap::new(),
@@ -4176,7 +4197,9 @@ fn lower_program_impl(
                     });
                     prog.functions.push(TbFunction {
                         assignment_sources: Vec::new(),
+                        condition_sources: Vec::new(),
                         sv_assignments: None,
+                        sv_conditions: None,
                         id: function,
                         name: format!("tb_method_{}_{}", id.0, method.name.name),
                         kind: FunctionKind::TestbenchMethod {
@@ -4296,6 +4319,7 @@ fn lower_program_impl(
             &consts,
             file.item_source(item_index),
             diagnostics.clone(),
+            sv_semantics,
             &ambiguous_variants,
             &properties,
             &extern_fns,
@@ -5103,6 +5127,7 @@ fn lower_test(
     consts: &HashMap<String, ConstVal>,
     source_id: SourceId,
     diagnostics: LowerDiagnosticRecorder,
+    sv_semantics: bool,
     ambiguous_variants: &HashMap<String, String>,
     properties: &HashMap<String, crate::ast::Expr>,
     extern_fns: &ExternFnTable,
@@ -7422,6 +7447,7 @@ fn lower_test(
     let mut ctx = LowerCtx {
         source_id,
         diagnostics,
+        sv_semantics,
         dut_field: "dut".to_string(),
         tb_field: if synthetic {
             None
@@ -7533,7 +7559,9 @@ fn lower_test(
         let id = FunctionId(prog.functions.len() as u32);
         prog.functions.push(TbFunction {
             assignment_sources: Vec::new(),
+            condition_sources: Vec::new(),
             sv_assignments: None,
+            sv_conditions: None,
             id,
             name: format!("sample_{}_{}", t.name.name, field),
             kind: FunctionKind::SamplerAuto { covgroup: *cg },
@@ -8894,6 +8922,8 @@ pub(crate) type ExternFnTable = HashMap<String, (Vec<String>, Vec<IrType>, IrTyp
 pub(crate) struct LowerCtx {
     pub source_id: SourceId,
     pub(crate) diagnostics: LowerDiagnosticRecorder,
+    /// Defer scalar conversions to mandatory fail-closed SV preparation.
+    pub(crate) sv_semantics: bool,
     /// Test-scope DUT field name (`"dut"`).
     pub dut_field: String,
     /// `Some("_tb")` for impl-form tests (testbench-bound).
@@ -9395,6 +9425,7 @@ pub(crate) struct FuncBuilder<'a> {
     pub(crate) current_source_id: SourceId,
     pub(crate) helpers: &'a helpers::HelperRegistry<'a>,
     assignment_sources: Vec<ir::AssignmentSource>,
+    condition_sources: Vec<ir::ConditionSource>,
     locals: Vec<TypedLocal>,
     local_names: HashSet<String>,
     scopes: Vec<HashMap<String, LocalId>>,
@@ -10033,7 +10064,9 @@ fn declare_tb_record_fields(b: &mut FuncBuilder<'_>, ctx: &LowerCtx) {
 pub(crate) fn placeholder_function(id: FunctionId) -> TbFunction {
     TbFunction {
         assignment_sources: Vec::new(),
+        condition_sources: Vec::new(),
         sv_assignments: None,
+        sv_conditions: None,
         id,
         name: format!("_pending_{}", id.0),
         kind: FunctionKind::TestHook {
@@ -10070,6 +10103,7 @@ impl<'a> FuncBuilder<'a> {
             current_source_id: ctx.source_id,
             helpers,
             assignment_sources: Vec::new(),
+            condition_sources: Vec::new(),
             locals: Vec::new(),
             // Testbench component instances are emitted in the enclosing C++
             // scope. Reserve their names so a lexically shadowing HARC local
@@ -10537,9 +10571,22 @@ impl FuncBuilder<'_> {
                 Some(source)
             })
             .collect();
+        let condition_sources = self
+            .condition_sources
+            .into_iter()
+            .filter_map(|mut source| {
+                if !reachable[source.block.index()] {
+                    return None;
+                }
+                source.block = remap[source.block.index()];
+                Some(source)
+            })
+            .collect();
         Ok(TbFunction {
+            condition_sources,
             assignment_sources,
             sv_assignments: None,
+            sv_conditions: None,
             id,
             name,
             kind,

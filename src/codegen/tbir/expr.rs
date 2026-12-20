@@ -2,7 +2,7 @@
 
 use crate::codegen::emission::EmitError;
 use crate::ir::{
-    BinOp, CallTarget, Expr, FmtArg, FunctionId, PortRef, TbFunction, UnOp, WidthCastKind,
+    BinOp, CallTarget, Expr, FmtArg, FunctionId, PortRef, Stmt, TbFunction, UnOp, WidthCastKind,
 };
 use std::collections::{BTreeSet, HashMap};
 
@@ -2450,6 +2450,29 @@ fn truthy_cpp(cx: &ECx<'_>, expr: &Expr, rendered: String) -> String {
 }
 
 pub(super) fn truthy_expr_cpp(cx: &ECx<'_>, expr: &Expr) -> Result<String, EmitError> {
+    if let Some(conditions) = &cx.func.sv_conditions {
+        for condition in conditions {
+            let block = &cx.func.blocks[condition.block.index()];
+            let original = match condition.statement {
+                Some(index) => match &block.stmts[index] {
+                    Stmt::AssertCheck { cond, .. } | Stmt::AssumeCheck { cond, .. } => Some(cond),
+                    _ => None,
+                },
+                None => match &block.terminator {
+                    crate::ir::Terminator::Branch(cond, ..) => Some(cond),
+                    _ => None,
+                },
+            };
+            if original.is_some_and(|original| std::ptr::eq(original, expr)) {
+                let value =
+                    super::sv_integer::render(&condition.expression, &|leaf| expr_cpp(cx, leaf))?;
+                return Ok(format!("(({value}) != 0ULL)"));
+            }
+        }
+        return Err(EmitError(
+            "SV integer semantics: condition has no resolved source expression".into(),
+        ));
+    }
     Ok(truthy_cpp(cx, expr, expr_cpp(cx, expr)?))
 }
 
@@ -3781,6 +3804,8 @@ mod render_binding_tests {
             implicit_returns: vec![BlockId(0)],
             assignment_sources: Vec::new(),
             sv_assignments: None,
+            condition_sources: Vec::new(),
+            sv_conditions: None,
         }
     }
 

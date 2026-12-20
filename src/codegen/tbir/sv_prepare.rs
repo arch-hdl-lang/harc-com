@@ -1,13 +1,15 @@
 //! Fail-closed preparation for the initial scalar SV semantics backend.
 use crate::codegen::emission::EmitError;
-use crate::ir::{self, Expr, IrType, ResolvedAssignment, Stmt, TbProgram, Terminator};
+use crate::ir::{
+    self, Expr, IrType, ResolvedAssignment, ResolvedCondition, Stmt, TbProgram, Terminator,
+};
 
 fn unsupported(message: &str) -> EmitError {
     EmitError(format!("SV integer semantics: {message}"))
 }
 
 /// Prepare a separate program: executable legacy IR in the caller is untouched.
-/// Supported scope is scalar local assignments, leaf-only logging, and fixed waits.
+/// Supported scope is scalar assignments, conditions, leaf diagnostics, and fixed waits.
 pub fn prepare(program: &TbProgram) -> Result<TbProgram, EmitError> {
     if !program.records.is_empty()
         || !program.components.is_empty()
@@ -39,6 +41,7 @@ pub fn prepare(program: &TbProgram) -> Result<TbProgram, EmitError> {
     let mut result = program.clone();
     for function in &mut result.functions {
         function.sv_assignments = Some(Vec::new());
+        function.sv_conditions = Some(Vec::new());
     }
     for row in report.assignments {
         let expression = row.result.map_err(|error| {
@@ -68,7 +71,60 @@ pub fn prepare(program: &TbProgram) -> Result<TbProgram, EmitError> {
                 expression,
             });
     }
-    for function in &result.functions {
+    for function in &mut result.functions {
+        // The assignment pass has replaced legacy inference with source types.
+        // Conditions are self-determined: converting to bool before evaluation
+        // would incorrectly discard every bit except bit zero.
+        for (block_index, block) in function.blocks.iter().enumerate() {
+            let locations = block
+                .stmts
+                .iter()
+                .enumerate()
+                .filter_map(|(index, stmt)| {
+                    matches!(stmt, Stmt::AssertCheck { .. } | Stmt::AssumeCheck { .. })
+                        .then_some(Some(index))
+                })
+                .chain(matches!(block.terminator, Terminator::Branch(..)).then_some(None));
+            for statement in locations {
+                let block = ir::BlockId(block_index as u32);
+                let sources: Vec<_> = function
+                    .condition_sources
+                    .iter()
+                    .filter(|source| source.block == block && source.statement == statement)
+                    .collect();
+                let [source] = sources.as_slice() else {
+                    return Err(unsupported(
+                        "missing or ambiguous condition source provenance",
+                    ));
+                };
+                let source_expr = ir::integer_source::lower(&source.expression, &|name| {
+                    source.bindings.get(name).copied()
+                })
+                .map_err(|error| unsupported(&error.to_string()))?;
+                let expression = ir::integer_semantics::resolve(
+                    &source_expr,
+                    &|expr| match expr {
+                        Expr::Local(id) => function
+                            .locals
+                            .get(id.index())
+                            .map(|local| local.ty.clone()),
+                        _ => None,
+                    },
+                    None,
+                )
+                .map_err(|error| unsupported(&error.to_string()))?;
+                super::sv_integer::render(&expression, &|_| Ok("0ULL".into()))?;
+                function
+                    .sv_conditions
+                    .as_mut()
+                    .unwrap()
+                    .push(ResolvedCondition {
+                        block,
+                        statement,
+                        expression,
+                    });
+            }
+        }
         for local in &function.locals {
             if !matches!(
                 local.ty,
@@ -84,6 +140,15 @@ pub fn prepare(program: &TbProgram) -> Result<TbProgram, EmitError> {
             for stmt in &block.stmts {
                 match stmt {
                     Stmt::Assign(..) => {}
+                    Stmt::AssertCheck { on_fail, .. } | Stmt::AssumeCheck { on_fail, .. } => {
+                        if on_fail
+                            .args
+                            .iter()
+                            .any(|arg| !matches!(arg.expr, Expr::Local(_)))
+                        {
+                            return Err(unsupported("assertion diagnostics support local values only; compute expressions in a local first"));
+                        }
+                    }
                     Stmt::Log { .. } => {
                         ir::visit::try_visit_stmt_exprs(stmt, &mut |expr| {
                             if matches!(expr, Expr::Local(_)) {
@@ -95,19 +160,20 @@ pub fn prepare(program: &TbProgram) -> Result<TbProgram, EmitError> {
                     }
                     _ => {
                         return Err(unsupported(
-                            "statement is outside the initial scalar assignment/logging subset",
+                            "statement is outside the scalar assignment/check/logging subset",
                         ))
                     }
                 }
             }
             match &block.terminator {
-                Terminator::Return | Terminator::Jump(_) => {}
+                Terminator::Return | Terminator::Jump(_) | Terminator::Branch(..) => {}
                 Terminator::WaitCycles(Expr::Literal { .. }, _, _) => {}
                 _ => return Err(unsupported(
-                    "control flow supports only fixed cycle waits and unconditional returns/jumps",
+                    "control flow supports only source-resolved branches, fixed cycle waits, returns and jumps",
                 )),
             }
         }
     }
+    result.requires_sv_preparation = false;
     Ok(result)
 }

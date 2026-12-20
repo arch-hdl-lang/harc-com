@@ -4695,6 +4695,11 @@ impl FuncBuilder<'_> {
         l: &Expr,
         r: &Expr,
     ) -> Result<(), LowerError> {
+        // SV literals retain their own width and signedness; the mandatory
+        // source resolver validates this expression before executable emission.
+        if self.ctx.sv_semantics {
+            return Ok(());
+        }
         for (lit, peer) in [(l, r), (r, l)] {
             if !expr_is_untyped_literal(lit) {
                 continue;

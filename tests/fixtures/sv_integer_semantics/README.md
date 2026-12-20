@@ -17,11 +17,13 @@ Icarus also requires `vvp`; Verilator requires its normal C++ build toolchain.
 The runner prints the simulator version and builds in a temporary directory.
 It rejects mismatched, missing, duplicate, extra, or unknown-valued results.
 
-The 24 cases cover the issue's three examples, narrow destinations, concatenation
+The 30 cases cover the issue's three examples, narrow destinations, concatenation
 boundaries, signed logical and arithmetic right shifts, unsigned arithmetic
 right shift, a negative signed shift count (interpreted unsigned), arithmetic,
 comparison and conditional contexts, a wide count, and 64/65/128/129-bit width
-boundaries. They are a focused first milestone, not the full plan's matrix.
+boundaries. Six predicate/control results additionally cover high-bit truth,
+comparison sizing, ternary truth, and counter/sum loop results paired with
+`../sv_integer_control_test.harc`. This is not the full plan's matrix.
 
 Next stages must add paired HARC fixtures and compare their complete bit patterns
 against this oracle, plus literal rules, casts, constants, function contexts,

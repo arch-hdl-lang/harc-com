@@ -9172,6 +9172,8 @@ mod lifecycle_classifier_tests {
             implicit_returns: vec![],
             assignment_sources: Vec::new(),
             sv_assignments: None,
+            condition_sources: Vec::new(),
+            sv_conditions: None,
             testbench_record_locals: vec![],
         }
     }
