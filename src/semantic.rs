@@ -127,7 +127,7 @@ struct Checker {
     components: BTreeMap<String, (Item, SourceId)>,
     checked_components: std::collections::BTreeSet<String>,
     extensions: BTreeMap<String, Vec<(Vec<ComponentItem>, SourceId)>>,
-    packages: BTreeMap<String, (PackageDecl, SourceId)>,
+    packages: BTreeMap<String, Vec<(Item, SourceId)>>,
     active_packages: std::collections::BTreeSet<String>,
     constants: HashMap<String, ConstVal>,
     return_type: Option<Ty>,
@@ -135,7 +135,26 @@ struct Checker {
 }
 /// Check all supplied files together, preserving their original source spans.
 pub fn check(files: &[SourceFile]) -> Vec<Diagnostic> {
+    let mut normalized = files.to_vec();
+    if let Err(e) = crate::component_namespace::normalize(&mut normalized) {
+        return vec![Diagnostic { code: "E_NAMESPACE", message: e.message, site: SourceSite::new(e.source, e.span), declaration: None }];
+    }
+    let files = normalized.as_slice();
+    fn index_packages(items: &[Item], prefix: &str, source: SourceId, out: &mut BTreeMap<String, Vec<(Item, SourceId)>>) {
+        for item in items {
+            if let Item::Package(p) = item {
+                let name = if prefix.is_empty() { p.name.name.clone() } else { format!("{prefix}.{}", p.name.name) };
+                out.entry(name.clone()).or_default().extend(p.items.iter().cloned().map(|i| (i, source)));
+                index_packages(&p.items, &name, source, out);
+            }
+        }
+    }
     let mut c = Checker::default();
+    for file in files {
+        for (i, item) in file.items.iter().enumerate() {
+            index_packages(std::slice::from_ref(item), "", file.item_source(i), &mut c.packages);
+        }
+    }
     for file in files {
         for item in &file.items {
             if let Item::Function(f) = item {
@@ -497,8 +516,7 @@ impl Checker {
             }
             Item::Package(p) => {
                 let saved_constants = self.enter_constants(&p.name.name);
-                self.packages
-                    .insert(p.name.name.clone(), (p.clone(), self.source));
+
                 let outer = std::mem::take(&mut self.globals);
                 let outer_calls = std::mem::take(&mut self.calls);
                 for item in &p.items {
@@ -658,7 +676,7 @@ impl Checker {
         if !self.active_packages.insert(name.clone()) {
             return;
         }
-        let Some((package, source)) = self.packages.get(&name).cloned() else {
+        let Some(items) = self.packages.get(&name).cloned() else {
             self.error(
                 "E_NAME",
                 format!("unknown aspect package `{name}`"),
@@ -668,8 +686,8 @@ impl Checker {
             return;
         };
         let previous_source = self.source;
-        self.source = source;
-        for item in &package.items {
+        for (item, source) in &items {
+            self.source = *source;
             match item {
                 Item::Extend(extension) => {
                     if let ExtendBody::Component(items) = &extension.body {
@@ -687,7 +705,7 @@ impl Checker {
                         self.extensions
                             .entry(owner.name)
                             .or_default()
-                            .push((items.clone(), source));
+                            .push((items.clone(), *source));
                     }
                 }
                 Item::Apply(apply) => self.activate(apply),

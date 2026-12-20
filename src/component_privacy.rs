@@ -60,7 +60,7 @@ struct Model {
     records: HashMap<String, HashMap<String, Option<String>>>,
     has_private: bool,
     templates: HashMap<String, (Vec<Param>, Expr, SourceId)>,
-    packages: HashMap<String, (PackageDecl, SourceId)>,
+    packages: HashMap<String, Vec<(Item, SourceId)>>,
     components: HashMap<String, (Item, SourceId)>,
     extensions: Vec<(ExtendDecl, SourceId)>,
 }
@@ -104,9 +104,19 @@ impl Model {
         }
     }
     fn build(files: &[SourceFile]) -> Self {
+        fn index_packages(items: &[Item], prefix: &str, source: SourceId, out: &mut HashMap<String, Vec<(Item, SourceId)>>) {
+            for item in items {
+                if let Item::Package(p) = item {
+                    let name = if prefix.is_empty() { p.name.name.clone() } else { format!("{prefix}.{}", p.name.name) };
+                    out.entry(name.clone()).or_default().extend(p.items.iter().cloned().map(|i| (i, source)));
+                    index_packages(&p.items, &name, source, out);
+                }
+            }
+        }
         let mut m = Self::default();
         for file in files {
             for (item_index, item) in file.items.iter().enumerate() {
+                index_packages(std::slice::from_ref(item), "", file.item_source(item_index), &mut m.packages);
                 if matches!(
                     item,
                     Item::Agent(_)
@@ -121,12 +131,7 @@ impl Model {
                     );
                 }
                 match item {
-                    Item::Package(p) => {
-                        m.packages.insert(
-                            p.name.name.clone(),
-                            (p.clone(), file.item_source(item_index)),
-                        );
-                    }
+                    Item::Package(_) => {}
                     Item::Property(p) => {
                         m.templates.insert(
                             p.name.name.clone(),
@@ -280,10 +285,10 @@ impl Model {
         if !seen.insert(name.clone()) {
             return;
         }
-        let Some((package, source)) = self.packages.get(&name).cloned() else {
+        let Some(items) = self.packages.get(&name).cloned() else {
             return;
         };
-        for item in package.items {
+        for (item, source) in items {
             match item {
                 Item::Extend(e) => {
                     if e.target.segments.len() == 1 {
@@ -477,9 +482,10 @@ impl Walk<'_> {
             self.errors.push(PrivacyError {
                 source: self.source,
                 span: self.literal_span.unwrap_or(span),
-                message: format!(
-                    "private component member `{owner}.{name}` is accessible only inside `{owner}`"
-                ),
+                message: {
+                    let owner = crate::component_namespace::display_name(owner);
+                    format!("private component member `{owner}.{name}` is accessible only inside `{owner}`")
+                },
             });
         }
     }
@@ -1130,69 +1136,14 @@ impl Walk<'_> {
 /// Access is granted by the enclosing component type, never by the receiver's
 /// storage location, its reference binding, or the source file.
 pub fn diagnostics(files: &[SourceFile]) -> Vec<PrivacyError> {
+    let mut normalized = files.to_vec();
+    if let Err(e) = crate::component_namespace::normalize(&mut normalized) {
+        return vec![PrivacyError { source: e.source, span: e.span, message: e.message }];
+    }
+    diagnostics_normalized(&normalized)
+}
+fn diagnostics_normalized(files: &[SourceFile]) -> Vec<PrivacyError> {
     let mut errors = Vec::new();
-    // Package-contained component types are not lowered as component
-    // implementations today. Reject private declarations there rather than
-    // conflating a package member with a same-named top-level type.
-    fn packaged_private(
-        items: &[Item],
-        source: SourceId,
-        in_package: bool,
-    ) -> Option<PrivacyError> {
-        for item in items {
-            if let Item::Package(p) = item {
-                if let Some(e) = packaged_private(&p.items, source, true) {
-                    return Some(e);
-                }
-                continue;
-            }
-            let groups: Vec<&[ComponentItem]> = match item {
-                Item::Agent(c) | Item::Env(c) | Item::Scoreboard(c) | Item::Sequencer(c)
-                    if in_package =>
-                {
-                    vec![&c.items]
-                }
-                Item::Transactor(c) if in_package => std::iter::once(c.items.as_slice())
-                    .chain(c.when_active.iter().map(Vec::as_slice))
-                    .collect(),
-                Item::Extend(e) if in_package || e.target.segments.len() > 1 => {
-                    if let ExtendBody::Component(items) = &e.body {
-                        vec![items]
-                    } else {
-                        vec![]
-                    }
-                }
-                _ => vec![],
-            };
-            for group in groups {
-                for member in group {
-                    let span = match member {
-                        ComponentItem::Field(f) if f.visibility == MemberVisibility::Private => {
-                            Some(f.span)
-                        }
-                        ComponentItem::Hookable(m) if m.visibility == MemberVisibility::Private => {
-                            Some(m.span)
-                        }
-                        _ => None,
-                    };
-                    if let Some(span) = span {
-                        return Some(PrivacyError { source, span,
-                            message: "private component members are not supported in packages or qualified extensions".into() });
-                    }
-                }
-            }
-        }
-        None
-    }
-    for file in files {
-        for (i, item) in file.items.iter().enumerate() {
-            if let Some(e) =
-                packaged_private(std::slice::from_ref(item), file.item_source(i), false)
-            {
-                errors.push(e);
-            }
-        }
-    }
     let mut model = Model::build(files);
     let mut global_applies = std::collections::HashSet::new();
     for file in files {
