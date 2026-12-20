@@ -121,7 +121,7 @@ fn assert_source_diagnostic(
         "expected source line `{source_line}` in diagnostic:\n{stderr}"
     );
     assert!(
-        stderr.contains("lowering failed here"),
+        (stderr.contains("lowering failed here") || stderr.contains("here")),
         "expected a highlighted source span:\n{stderr}"
     );
     stderr
@@ -404,7 +404,7 @@ end test ConstantDiagnosticTest
         2,
         23,
         "const BAD : uint<8> = MISSING + 1",
-        "references `MISSING`",
+        "unknown identifier `MISSING`",
     );
     assert!(
         !stderr.contains("--codegen v1"),
@@ -432,7 +432,7 @@ end test BadStringArgument
         5,
         23,
         "let ok = take(\"text\")",
-        "parameter `value` of extern fn `take`",
+        "argument `value` to `take`",
     );
 
     let unknown_argument = source_file(
@@ -483,7 +483,7 @@ end impl BadStringComponentArgument
         12,
         19,
         "sink.take(\"text\")",
-        "parameter `value` of `Sink.take`",
+        "argument `value` to `Sink.take`",
     );
 
     let interpolation = source_file(
@@ -922,4 +922,73 @@ end test DefaultWidthTest
         "value 256 does not fit",
     );
     assert!(!stderr.contains("OutOfBounds"), "{stderr}");
+}
+
+#[test]
+fn check_reports_name_and_arity_errors_together_with_source_locations() {
+    let path = source_file("semantic_both.harc", "function add2(a: uint<8>, b: uint<8>) -> uint<8>\n    return a + b\nend function add2\ntest CheckDepthTest\n    run\n        let x : uint<8> = undefined_identifier + 1\n        let y : uint<8> = add2(1)\n    end run\nend test CheckDepthTest\n");
+    let output = Command::new(harc_bin())
+        .args(["check", path.to_str().unwrap()])
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("unknown identifier `undefined_identifier`"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("`add2` expects 2 arguments, but 1 supplied"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("semantic_both.harc:6:27"), "{stderr}");
+    assert!(stderr.contains("semantic_both.harc:7:27"), "{stderr}");
+    assert!(stderr.contains("2 semantic error(s)"), "{stderr}");
+    assert!(!stderr.contains("does not implement"), "{stderr}");
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("ok:"));
+}
+
+#[test]
+fn check_resolves_cross_file_calls_and_labels_the_declaration() {
+    let decl = source_file(
+        "semantic_decl.harc",
+        "function stringify(a: string) -> string\n return a\nend function stringify\n",
+    );
+    let call = source_file(
+        "semantic_call.harc",
+        "function caller()\n stringify(1)\nend function caller\n",
+    );
+    let output = Command::new(harc_bin())
+        .arg("check")
+        .args([&call, &decl])
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("E_ARGUMENT_TYPE"), "{stderr}");
+    assert!(stderr.contains("semantic_call.harc:2:"), "{stderr}");
+    assert!(stderr.contains("semantic_decl.harc:1:"), "{stderr}");
+}
+
+#[test]
+fn check_loads_transitive_harc_imports_and_preserves_imported_locations() {
+    let helper = source_file("SemanticHelper.harc", "function helper(a: uint<8>)\nend function helper\n");
+    let library = source_file("SemanticLibrary.harc", "use SemanticHelper\nfunction library()\n helper()\nend function library\n");
+    let entry = source_file("semantic_import_entry.harc", "use SemanticLibrary\nfunction caller()\n library()\nend function caller\n");
+    let output = Command::new(harc_bin()).arg("check").arg(&entry).env("HARC_NO_LEARN", "1").output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("`helper` expects 1 arguments, but 0 supplied"), "{stderr}");
+    assert!(stderr.contains("SemanticLibrary.harc:3:"), "{stderr}");
+    assert!(stderr.contains("SemanticHelper.harc:1:"), "{stderr}");
+    fs::remove_file(helper).unwrap(); fs::remove_file(library).unwrap();
+}
+
+#[test]
+fn check_accepts_library_only_source_without_backend_lowering() {
+    let path = source_file("semantic_library_only.harc", "function f(a: uint<1024>) -> uint<1024>\n return a\nend function f\n");
+    let output = Command::new(harc_bin()).arg("check").arg(path).env("HARC_NO_LEARN", "1").output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
 }

@@ -73,10 +73,10 @@ enum CppSplitLayout {
 
 #[derive(Subcommand, Debug)]
 enum Cmd {
-    /// Parse and type-check HARC source file(s). Exits 0 on success.
+    /// Check HARC names and user-call signatures. Exits 0 on success.
     ///
-    /// Today: parse plus selected backend/codegen limitation checks.
-    /// Type-checking lands with phase 1a elaboration.
+    /// Backend-independent source checks; does not emit or compile C++.
+    /// Full language type checking is still under development.
     /// Counterpart to `arch check`.
     Check {
         /// Input .harc file(s)
@@ -1448,7 +1448,7 @@ fn cmd_learn_bootstrap(path: &std::path::Path) -> Result<()> {
 fn resolve_use_imports(
     files: &[harc::ast::SourceFile],
     first_input: Option<&PathBuf>,
-) -> Vec<harc::ast::SourceFile> {
+) -> Result<Vec<harc::ast::SourceFile>> {
     use harc::ast::Item;
 
     let mut wanted: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -1462,7 +1462,7 @@ fn resolve_use_imports(
         }
     }
     if wanted.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
     // Build search-path list.
@@ -1477,6 +1477,17 @@ fn resolve_use_imports(
     let input_dir = first_input
         .and_then(|p| p.parent().map(|p| p.to_path_buf()))
         .unwrap_or_else(|| PathBuf::from("."));
+    for file in files {
+        for source in &file.sources {
+            if let Some(parent) = Path::new(source.name.as_ref()).parent() {
+                let parent = parent.to_path_buf();
+                if !search.contains(&parent) {
+                    search.push(parent);
+                }
+            }
+        }
+    }
+    search.push(input_dir.clone());
     search.push(input_dir.join("stdlib"));
     search.push(PathBuf::from("stdlib"));
     search.push(input_dir.join("../arch-com/stdlib"));
@@ -1487,16 +1498,14 @@ fn resolve_use_imports(
     let mut imported: Vec<harc::ast::SourceFile> = Vec::new();
     let mut already: std::collections::HashSet<String> = files
         .iter()
-        .flat_map(|f| {
-            f.items.iter().filter_map(|it| match it {
-                Item::Bus(b) => Some(b.name.name.clone()),
-                _ => None,
-            })
-        })
+        .flat_map(|f| f.items.iter())
+        .filter(|it| !matches!(it, Item::Use(_) | Item::Apply(_) | Item::Extend(_)))
+        .map(|it| it.as_construct().name().name.clone())
         .collect();
-
-    for name in &wanted {
-        if already.contains(name) {
+    let mut pending: std::collections::BTreeSet<String> = wanted.into_iter().collect();
+    let mut visited = std::collections::HashSet::new();
+    while let Some(name) = pending.pop_first() {
+        if already.contains(&name) || !visited.insert(name.clone()) {
             continue;
         }
         let mut found_path: Option<PathBuf> = None;
@@ -1516,45 +1525,37 @@ fn resolve_use_imports(
             continue;
         };
 
-        let src = match fs::read_to_string(&path) {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
-        let parsed = match harc::parser::parse_source_named(path.display().to_string(), &src) {
-            Ok(p) => p,
-            Err(_) => continue, // skip files we can't parse
-        };
-        let harc::ast::SourceFile {
-            items: parsed_items,
-            item_sources: parsed_item_sources,
-            sources: parsed_sources,
-            ..
-        } = parsed;
-        let mut bus_only = Vec::new();
-        let mut item_sources = Vec::new();
-        assert_eq!(parsed_items.len(), parsed_item_sources.len());
-        for (item, source_id) in parsed_items.into_iter().zip(parsed_item_sources) {
-            if matches!(item, Item::Bus(_)) {
-                bus_only.push(item);
-                item_sources.push(source_id);
+        if let Some(parent) = path.parent() {
+            let parent = parent.to_path_buf();
+            if !search.contains(&parent) {
+                search.insert(0, parent);
             }
         }
-        if !bus_only.is_empty() {
-            for it in &bus_only {
-                if let Item::Bus(b) = it {
-                    already.insert(b.name.name.clone());
+        let src = read_source_file(&path, None)?;
+        let mut parsed = parse_file_source(&path, &src)?;
+        // ARCH imports expose buses; HARC libraries expose their declarations.
+        if path.extension().is_some_and(|e| e == "arch") {
+            let (items, sources) = parsed
+                .items
+                .into_iter()
+                .zip(parsed.item_sources)
+                .filter(|(it, _)| matches!(it, Item::Bus(_)))
+                .unzip();
+            parsed.items = items;
+            parsed.item_sources = sources;
+        }
+        for item in &parsed.items {
+            if let Item::Use(u) = item {
+                if let Some(last) = u.path.segments.last() {
+                    pending.insert(last.name.clone());
                 }
+            } else {
+                already.insert(item.as_construct().name().name.clone());
             }
-            imported.push(harc::ast::SourceFile {
-                items: bus_only,
-                item_sources,
-                sources: parsed_sources,
-                inner_doc: None,
-                frontmatter: None,
-            });
         }
+        imported.push(parsed);
     }
-    imported
+    Ok(imported)
 }
 
 /// Read a source/input file, naming the path (and the CLI flag that
@@ -1601,6 +1602,39 @@ fn parse_file_source(path: &PathBuf, src: &str) -> Result<harc::ast::SourceFile>
             src.to_string(),
         ))
     })
+}
+
+fn validate_semantics(file: &harc::ast::SourceFile) -> Result<()> {
+    let diagnostics = harc::semantic::check(std::slice::from_ref(file));
+    if diagnostics.is_empty() {
+        return Ok(());
+    }
+    let errors = diagnostics
+        .into_iter()
+        .map(|error| {
+            let source = file
+                .source_for_id(error.site.source_id)
+                .expect("semantic diagnostic source is retained");
+            let help = error.declaration.and_then(|site| {
+                file.source_for_id(site.source_id).map(|source| {
+                    let prefix = &source.text[..site.span.start_usize()];
+                    let line = prefix.bytes().filter(|b| *b == b'\n').count() + 1;
+                    let column = prefix.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+                    format!("callable declared at {}:{line}:{column}", source.name)
+                })
+            });
+            harc::diagnostics::SemanticError {
+                message: format!("{}: {}", error.code, error.message),
+                source_code: NamedSource::new(source.name.to_string(), source.text.to_string()),
+                span: harc::diagnostics::span_to_source_span(error.site.span),
+                help,
+            }
+        })
+        .collect::<Vec<_>>();
+    Err(Report::new(harc::diagnostics::SemanticErrors {
+        count: errors.len(),
+        errors,
+    }))
 }
 
 fn lower_tbir(file: &harc::ast::SourceFile) -> Result<harc::ir::TbProgram> {
@@ -1724,17 +1758,24 @@ fn cmd_check(files: Vec<PathBuf>, ast: bool) -> Result<()> {
         }
         parsed_files.push(parsed);
     }
-    // Qualified `extend` targets resolve across every checked file (spec
-    // §3.6 depth-1 rule); `use` imports carry only buses, never packages.
+    // Qualified `extend` targets resolve across the explicit input files.
+    // Imported declarations are additionally validated by language merging.
     let all: Vec<&harc::ast::SourceFile> = parsed_files.iter().collect();
     if let Err(e) = harc::codegen::merge::validate_extend_targets(&all) {
         let source = all.iter().find_map(|f| f.source_for_id(e.source)).cloned();
         let report = Report::new(e.error);
         return Err(match source {
-            Some(s) => report.with_source_code(NamedSource::new(s.name.to_string(), s.text.to_string())),
+            Some(s) => {
+                report.with_source_code(NamedSource::new(s.name.to_string(), s.text.to_string()))
+            }
             None => report,
         });
     }
+    let extra = resolve_use_imports(&parsed_files, files.first())?;
+    parsed_files.extend(extra);
+    let merged =
+        harc::codegen::merge::merge_for_check(parsed_files).map_err(|e| miette::miette!("{e}"))?;
+    validate_semantics(&merged)?;
     if !ast {
         println!(
             "ok: {} file(s), {} top-level item(s)",
@@ -1783,11 +1824,12 @@ fn cmd_dump_ir(files: Vec<PathBuf>, pass: Option<String>, profile: Option<String
     for f in &files {
         parsed_files.push(parse_file(f)?);
     }
-    let extra_files = resolve_use_imports(&parsed_files, files.first());
+    let extra_files = resolve_use_imports(&parsed_files, files.first())?;
     let mut all_files = parsed_files;
     all_files.extend(extra_files);
     let merged = harc::codegen::merge::merge_for_sim(all_files, None)
         .map_err(|e| miette::miette!("{}", e))?;
+    validate_semantics(&merged)?;
     let prog = lower_tbir(&merged)?;
     harc::ir::verify::verify_program(&prog).map_err(|errs| {
         let lines: Vec<String> = errs.iter().map(|e| format!("  - {e}")).collect();
@@ -2973,7 +3015,7 @@ fn cmd_sim(
     // resolves, so it is timed with parse rather than merge — folding it
     // into "merge" hid an imported file's parse cost under the wrong label.
     let imports_started = Instant::now();
-    let extra_files = resolve_use_imports(&parsed_files, files.first());
+    let extra_files = resolve_use_imports(&parsed_files, files.first())?;
     let mut all_files = parsed_files;
     all_files.extend(extra_files);
     let parse_elapsed = parse_elapsed + imports_started.elapsed();
@@ -2981,6 +3023,7 @@ fn cmd_sim(
     let merge_started = Instant::now();
     let merged = harc::codegen::merge::merge_for_sim(all_files, test.as_deref())
         .map_err(|e| miette::miette!("{}", e))?;
+    validate_semantics(&merged)?;
     let merge_elapsed = merge_started.elapsed();
     // An ambient `HARC_TEST` selects the test at runtime exactly as
     // `--test` does, so it counts as a selection here too.
