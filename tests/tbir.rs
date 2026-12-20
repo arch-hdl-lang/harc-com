@@ -34342,7 +34342,7 @@ end test T"#;
     let cpp = emit_cpp_src(src);
     assert!(cpp.contains("-> harc_rt::HarcThread"), "{cpp}");
     assert!(cpp.contains("co_await harc_rt::wait_cycles"), "{cpp}");
-    assert!(cpp.contains("_harc_callback_slots.emplace_back"), "{cpp}");
+    assert!(cpp.contains("sched.new_callback()"), "{cpp}");
     assert_cpp_typechecks("suspending_statement_on_handler", &cpp);
 
     let v1 = cpp_tb::emit(&merged_src(src)).expect("v1 emits the re-entrant handler");

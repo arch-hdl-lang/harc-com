@@ -3749,7 +3749,6 @@ fn emit_test(
                     outofline_lifecycle: Some(outofline_lifecycle),
                     durable_capture: false,
                     async_scheduler: "sched",
-                    async_slots: "_harc_callback_slots",
                 },
             )?;
         }

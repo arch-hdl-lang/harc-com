@@ -137,7 +137,7 @@ HarcThread child(ThreadSlot* s, int* completed) {
     co_await wait_until(s, [] { return true; });
     ++*completed;
 }
-HarcThread spawn(ThreadScheduler* scheduler, ThreadSlot* self, int* completed) {
+HarcThread spawn(ThreadScheduler* scheduler, ThreadSlot* self, int* completed, bool nested) {
     co_await wait_cycles(self, 1);
     for (int i = 0; i < 300; ++i) {
         auto& slot = scheduler->new_callback();
@@ -145,6 +145,7 @@ HarcThread spawn(ThreadScheduler* scheduler, ThreadSlot* self, int* completed) {
         scheduler->start_callback(slot);
     }
     assert(*completed == 0);
+    if (!nested) co_return;
     scheduler->tick_except(self);
     assert(*completed == 300);
     // The enclosing invocation still holds indices and pointers. Nested
@@ -156,7 +157,7 @@ int main() {
     ThreadSlot run;
     int completed = 0;
     scheduler.slots.push_back(&run);
-    run.thread = spawn(&scheduler, &run, &completed);
+    run.thread = spawn(&scheduler, &run, &completed, true);
     scheduler.bootstrap();
     scheduler.tick();
     assert(completed == 300);
@@ -172,6 +173,16 @@ int main() {
         assert(scheduler.slots.size() == 1);
     }
     assert(completed == 2300);
+    run.thread = spawn(&scheduler, &run, &completed, false);
+    run.kind = WaitKind::Ready;
+    completed = 0;
+    scheduler.bootstrap();
+    scheduler.tick();
+    assert(completed == 0);
+    assert(scheduler.callback_slots.size() == 300);
+    scheduler.tick();
+    assert(completed == 300);
+    assert(scheduler.callback_slots.empty());
 }
 "#,
     )

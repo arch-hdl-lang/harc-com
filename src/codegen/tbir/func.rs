@@ -160,10 +160,9 @@ pub(super) struct TestHookRenderBindings<'a> {
     pub randomize_snippets: &'a [String],
     pub outofline_lifecycle: Option<&'a HashMap<FunctionId, LifecycleEmit>>,
     pub durable_capture: bool,
-    /// Scheduler and owning slot vector used by suspending statement-cycle
+    /// Scheduler used by suspending statement-cycle
     /// hooks. Other hook kinds remain synchronous.
     pub async_scheduler: &'a str,
-    pub async_slots: &'a str,
 }
 
 /// Per-local emitted C++ names. Lowering already deduplicated names
