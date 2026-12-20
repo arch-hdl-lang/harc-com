@@ -4175,6 +4175,7 @@ fn lower_program_impl(
                         local
                     });
                     prog.functions.push(TbFunction {
+                        assignment_sources: Vec::new(),
                         id: function,
                         name: format!("tb_method_{}_{}", id.0, method.name.name),
                         kind: FunctionKind::TestbenchMethod {
@@ -7530,6 +7531,7 @@ fn lower_test(
     for (field, cg) in &cov_fields {
         let id = FunctionId(prog.functions.len() as u32);
         prog.functions.push(TbFunction {
+            assignment_sources: Vec::new(),
             id,
             name: format!("sample_{}_{}", t.name.name, field),
             kind: FunctionKind::SamplerAuto { covgroup: *cg },
@@ -9390,6 +9392,7 @@ pub(crate) struct FuncBuilder<'a> {
     pub(crate) ctx: &'a LowerCtx,
     pub(crate) current_source_id: SourceId,
     pub(crate) helpers: &'a helpers::HelperRegistry<'a>,
+    assignment_sources: Vec<ir::AssignmentSource>,
     locals: Vec<TypedLocal>,
     local_names: HashSet<String>,
     scopes: Vec<HashMap<String, LocalId>>,
@@ -10027,6 +10030,7 @@ fn declare_tb_record_fields(b: &mut FuncBuilder<'_>, ctx: &LowerCtx) {
 /// the tables are drained, so it never reaches a backend.
 pub(crate) fn placeholder_function(id: FunctionId) -> TbFunction {
     TbFunction {
+        assignment_sources: Vec::new(),
         id,
         name: format!("_pending_{}", id.0),
         kind: FunctionKind::TestHook {
@@ -10062,6 +10066,7 @@ impl<'a> FuncBuilder<'a> {
             ctx,
             current_source_id: ctx.source_id,
             helpers,
+            assignment_sources: Vec::new(),
             locals: Vec::new(),
             // Testbench component instances are emitted in the enclosing C++
             // scope. Reserve their names so a lexically shadowing HARC local
@@ -10518,7 +10523,19 @@ impl FuncBuilder<'_> {
             .collect::<Vec<_>>();
         testbench_record_locals.sort_by_key(|binding| binding.local);
 
+        let assignment_sources = self
+            .assignment_sources
+            .into_iter()
+            .filter_map(|mut source| {
+                if !reachable[source.block.index()] {
+                    return None;
+                }
+                source.block = remap[source.block.index()];
+                Some(source)
+            })
+            .collect();
         Ok(TbFunction {
+            assignment_sources,
             id,
             name,
             kind,

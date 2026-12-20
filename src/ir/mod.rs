@@ -9,6 +9,7 @@
 
 pub mod display;
 pub mod integer_semantics;
+pub mod integer_source;
 pub mod lower;
 pub mod passes;
 pub(crate) mod scalar;
@@ -2566,8 +2567,23 @@ pub(crate) fn sequence_element_compatible(expected: &IrType, actual: &IrType) ->
     }
 }
 
+/// Original assignment syntax and lexical bindings, before runtime lowering.
+/// Block/statement coordinates refer to the freshly lowered function only.
+#[derive(Debug, Clone)]
+pub struct AssignmentSource {
+    pub block: BlockId,
+    pub statement: usize,
+    pub destination: LocalId,
+    /// None for a source declaration with implicit default initialization.
+    pub expression: Option<crate::ast::Expr>,
+    pub bindings: std::collections::BTreeMap<String, LocalId>,
+    /// Some(true): declared let; Some(false): inferred let; None: assignment/return.
+    pub declaration: Option<bool>,
+}
+
 #[derive(Debug, Clone)]
 pub struct TbFunction {
+    pub assignment_sources: Vec<AssignmentSource>,
     pub id: FunctionId,
     pub name: String,
     pub kind: FunctionKind,

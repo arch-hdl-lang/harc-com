@@ -166,7 +166,102 @@ struct ConstraintScope<'a> {
 
 impl FuncBuilder<'_> {
     pub(crate) fn lower_stmt(&mut self, s: &AstStmt) -> Result<(), LowerError> {
+        // Capture source names before lowering introduces temporaries or a
+        // declaration shadows an existing name. lookup enforces inline fences.
+        let source = match &s.kind {
+            StmtKind::Let(l) => Some((
+                l.value.clone(),
+                Some(l.name.name.clone()),
+                None,
+                Some(l.ty.is_some()),
+            )),
+            StmtKind::Assign { target, value } => match &*target.kind {
+                ExprKind::Ident(name) => self
+                    .lookup(&name.name)
+                    .map(|id| (Some(value.clone()), None, Some(id), None)),
+                _ => None,
+            },
+            StmtKind::Return(Some(value)) if self.inline_frames.is_empty() => self
+                .helper_ret
+                .map(|id| (Some(value.clone()), None, Some(id), None)),
+            _ => None,
+        };
+        // Only the scalar syntax accepted by the sizing adapter needs name
+        // bindings. Unsupported syntax remains unresolved, not guessed. Walk
+        // the expression rather than copying an ever-growing local scope.
+        fn names(e: &crate::ast::Expr, out: &mut Vec<String>) {
+            match &*e.kind {
+                ExprKind::Ident(id) => out.push(id.name.clone()),
+                ExprKind::Paren(e)
+                | ExprKind::Unary { expr: e, .. }
+                | ExprKind::Cast { expr: e, .. } => names(e, out),
+                ExprKind::Binary { lhs, rhs, .. } => {
+                    names(lhs, out);
+                    names(rhs, out);
+                }
+                ExprKind::Ternary {
+                    cond,
+                    then_branch,
+                    else_branch,
+                } => {
+                    names(cond, out);
+                    names(then_branch, out);
+                    names(else_branch, out);
+                }
+                _ => {}
+            }
+        }
+        let bindings = source.as_ref().map(|(expression, ..)| {
+            let mut referenced = Vec::new();
+            if let Some(expression) = expression {
+                names(expression, &mut referenced);
+            }
+            referenced
+                .into_iter()
+                .filter_map(|name| self.lookup(&name).map(|id| (name, id)))
+                .collect()
+        });
+        let old_lengths: Vec<_> = if source.is_some() {
+            self.blocks.iter().map(|b| b.stmts.len()).collect()
+        } else {
+            Vec::new()
+        };
         let result = self.lower_stmt_inner(s);
+        if result.is_ok() {
+            if let Some((expression, declared_name, existing, declaration)) = source {
+                let destination = declared_name
+                    .as_deref()
+                    .and_then(|name| self.lookup(name))
+                    .or(existing);
+                if let Some(destination) = destination {
+                    let mut sites = Vec::new();
+                    for (block, body) in self.blocks.iter().enumerate() {
+                        for (statement, stmt) in body
+                            .stmts
+                            .iter()
+                            .enumerate()
+                            .skip(old_lengths.get(block).copied().unwrap_or(0))
+                        {
+                            if matches!(stmt, Stmt::Assign(id, _) if *id == destination) {
+                                sites.push((block, statement));
+                            }
+                        }
+                    }
+                    // Multiple stores can arise from expanded constructs; do
+                    // not guess which one corresponds to the source expression.
+                    if let [(block, statement)] = sites.as_slice() {
+                        self.assignment_sources.push(crate::ir::AssignmentSource {
+                            block: crate::ir::BlockId(*block as u32),
+                            statement: *statement,
+                            destination,
+                            expression,
+                            bindings: bindings.unwrap_or_default(),
+                            declaration,
+                        });
+                    }
+                }
+            }
+        }
         if result.is_err() {
             self.record_error_span(s.span);
         }

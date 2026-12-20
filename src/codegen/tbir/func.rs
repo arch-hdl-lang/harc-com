@@ -9157,6 +9157,7 @@ mod lifecycle_classifier_tests {
             owner: Some(TestbenchId(0)),
             ret: None,
             implicit_returns: vec![],
+            assignment_sources: Vec::new(),
             testbench_record_locals: vec![],
         }
     }
