@@ -63,3 +63,12 @@ external interfaces and runtime values without source width metadata remain
 unknown rather than receiving guessed types. Backend feature limitations remain
 separate. Interpolation diagnostics identify their containing string literal
 because decoded escapes do not retain an exact source-offset map.
+
+## Fixture validation
+
+CI runs `python3 tests/check_fixtures.py --harc target/release/harc`. It checks
+every fixture with companions from `fixtures.tbl` or an explicit fragment
+mapping. Parser/codegen examples documented as invalid must produce their
+specified source diagnostic with the normal error exit status; they are not
+skipped. The runner fails if an expected rejection becomes accepted, changes
+diagnostic, or crashes.

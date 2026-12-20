@@ -154,3 +154,14 @@ fn temporal_builtins_remain_valid_source_calls() {
     let errors = check_body("let a : uint<8> = 1\nassert past(a) == 1\nassert rose(a)\nassert fell(a)\nassert stable(a)");
     assert!(errors.is_empty(), "{errors:?}");
 }
+
+#[test]
+fn negated_sized_literals_have_signed_width_and_exact_fit() {
+    let errors = check_body("let negative = -8'd1\ntake_s8(negative)\ntake_s8(-8'd128)\nlet parenthesized : sint<8> = -(8'd1)");
+    assert!(errors.is_empty(), "{errors:?}");
+    let errors = check_body("take_s8(-8'd129)");
+    assert!(
+        errors.iter().any(|e| e.message.contains("does not fit")),
+        "{errors:?}"
+    );
+}

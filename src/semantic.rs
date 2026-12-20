@@ -1404,6 +1404,26 @@ impl Checker {
             }
             ExprKind::Unary { op, expr } => {
                 let t = self.expr(expr, scope);
+                // A negated sized literal is a signed literal value, unlike
+                // negation of an unsigned variable (which keeps its type).
+                let mut operand = expr;
+                while let ExprKind::Paren(inner) = operand.kind.as_ref() {
+                    operand = inner;
+                }
+                if *op == UnaryOp::Neg && matches!(operand.kind.as_ref(), ExprKind::Int(_)) {
+                    if let Ty::Scalar(width, _) = t {
+                        if let Ok(value) = fold_source_scalar(operand, &self.constants, "") {
+                            let result = Ty::Scalar(width, true);
+                            if let Some(message) =
+                                numeric::store(&result, &Ty::Literal(value.exact.neg()))
+                            {
+                                self.error("E_SCALAR", message, e.span, None);
+                                return Ty::Error;
+                            }
+                            return result;
+                        }
+                    }
+                }
                 numeric::unary(*op, t)
             }
             ExprKind::Ref(expr)

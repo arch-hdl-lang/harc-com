@@ -123,15 +123,8 @@ jobs:
 
       - name: harc check every fixture
         run: |
-          set -euo pipefail
-          fail=0
-          for f in tests/fixtures/*.harc; do
-            if ! ./target/release/harc check "$f"; then
-              echo "::error file=$f::harc check failed"
-              fail=1
-            fi
-          done
-          exit $fail
+          python3 tests/test_check_fixtures.py
+          python3 tests/check_fixtures.py --harc ./target/release/harc
 
       - name: harc fmt round-trip
         # Pretty-print → reparse → pretty-print again must be a fixed point.
