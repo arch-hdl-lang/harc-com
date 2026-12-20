@@ -1,0 +1,23 @@
+// Issue #946: related fields must retain feasible seeded choices.
+transaction Split
+    a : uint<8> with [range(0, 15)]
+    b : uint<8> with [range(0, 15)]
+    keep a + b == 15
+end transaction Split
+
+testbench RotatingPreferencesTb
+    dut : Top
+end testbench RotatingPreferencesTb
+
+impl RotatingPreferencesTest for RotatingPreferencesTb
+    run
+        for i in 0 .. 19
+            let t : Split
+            randomize(t)
+            assert t.a <= 15 and t.b <= 15 else fail("outside range")
+            assert t.a + t.b == 15 else fail("keep violated")
+            log(info, "DRAW a=${t.a} b=${t.b}")
+        end for
+        wait 1 cycle
+    end run
+end impl RotatingPreferencesTest

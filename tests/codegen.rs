@@ -4321,7 +4321,7 @@ end test SeededSolverTest"#,
     );
     assert!(
         cpp.contains("uint64_t _pref_")
-            && cpp.contains("_s.add(_z_val == harc_z3_bv_value(_ctx, _pref_")
+            && cpp.contains("_harc_preferences.push_back(_z_val == harc_z3_bv_value(_ctx, _pref_")
             && cpp.contains("harc_rt::random::HarcSolverRetryPolicy _harc_rt_retry_policy;")
             && cpp.contains("harc_rt::random::harc_retry_without_preferences(")
             && cpp.contains("harc_rt::random::harc_retry_without_unique_history(")
@@ -4605,7 +4605,7 @@ end test SignedWideMixedSolverTest"#,
             && cpp.contains("_z_delta >= harc_z3_bv_signed_value(_ctx, ")
             && cpp.contains(", 128, 256)")
             && cpp.contains("_z_delta <= harc_z3_bv_signed_value(_ctx, ")
-            && cpp.contains("_s.add(_z_delta == harc_z3_bv_signed_value(_ctx, _pref")
+            && cpp.contains("_harc_preferences.push_back(_z_delta == harc_z3_bv_signed_value(_ctx, _pref")
             && cpp.contains(", 128, 256));"),
         "signed wide fields in a wider solver block should sign-extend domain bounds and preferences; got:\n{cpp}",
     );
@@ -13273,34 +13273,34 @@ end test StableB"#,
     let expected = vec![
         (
             "stable__suite_api.hpp".to_string(),
-            "cfd8e32d6d2b360a".to_string(),
+            "e21daff04a920295".to_string(),
         ),
         (
             "stable__runtime.cpp".to_string(),
-            "ed89eb3adcfdbc1a".to_string(),
+            "ecd4645d02c0abc9".to_string(),
         ),
         (
             "stable__test_StableA.cpp".to_string(),
-            "08a01ab01762806a".to_string(),
+            "76fab289cb056cfc".to_string(),
         ),
         (
             "stable__test_StableB.cpp".to_string(),
-            "6c203f822e9d6482".to_string(),
+            "c6faec303ce8fcc8".to_string(),
         ),
         (
             "stable__registry.cpp".to_string(),
-            "4f468165f9515500".to_string(),
+            "eaad6cd4ae3089a0".to_string(),
         ),
     ];
     assert_eq!(actual, expected);
-    assert_eq!(output.interface_abi, "4365b61f920910a5");
+    assert_eq!(output.interface_abi, "3748b906c89f1ece");
     assert_eq!(output.build_profile, "f11cada50936fa42");
     assert_eq!(
         output
             .artifact_plan
             .render_manifest(&output.interface_abi, &output.build_profile)
             .expect("render stable manifest"),
-        "{\"schema_version\":1,\"interface_abi\":\"4365b61f920910a5\",\"build_profile\":\"f11cada50936fa42\",\"tests\":[\"StableA\",\"StableB\"],\"artifacts\":[\"stable__suite_api.hpp\",\"stable__runtime.cpp\",\"stable__test_StableA.cpp\",\"stable__test_StableB.cpp\",\"stable__registry.cpp\",\"harc_thread_rt.h\",\"harc_random_rt.h\",\"harc_queue_rt.h\",\"harc_trace_rt.h\",\"harc_log_rt.h\",\"harc_z3_rt.h\"]}\n"
+        "{\"schema_version\":1,\"interface_abi\":\"3748b906c89f1ece\",\"build_profile\":\"f11cada50936fa42\",\"tests\":[\"StableA\",\"StableB\"],\"artifacts\":[\"stable__suite_api.hpp\",\"stable__runtime.cpp\",\"stable__test_StableA.cpp\",\"stable__test_StableB.cpp\",\"stable__registry.cpp\",\"harc_thread_rt.h\",\"harc_random_rt.h\",\"harc_queue_rt.h\",\"harc_trace_rt.h\",\"harc_log_rt.h\",\"harc_z3_rt.h\"]}\n"
     );
 }
 

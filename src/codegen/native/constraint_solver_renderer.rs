@@ -651,6 +651,8 @@ impl Emitter {
             writeln!(self.out, "auto* _harc_rt_problem = _harc_rt_call.problem;").ok();
             self.pad(depth + 1);
             writeln!(self.out, "auto _harc_rt_seed = _harc_rt_call.seed;").ok();
+            self.pad(depth + 1);
+            writeln!(self.out, "auto _harc_rt_iteration = _harc_rt_call.iteration;").ok();
         } else {
             self.pad(depth + 1);
             writeln!(
@@ -659,6 +661,8 @@ impl Emitter {
             )
             .ok();
             let call_site = self.component_call_site_ref(site_number, &cache_tag);
+            self.pad(depth + 1);
+            writeln!(self.out, "auto _harc_rt_iteration = {call_site}.iteration;").ok();
             self.pad(depth + 1);
             writeln!(
                 self.out,
@@ -1644,17 +1648,32 @@ impl Emitter {
             "_s.push();   // seeded candidate preferences (free fields only)"
         )
         .ok();
+        self.pad(depth + 1);
+        writeln!(self.out, "z3::expr_vector _harc_preferences(_ctx);").ok();
         for f in &free_fields {
             let c_name = c_ident(&f.name);
             self.pad(depth + 1);
             let pref_expr = format!("_pref_{cache_tag}_{c_name}");
             writeln!(
                 self.out,
-                "_s.add(_z_{} == {});",
+                "_harc_preferences.push_back(_z_{} == {});",
                 c_name,
                 solver_bv_value_call(&pref_expr, f.signed, f.width, solver_width)
             )
             .ok();
+        }
+        // Explicit solve-order hints override default round-robin scheduling.
+        let rotation = if solve_order_directives.is_empty() {
+            "_harc_rt_iteration"
+        } else {
+            "0"
+        };
+        self.pad(depth + 1);
+        writeln!(self.out, "bool _harc_preferences_rejected = harc_z3_incremental_preferences(_s, _harc_preferences, {rotation});").ok();
+        if !auto_goals.is_empty() {
+            let cov_state = self.auto_cov_state_ref(&cache_tag);
+            self.pad(depth + 1);
+            writeln!(self.out, "if (_harc_preferences_rejected) harc_rt::random::harc_auto_cov_defer_selected(_auto_cov_plan_{cache_tag}, {cov_state}, _auto_cov_selection_{cache_tag});").ok();
         }
         self.pad(depth + 1);
         writeln!(self.out, "auto _r = _s.check();").ok();
