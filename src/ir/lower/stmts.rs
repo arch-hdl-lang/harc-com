@@ -5946,7 +5946,7 @@ impl FuncBuilder<'_> {
                     match &*e.kind {
                         ExprKind::Paren(inner) => collect(inner, out),
                         ExprKind::SetLit(items) => items.iter().for_each(|i| collect(i, out)),
-                        ExprKind::RangeLit { lo, hi } => {
+                        ExprKind::RangeLit { lo, hi, .. } => {
                             lo.iter().chain(hi.iter()).for_each(|b| collect(b, out))
                         }
                         _ => out.push(e),
@@ -5964,7 +5964,7 @@ impl FuncBuilder<'_> {
                 }
                 Ok(None)
             }
-            ExprKind::RangeLit { lo, hi } => {
+            ExprKind::RangeLit { lo, hi, .. } => {
                 if let Some(lo) = lo {
                     walk(lo)?;
                 }

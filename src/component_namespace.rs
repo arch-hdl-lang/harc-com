@@ -435,7 +435,7 @@ impl Rewrite<'_> {
                 self.expr(then_branch);
                 self.expr(else_branch);
             }
-            ExprKind::RangeLit { lo, hi } => {
+            ExprKind::RangeLit { lo, hi, .. } => {
                 if let Some(e) = lo {
                     self.expr(e);
                 }

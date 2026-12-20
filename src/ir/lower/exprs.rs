@@ -1456,7 +1456,7 @@ impl FuncBuilder<'_> {
                 .expr_value_prelude_summary(cond)
                 .merge(self.expr_value_prelude_summary(then_branch))
                 .merge(self.expr_value_prelude_summary(else_branch)),
-            ExprKind::RangeLit { lo, hi } => {
+            ExprKind::RangeLit { lo, hi, .. } => {
                 let lo = lo
                     .as_ref()
                     .map(|value| self.expr_value_prelude_summary(value))
