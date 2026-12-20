@@ -85,7 +85,7 @@ impl SignedWideOpsTest for SignedWideTb
         // sees its receiver's result width: the direct masked expression and
         // the inferred local agree, both sign-extending from bit 7.
         let masked_sext : sint<129> = (source65 & 0xFF).sext<129>()
-        let masked_trunc : uint<16> = (source65 & 0xFF).trunc<16>()
+        let masked_trunc : uint<16> = ((source65 & 0xFF) as uint<8>).zext<16>()
         let inferred_mask : uint<8> = source65 & 0xFF
         let inferred_mask_sext : sint<129> = inferred_mask.sext<129>()
         assert masked_sext == -2

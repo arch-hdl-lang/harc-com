@@ -1,7 +1,12 @@
 //! Backend-independent source checks. Unknown external member types remain opaque;
 //! known user callables are checked before any backend lowering.
+use crate::exact_int::ExactInt;
+use crate::ir::lower::{
+    check_const_decl_type, fold_const_exact, fold_source_const, ConstFoldErr, ConstVal,
+};
 use crate::{ast::*, lexer::Span};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+mod numeric;
 
 #[derive(Debug, Clone)]
 pub struct Diagnostic {
@@ -14,13 +19,16 @@ pub struct Diagnostic {
 enum Ty {
     Unknown,
     Error,
-    Number,
+    Number, // explicitly widthless runtime values (e.g. external ports)
+    Scalar(u32, bool),
+    Literal(ExactInt),
+    Choice(Box<Ty>, Box<Ty>),
     Bool,
     String,
     Named(String),
     Aggregate(String, Vec<Ty>, Vec<String>),
 }
-fn ty(t: &TypeExpr) -> Ty {
+fn ty(t: &TypeExpr, constants: &HashMap<String, ConstVal>) -> Ty {
     match t {
         TypeExpr::Named { name, .. } => Ty::Named(
             name.segments
@@ -38,7 +46,33 @@ fn ty(t: &TypeExpr) -> Ty {
             | BuiltinTy::UIntCap
             | BuiltinTy::SIntCap
             | BuiltinTy::Int
-            | BuiltinTy::Bit => Ty::Number,
+            | BuiltinTy::Bit => {
+                let TypeExpr::Builtin { args, .. } = t else {
+                    unreachable!()
+                };
+                let width = if *name == BuiltinTy::Bit {
+                    Some(1)
+                } else if *name == BuiltinTy::Int {
+                    Some(32)
+                } else if args.is_empty() {
+                    Some(64)
+                } else {
+                    args.first().and_then(|a| {
+                        if let TypeArg::Expr(e) = a {
+                            fold_const_exact(e, constants, "").ok()?.exact.to_u32()
+                        } else {
+                            None
+                        }
+                    })
+                };
+                match width {
+                    Some(w) if w > 0 && w <= crate::MAX_WIDTH_METHOD_BITS => {
+                        Ty::Scalar(w, matches!(name, BuiltinTy::SInt | BuiltinTy::SIntCap))
+                    }
+                    Some(_) => Ty::Error,
+                    None => Ty::Unknown,
+                }
+            }
             BuiltinTy::Vec
             | BuiltinTy::Queue
             | BuiltinTy::TSeq
@@ -54,7 +88,7 @@ fn ty(t: &TypeExpr) -> Ty {
                     format!("{name:?}"),
                     args.iter()
                         .filter_map(|a| match a {
-                            TypeArg::Type(t) => Some(ty(t)),
+                            TypeArg::Type(t) => Some(ty(t, constants)),
                             _ => None,
                         })
                         .collect(),
@@ -78,6 +112,7 @@ fn ty(t: &TypeExpr) -> Ty {
 #[derive(Clone)]
 struct Signature {
     params: Vec<Param>,
+    param_types: Vec<Ty>,
     result: Ty,
     site: SourceSite,
 }
@@ -94,10 +129,26 @@ struct Checker {
     extensions: BTreeMap<String, Vec<(Vec<ComponentItem>, SourceId)>>,
     packages: BTreeMap<String, (PackageDecl, SourceId)>,
     active_packages: std::collections::BTreeSet<String>,
+    constants: HashMap<String, ConstVal>,
+    return_type: Option<Ty>,
+    functions: HashMap<String, FunctionDecl>,
 }
 /// Check all supplied files together, preserving their original source spans.
 pub fn check(files: &[SourceFile]) -> Vec<Diagnostic> {
     let mut c = Checker::default();
+    for file in files {
+        for item in &file.items {
+            if let Item::Function(f) = item {
+                c.functions.insert(f.name.name.clone(), f.clone());
+            }
+        }
+    }
+    for file in files {
+        for (i, item) in file.items.iter().enumerate() {
+            c.source = file.item_source(i);
+            c.fold_constants(std::slice::from_ref(item));
+        }
+    }
     for file in files {
         for (i, item) in file.items.iter().enumerate() {
             c.source = file.item_source(i);
@@ -172,6 +223,161 @@ pub fn check(files: &[SourceFile]) -> Vec<Diagnostic> {
     c.errors
 }
 impl Checker {
+    fn fold_constants(&mut self, items: &[Item]) {
+        for item in items {
+            match item {
+                Item::Const(decl) => {
+                    if let Some(t) = &decl.ty {
+                        self.validate_type(t);
+                    }
+                    match fold_source_const(
+                        &decl.value,
+                        &self.constants,
+                        &decl.name.name,
+                        &self.functions,
+                    ) {
+                        Ok(value) => {
+                            let actual = match value.width {
+                                Some(w) => Ty::Scalar(w, value.signed),
+                                None => Ty::Literal(value.exact.clone()),
+                            };
+                            if let Some(t) = &decl.ty {
+                                self.fit(&self.type_of(t), &actual, decl.value.span);
+                            }
+                            match check_const_decl_type(decl.ty.as_ref(), value) {
+                                Ok(value) => {
+                                    self.constants.insert(decl.name.name.clone(), value);
+                                }
+                                Err(message) => {
+                                    self.error("E_SCALAR", message, decl.value.span, None)
+                                }
+                            }
+                        }
+                        Err(
+                            ConstFoldErr::Invalid(message) | ConstFoldErr::Unsupported(message),
+                        ) => self.error("E_CONST", message, decl.value.span, None),
+                    }
+                }
+                Item::Enum(e) => {
+                    for (i, v) in e.variants.iter().enumerate() {
+                        self.constants
+                            .insert(v.name.clone(), ConstVal::enum_variant(i as u64));
+                    }
+                }
+                Item::Package(p) => {
+                    let saved = self.constants.clone();
+                    let saved_functions = self.functions.clone();
+                    for item in &p.items {
+                        if let Item::Function(f) = item {
+                            self.functions.insert(f.name.name.clone(), f.clone());
+                        }
+                    }
+                    self.fold_constants(&p.items);
+                    self.functions = saved_functions;
+                    let local = std::mem::replace(&mut self.constants, saved.clone());
+                    fn names(items: &[Item], prefix: &str, out: &mut Vec<String>) {
+                        for item in items {
+                            match item {
+                                Item::Const(c) => out.push(format!("{prefix}{}", c.name.name)),
+                                Item::Package(p) => {
+                                    names(&p.items, &format!("{prefix}{}.", p.name.name), out)
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    let mut exported = Vec::new();
+                    names(&p.items, "", &mut exported);
+                    for name in exported {
+                        if let Some(v) = local.get(&name) {
+                            self.constants
+                                .insert(format!("{}.{name}", p.name.name), v.clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    fn enter_constants(&mut self, package: &str) -> HashMap<String, ConstVal> {
+        let saved = self.constants.clone();
+        for (name, value) in &saved {
+            if let Some(local) = name.strip_prefix(&format!("{package}.")) {
+                self.constants.insert(local.into(), value.clone());
+            }
+        }
+        saved
+    }
+    fn validate_type(&mut self, t: &TypeExpr) {
+        if let TypeExpr::Builtin { name, args, span } = t {
+            if matches!(
+                name,
+                BuiltinTy::UInt
+                    | BuiltinTy::SInt
+                    | BuiltinTy::Bits
+                    | BuiltinTy::UIntCap
+                    | BuiltinTy::SIntCap
+            ) {
+                let width = args.first().and_then(|a| {
+                    if let TypeArg::Expr(e) = a {
+                        fold_const_exact(e, &self.constants, "")
+                            .ok()?
+                            .exact
+                            .to_u32()
+                    } else {
+                        None
+                    }
+                });
+                if !args.is_empty()
+                    && !width.is_some_and(|w| w > 0 && w <= crate::MAX_WIDTH_METHOD_BITS)
+                {
+                    self.error(
+                        "E_WIDTH",
+                        "scalar width must resolve to a constant integer in 1..=1024".into(),
+                        *span,
+                        None,
+                    );
+                }
+            }
+            for arg in args {
+                if let TypeArg::Type(t) = arg {
+                    self.validate_type(t);
+                }
+            }
+        }
+    }
+    fn membership_bounds(&mut self, expected: &Ty, set: &Expr, scope: &Scope) {
+        match set.kind.as_ref() {
+            ExprKind::SetLit(es) => {
+                for e in es {
+                    self.membership_bounds(expected, e, scope);
+                }
+            }
+            ExprKind::RangeLit { lo, hi } => {
+                for e in [lo, hi].into_iter().flatten() {
+                    self.membership_bounds(expected, e, scope);
+                }
+            }
+            _ => {
+                let actual = self.expr(set, scope);
+                self.fit(expected, &actual, set.span);
+            }
+        }
+    }
+    fn type_of(&self, t: &TypeExpr) -> Ty {
+        ty(t, &self.constants)
+    }
+    fn fit(&mut self, expected: &Ty, actual: &Ty, span: Span) {
+        if let Some(message) = numeric::store(expected, actual) {
+            self.error("E_SCALAR", message, span, None);
+        }
+    }
+    fn body(&mut self, b: &Block, scope: &Scope, result: &Option<TypeExpr>) {
+        let previous = self.return_type.take();
+        self.return_type = result.as_ref().map(|t| self.type_of(t));
+        self.block(b, scope);
+        self.return_type = previous;
+    }
     fn error(
         &mut self,
         code: &'static str,
@@ -187,9 +393,25 @@ impl Checker {
         });
     }
     fn signature(&mut self, name: String, id: &Ident, params: &[Param], ret: &Option<TypeExpr>) {
+        if let Some(t) = ret {
+            self.validate_type(t);
+        }
+        for p in params {
+            if let Some(t) = &p.ty {
+                self.validate_type(t);
+            }
+        }
         let sig = Signature {
             params: params.to_vec(),
-            result: ret.as_ref().map(ty).unwrap_or(Ty::Unknown),
+            param_types: params
+                .iter()
+                .map(|p| {
+                    p.ty.as_ref()
+                        .map(|t| self.type_of(t))
+                        .unwrap_or(Ty::Unknown)
+                })
+                .collect(),
+            result: ret.as_ref().map(|t| self.type_of(t)).unwrap_or(Ty::Unknown),
             site: SourceSite::new(self.source, id.span),
         };
         if let Some(old) = self.calls.get(&name) {
@@ -210,7 +432,8 @@ impl Checker {
         for item in items {
             match item {
                 ComponentItem::Field(f) => {
-                    members.insert(f.name.name.clone(), ty(&f.ty));
+                    self.validate_type(&f.ty);
+                    members.insert(f.name.name.clone(), self.type_of(&f.ty));
                 }
                 ComponentItem::Hookable(f) => {
                     self.signature(
@@ -238,10 +461,18 @@ impl Checker {
             }
             Item::Tseq(f) => self.signature(f.name.name.clone(), &f.name, &f.params, &f.return_ty),
             Item::Const(f) => {
-                self.globals.insert(
-                    f.name.name.clone(),
-                    f.ty.as_ref().map(ty).unwrap_or(Ty::Unknown),
-                );
+                let value = self
+                    .constants
+                    .get(&f.name.name)
+                    .map(|v| {
+                        if f.ty.is_some() {
+                            self.type_of(f.ty.as_ref().unwrap())
+                        } else {
+                            Ty::Literal(v.exact.clone())
+                        }
+                    })
+                    .unwrap_or(Ty::Error);
+                self.globals.insert(f.name.name.clone(), value);
             }
             Item::Agent(c) | Item::Env(c) | Item::Scoreboard(c) | Item::Sequencer(c) => {
                 self.collect_members(&c.name, &c.items)
@@ -259,6 +490,7 @@ impl Checker {
                 }
             }
             Item::Package(p) => {
+                let saved_constants = self.enter_constants(&p.name.name);
                 self.packages
                     .insert(p.name.name.clone(), (p.clone(), self.source));
                 let outer = std::mem::take(&mut self.globals);
@@ -285,13 +517,17 @@ impl Checker {
                 self.members.insert(p.name.name.clone(), members);
                 self.globals
                     .insert(p.name.name.clone(), Ty::Named(p.name.name.clone()));
+                self.constants = saved_constants;
             }
             Item::Struct(r) => {
+                for field in &r.fields {
+                    self.validate_type(&field.ty);
+                }
                 self.members.insert(
                     r.name.name.clone(),
                     r.fields
                         .iter()
-                        .map(|f| (f.name.name.clone(), ty(&f.ty)))
+                        .map(|f| (f.name.name.clone(), self.type_of(&f.ty)))
                         .collect(),
                 );
             }
@@ -315,7 +551,8 @@ impl Checker {
         for item in items {
             match item {
                 TxnBodyItem::Field(f) => {
-                    fields.insert(f.name.name.clone(), ty(&f.ty));
+                    self.validate_type(&f.ty);
+                    fields.insert(f.name.name.clone(), self.type_of(&f.ty));
                 }
                 TxnBodyItem::When(w) => self.transaction_fields(&w.items, fields),
                 _ => {}
@@ -332,6 +569,25 @@ impl Checker {
         }
         for e in body {
             self.expr(e, &local);
+        }
+    }
+    fn record_body(&mut self, items: &[TxnBodyItem], scope: &Scope) {
+        for item in items {
+            match item {
+                TxnBodyItem::Field(f) => {
+                    if let Some(e) = &f.default {
+                        let actual = self.expr(e, scope);
+                        self.fit(&self.type_of(&f.ty), &actual, e.span);
+                    }
+                }
+                TxnBodyItem::Keep(k) => {
+                    self.expr(&k.expr, scope);
+                }
+                TxnBodyItem::When(w) => {
+                    self.expr(&w.discriminant, scope);
+                    self.record_body(&w.items, scope);
+                }
+            }
         }
     }
     fn distribution(&mut self, entries: &[DistEntry], scope: &Scope) {
@@ -353,12 +609,20 @@ impl Checker {
     }
     fn params(&mut self, params: &[Param], scope: &mut Scope) {
         for p in params {
+            if let Some(t) = &p.ty {
+                self.validate_type(t);
+            }
             if let Some(e) = &p.default {
-                self.expr(e, scope);
+                let actual = self.expr(e, scope);
+                if let Some(t) = &p.ty {
+                    self.fit(&self.type_of(t), &actual, e.span);
+                }
             }
             scope.insert(
                 p.name.name.clone(),
-                p.ty.as_ref().map(ty).unwrap_or(Ty::Unknown),
+                p.ty.as_ref()
+                    .map(|t| self.type_of(t))
+                    .unwrap_or(Ty::Unknown),
             );
         }
     }
@@ -451,11 +715,11 @@ impl Checker {
         match item {
             Item::Function(f) => {
                 self.params(&f.params, &mut scope);
-                self.block(&f.body, &scope);
+                self.body(&f.body, &scope, &f.return_ty);
             }
             Item::Tseq(f) => {
                 self.params(&f.params, &mut scope);
-                self.block(&f.body, &scope);
+                self.body(&f.body, &scope, &f.return_ty);
             }
             Item::Test(t) => {
                 if let Some(owner) = &t.for_testbench {
@@ -468,7 +732,9 @@ impl Checker {
                         TestItem::Let(l) => {
                             captures.insert(
                                 l.name.name.clone(),
-                                l.ty.as_ref().map(ty).unwrap_or(Ty::Unknown),
+                                l.ty.as_ref()
+                                    .map(|t| self.type_of(t))
+                                    .unwrap_or(Ty::Unknown),
                             );
                         }
                         TestItem::Phase(name, _) => {
@@ -546,10 +812,28 @@ impl Checker {
                     self.component(&c.name, &c.params, items);
                 }
             }
-            Item::Const(c) => {
-                self.expr(&c.value, &scope);
+            Item::Transaction(t) => {
+                if let Some(fields) = self.members.get(&t.name.name) {
+                    scope.extend(fields.clone());
+                }
+                self.params(&t.params, &mut scope);
+                self.record_body(&t.body, &scope);
             }
+            Item::Struct(t) => {
+                if let Some(fields) = self.members.get(&t.name.name) {
+                    scope.extend(fields.clone());
+                }
+                for f in &t.fields {
+                    if let Some(e) = &f.default {
+                        let actual = self.expr(e, &scope);
+                        self.fit(&self.type_of(&f.ty), &actual, e.span);
+                    }
+                }
+                self.record_body(&t.body, &scope);
+            }
+            Item::Const(_) => {} // Exact source folding already checked this initializer.
             Item::Package(p) => {
+                let saved_constants = self.enter_constants(&p.name.name);
                 let saved = self.globals.clone();
                 if let Some(members) = self.members.get(&p.name.name) {
                     self.globals.extend(members.clone());
@@ -558,6 +842,7 @@ impl Checker {
                     self.item(item);
                 }
                 self.globals = saved;
+                self.constants = saved_constants;
             }
             _ => {}
         }
@@ -586,13 +871,14 @@ impl Checker {
             match item {
                 ComponentItem::Field(f) => {
                     if let Some(e) = &f.default {
-                        self.expr(e, &scope);
+                        let actual = self.expr(e, &scope);
+                        self.fit(&self.type_of(&f.ty), &actual, e.span);
                     }
                 }
                 ComponentItem::Hookable(f) => {
                     let mut local = scope.clone();
                     self.params(&f.params, &mut local);
-                    self.block(&f.body, &local);
+                    self.body(&f.body, &local, &f.return_ty);
                 }
                 ComponentItem::Lifecycle(_, b) => self.block(b, &scope),
                 ComponentItem::OnHandler(h) => self.handler(h, &scope),
@@ -608,10 +894,15 @@ impl Checker {
     fn handler(&mut self, h: &OnHandler, scope: &Scope) {
         let mut local = scope.clone();
         if let ExprKind::Call { callee, args } = h.event.kind.as_ref() {
-            self.expr(callee, scope);
+            let event_type = self.expr(callee, scope);
+            let payload = if let Ty::Aggregate(_, types, _) = event_type {
+                types.first().cloned().unwrap_or(Ty::Unknown)
+            } else {
+                Ty::Unknown
+            };
             for arg in args {
                 if let ExprKind::Ident(id) = arg_expr(arg).kind.as_ref() {
-                    local.insert(id.name.clone(), Ty::Unknown);
+                    local.insert(id.name.clone(), payload.clone());
                 } else {
                     self.expr(arg_expr(arg), scope);
                 }
@@ -645,12 +936,32 @@ impl Checker {
         self.source = saved;
     }
     fn let_stmt(&mut self, l: &LetStmt, scope: &mut Scope) {
+        if let Some(t) = &l.ty {
+            self.validate_type(t);
+        }
         let actual = l
             .value
             .as_ref()
             .map(|e| self.expr(e, scope))
             .unwrap_or(Ty::Unknown);
-        scope.insert(l.name.name.clone(), l.ty.as_ref().map(ty).unwrap_or(actual));
+        if let Some(t) = &l.ty {
+            self.fit(
+                &self.type_of(t),
+                &actual,
+                l.value.as_ref().map(|e| e.span).unwrap_or(l.span),
+            );
+        } else if numeric::literal_only(&actual) {
+            self.error(
+                "E_SCALAR",
+                "an untyped literal initializer needs an explicit scalar type".into(),
+                l.span,
+                None,
+            );
+        }
+        scope.insert(
+            l.name.name.clone(),
+            l.ty.as_ref().map(|t| self.type_of(t)).unwrap_or(actual),
+        );
     }
     fn args(&mut self, args: &[CallArg], scope: &Scope) -> Vec<Ty> {
         args.iter().map(|a| self.expr(arg_expr(a), scope)).collect()
@@ -663,17 +974,26 @@ impl Checker {
             }
             StmtKind::Return(e) => {
                 if let Some(e) = e {
-                    self.expr(e, scope);
+                    let actual = self.expr(e, scope);
+                    if let Some(expected) = self.return_type.clone() {
+                        self.fit(&expected, &actual, e.span);
+                    }
                 }
             }
             StmtKind::Assign { target, value } | StmtKind::Send { target, value } => {
-                self.expr(target, scope);
-                self.expr(value, scope);
+                let expected = self.expr(target, scope);
+                let actual = self.expr(value, scope);
+                self.fit(&expected, &actual, value.span);
             }
             StmtKind::For(f) => {
-                self.expr(&f.iter, scope);
+                let iter_type = self.expr(&f.iter, scope);
                 let mut local = scope.clone();
-                local.insert(f.var.name.clone(), Ty::Unknown);
+                let element = if let Ty::Aggregate(_, types, _) = iter_type {
+                    types.first().cloned().unwrap_or(Ty::Unknown)
+                } else {
+                    Ty::Unknown
+                };
+                local.insert(f.var.name.clone(), element);
                 self.block(&f.body, &local);
             }
             StmtKind::Repeat(r) => {
@@ -814,7 +1134,21 @@ impl Checker {
                 self.error("E_NAME", message, id.span, None);
                 Ty::Error
             }
-            ExprKind::Int(_) | ExprKind::Float(_) => Ty::Number,
+            ExprKind::Int(raw) => match fold_const_exact(e, &self.constants, "") {
+                Ok(v) => {
+                    if let Some((width, _)) = raw.split_once('\'') {
+                        width
+                            .parse()
+                            .ok()
+                            .map(|w| Ty::Scalar(w, false))
+                            .unwrap_or(Ty::Error)
+                    } else {
+                        Ty::Literal(v.exact)
+                    }
+                }
+                Err(_) => Ty::Error,
+            },
+            ExprKind::Float(_) => Ty::Number,
             ExprKind::String(text) => {
                 let mut rest = text.as_str();
                 while let Some(start) = rest.find("${") {
@@ -850,6 +1184,77 @@ impl Checker {
                 Ty::Unknown
             }
             ExprKind::Call { callee, args } => {
+                let mut receiver_type = None;
+                if let ExprKind::Field { target, name } = callee.kind.as_ref() {
+                    if matches!(name.name.as_str(), "trunc" | "zext" | "sext" | "resize") {
+                        let base = self.expr(target, scope);
+                        let width = args.first().filter(|_| args.len() == 1).and_then(|a| {
+                            fold_const_exact(arg_expr(a), &self.constants, "")
+                                .ok()?
+                                .exact
+                                .to_u32()
+                        });
+                        let Some(width) =
+                            width.filter(|w| *w > 0 && *w <= crate::MAX_WIDTH_METHOD_BITS)
+                        else {
+                            self.error(
+                                "E_SCALAR",
+                                "width method requires a constant width in 1..=1024".into(),
+                                e.span,
+                                None,
+                            );
+                            return Ty::Error;
+                        };
+                        if base == Ty::Error {
+                            return Ty::Error;
+                        }
+                        if let Some((w, _)) = numeric::shape(&base) {
+                            if (name.name == "trunc" && width >= w)
+                                || (matches!(name.name.as_str(), "zext" | "sext") && width < w)
+                            {
+                                self.error(
+                                    "E_SCALAR",
+                                    format!(
+                                        "wrong-direction .{}<{width}>() on a {w}-bit value",
+                                        name.name
+                                    ),
+                                    e.span,
+                                    None,
+                                );
+                                return Ty::Error;
+                            }
+                        }
+                        return Ty::Scalar(
+                            width,
+                            name.name == "sext"
+                                || (name.name == "resize"
+                                    && numeric::shape(&base).is_some_and(|(_, signed)| signed)),
+                        );
+                    }
+                    let receiver = self.expr(target, scope);
+                    receiver_type = Some(receiver.clone());
+                    if let Ty::Aggregate(kind, types, _) = &receiver {
+                        if matches!(kind.as_str(), "Queue" | "TSeq" | "Vec") {
+                            if name.name == "push" {
+                                let actual = self.args(args, scope);
+                                if let Some(expected) = types.first() {
+                                    for (arg, value) in args.iter().zip(actual) {
+                                        self.fit(expected, &value, arg_expr(arg).span);
+                                    }
+                                }
+                                return Ty::Unknown;
+                            }
+                            if matches!(name.name.as_str(), "front" | "pop" | "back") {
+                                self.args(args, scope);
+                                return types.first().cloned().unwrap_or(Ty::Unknown);
+                            }
+                            if matches!(name.name.as_str(), "size" | "length") {
+                                self.args(args, scope);
+                                return Ty::Number;
+                            }
+                        }
+                    }
+                }
                 let key = match callee.kind.as_ref() {
                     ExprKind::Ident(id) => match scope.get(&id.name) {
                         Some(Ty::Named(n)) if n.starts_with('@') => Some(n[1..].to_string()),
@@ -864,27 +1269,29 @@ impl Checker {
                             None
                         }
                     },
-                    ExprKind::Field { target, name } => match self.expr(target, scope) {
-                        Ty::Named(n) => {
-                            let key = format!("{n}.{}", name.name);
-                            if self.components.contains_key(&n)
-                                && !self.calls.contains_key(&key)
-                                && !matches!(
-                                    name.name.as_str(),
-                                    "idle" | "idle_in" | "idle_out" | "quiesced" | "heartbeat"
-                                )
-                            {
-                                self.error(
-                                    "E_MEMBER",
-                                    format!("unknown method `{}` on `{n}`", name.name),
-                                    name.span,
-                                    None,
-                                );
+                    ExprKind::Field { target: _, name } => {
+                        match receiver_type.unwrap_or(Ty::Unknown) {
+                            Ty::Named(n) => {
+                                let key = format!("{n}.{}", name.name);
+                                if self.components.contains_key(&n)
+                                    && !self.calls.contains_key(&key)
+                                    && !matches!(
+                                        name.name.as_str(),
+                                        "idle" | "idle_in" | "idle_out" | "quiesced" | "heartbeat"
+                                    )
+                                {
+                                    self.error(
+                                        "E_MEMBER",
+                                        format!("unknown method `{}` on `{n}`", name.name),
+                                        name.span,
+                                        None,
+                                    );
+                                }
+                                Some(key)
                             }
-                            Some(key)
+                            _ => None,
                         }
-                        _ => None,
-                    },
+                    }
                     _ => {
                         self.expr(callee, scope);
                         None
@@ -929,9 +1336,16 @@ impl Checker {
                                 );
                             }
                             bound[index] = true;
-                            if let Some(expected) = &p.ty {
-                                let expected = ty(expected);
-                                if incompatible(&expected, &actual) {
+                            if p.ty.is_some() {
+                                let expected = sig.param_types[index].clone();
+                                if let Some(message) = numeric::store(&expected, &actual) {
+                                    self.error(
+                                        "E_ARGUMENT_TYPE",
+                                        format!("argument `{}` to `{key}`: {message}", p.name.name),
+                                        arg_expr(a).span,
+                                        Some(sig.site),
+                                    );
+                                } else if incompatible(&expected, &actual) {
                                     self.error("E_ARGUMENT_TYPE", format!("argument `{}` to `{key}` has incompatible type: expected {expected:?}, got {actual:?}", p.name.name), arg_expr(a).span, Some(sig.site));
                                 }
                             }
@@ -967,26 +1381,12 @@ impl Checker {
             ExprKind::Binary { op, lhs, rhs } => {
                 let a = self.expr(lhs, scope);
                 let b = self.expr(rhs, scope);
-                if a == Ty::Error || b == Ty::Error {
-                    Ty::Error
-                } else if matches!(
-                    op,
-                    BinaryOp::Eq
-                        | BinaryOp::Ne
-                        | BinaryOp::Lt
-                        | BinaryOp::Le
-                        | BinaryOp::Gt
-                        | BinaryOp::Ge
-                        | BinaryOp::AndAnd
-                        | BinaryOp::OrOr
-                        | BinaryOp::AndKw
-                        | BinaryOp::OrKw
-                        | BinaryOp::In
-                        | BinaryOp::Inside
-                ) {
-                    Ty::Bool
-                } else {
-                    a
+                match numeric::binary(*op, a, b) {
+                    Ok(t) => t,
+                    Err(message) => {
+                        self.error("E_SCALAR", message, e.span, None);
+                        Ty::Error
+                    }
                 }
             }
             ExprKind::Send {
@@ -1002,8 +1402,11 @@ impl Checker {
                     a
                 }
             }
-            ExprKind::Unary { expr, .. }
-            | ExprKind::Ref(expr)
+            ExprKind::Unary { op, expr } => {
+                let t = self.expr(expr, scope);
+                numeric::unary(*op, t)
+            }
+            ExprKind::Ref(expr)
             | ExprKind::Paren(expr)
             | ExprKind::ForkCall { call: expr }
             | ExprKind::NamedArg { value: expr, .. } => self.expr(expr, scope),
@@ -1012,19 +1415,36 @@ impl Checker {
                 self.expr(expr, scope)
             }
             ExprKind::Cast { expr, ty: t } => {
+                self.validate_type(t);
                 self.expr(expr, scope);
-                ty(t)
+                self.type_of(t)
             }
             ExprKind::Index { target, index } => {
-                self.expr(target, scope);
+                let t = self.expr(target, scope);
                 self.expr(index, scope);
-                Ty::Unknown
+                match t {
+                    Ty::Aggregate(_, ts, _) => ts.first().cloned().unwrap_or(Ty::Unknown),
+                    Ty::Scalar(_, _) => Ty::Scalar(1, false),
+                    _ => Ty::Unknown,
+                }
             }
             ExprKind::BitSlice { target, hi, lo } => {
                 self.expr(target, scope);
                 self.expr(hi, scope);
                 self.expr(lo, scope);
-                Ty::Number
+                match (
+                    fold_const_exact(hi, &self.constants, "").ok(),
+                    fold_const_exact(lo, &self.constants, "").ok(),
+                ) {
+                    (Some(h), Some(l)) => h
+                        .exact
+                        .to_u32()
+                        .zip(l.exact.to_u32())
+                        .and_then(|(h, l)| h.checked_sub(l)?.checked_add(1))
+                        .map(|w| Ty::Scalar(w, false))
+                        .unwrap_or(Ty::Unknown),
+                    _ => Ty::Unknown,
+                }
             }
             ExprKind::Ternary {
                 cond,
@@ -1033,8 +1453,15 @@ impl Checker {
             } => {
                 self.expr(cond, scope);
                 let a = self.expr(then_branch, scope);
-                self.expr(else_branch, scope);
-                a
+                let b = self.expr(else_branch, scope);
+                if a == Ty::Error || b == Ty::Error {
+                    Ty::Error
+                } else if let Err(message) = numeric::binary(BinaryOp::Eq, a.clone(), b.clone()) {
+                    self.error("E_SCALAR", message, e.span, None);
+                    Ty::Error
+                } else {
+                    Ty::Choice(Box::new(a), Box::new(b))
+                }
             }
             ExprKind::SetLit(es)
             | ExprKind::SystemCall { args: es, .. }
@@ -1051,14 +1478,25 @@ impl Checker {
                 Ty::Unknown
             }
             ExprKind::StructLit { ty: t, fields } => {
+                let result = self.type_of(t);
                 for f in fields {
-                    self.expr(&f.value, scope);
+                    let actual = self.expr(&f.value, scope);
+                    if let Ty::Named(name) = &result {
+                        if let Some(expected) = self
+                            .members
+                            .get(name)
+                            .and_then(|m| m.get(&f.name.name))
+                            .cloned()
+                        {
+                            self.fit(&expected, &actual, f.value.span);
+                        }
+                    }
                 }
-                ty(t)
+                result
             }
             ExprKind::Membership { expr, set } => {
-                self.expr(expr, scope);
-                self.expr(set, scope);
+                let expected = self.expr(expr, scope);
+                self.membership_bounds(&expected, set, scope);
                 Ty::Bool
             }
             ExprKind::Randomize {
@@ -1084,9 +1522,14 @@ impl Checker {
                 Ty::Unknown
             }
             ExprKind::ForEachConstraint { var, iter, body } => {
-                self.expr(iter, scope);
+                let iter_type = self.expr(iter, scope);
                 let mut local = scope.clone();
-                local.insert(var.name.clone(), Ty::Unknown);
+                let element = if let Ty::Aggregate(_, types, _) = iter_type {
+                    types.first().cloned().unwrap_or(Ty::Unknown)
+                } else {
+                    Ty::Unknown
+                };
+                local.insert(var.name.clone(), element);
                 for e in body {
                     self.expr(e, &local);
                 }
@@ -1102,10 +1545,24 @@ fn arg_expr(a: &CallArg) -> &Expr {
     }
 }
 fn incompatible(a: &Ty, b: &Ty) -> bool {
+    if let Ty::Choice(x, y) = b {
+        return incompatible(a, x) || incompatible(a, y);
+    }
+    if matches!(a, Ty::Number) && numeric::shape(b).is_some() {
+        return false;
+    }
+    if matches!(a, Ty::Scalar(_, _) | Ty::Literal(_) | Ty::Bool)
+        && matches!(b, Ty::Scalar(_, _) | Ty::Literal(_) | Ty::Bool | Ty::Number)
+    {
+        return numeric::store(a, b).is_some();
+    }
     if let (Ty::Aggregate(ak, at, ad), Ty::Aggregate(bk, bt, bd)) = (a, b) {
         return ak != bk
             || at.len() != bt.len()
-            || at.iter().zip(bt).any(|(a, b)| incompatible(a, b))
+            || at
+                .iter()
+                .zip(bt)
+                .any(|(a, b)| incompatible(a, b) || incompatible(b, a))
             || ad.len() != bd.len()
             || ad
                 .iter()

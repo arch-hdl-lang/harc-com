@@ -370,9 +370,9 @@ end impl LocatedWidthTest
         &output,
         &definitions,
         7,
-        9,
+        18,
         "narrow = value",
-        "assignment of a 64-bit value to component field `narrow`",
+        "narrowing a 64-bit value to 32 bits",
     );
     assert!(
         !stderr.contains("--codegen v1"),
@@ -404,7 +404,7 @@ end test ConstantDiagnosticTest
         2,
         23,
         "const BAD : uint<8> = MISSING + 1",
-        "unknown identifier `MISSING`",
+        "references `MISSING`",
     );
     assert!(
         !stderr.contains("--codegen v1"),
@@ -650,9 +650,9 @@ end extend ExtendedTest
         &output,
         &extension,
         3,
-        5,
+        25,
         "let bad : uint<8> = wide",
-        "assignment of a 64-bit value to `bad`, declared 8 bits",
+        "narrowing a 64-bit value to 8 bits",
     );
     assert!(!stderr.contains("OutOfBounds"), "{stderr}");
 }
@@ -685,9 +685,9 @@ end impl LifecycleTest
         &output,
         &testbench,
         5,
-        9,
+        29,
         "let bad : uint<8> = wide",
-        "assignment of a 64-bit value to `bad`, declared 8 bits",
+        "narrowing a 64-bit value to 8 bits",
     );
     assert!(!stderr.contains("OutOfBounds"), "{stderr}");
 }
@@ -735,17 +735,17 @@ end impl T
         9,
         13,
         "read_offset(0x1234))",
-        "parameter `off4`",
+        "argument `off4`",
     );
     assert!(
         stderr.contains("64-bit") && stderr.contains("16 bits"),
         "{stderr}"
     );
     assert!(
-        stderr.contains("testbench method") && stderr.contains("`program`"),
+        stderr.contains("`Tb.program`"),
         "{stderr}"
     );
-    assert!(stderr.contains("narrows"), "{stderr}");
+    assert!(stderr.contains("narrowing"), "{stderr}");
     assert!(!stderr.contains("internal error"), "{stderr}");
 }
 
@@ -775,9 +775,9 @@ end impl T
 
     let output = dump_ir(&[&constants, &testbench, &test]);
     let stderr =
-        assert_source_diagnostic(&output, &test, 4, 17, "wide | OFFSET", "parameter `off`");
+        assert_source_diagnostic(&output, &test, 4, 17, "wide | OFFSET", "argument `off`");
     assert!(
-        stderr.contains("64-bit") && stderr.contains("narrows"),
+        stderr.contains("64-bit") && stderr.contains("narrowing"),
         "{stderr}"
     );
     assert!(!stderr.contains("internal error"), "{stderr}");
@@ -819,10 +819,10 @@ end test T
         5,
         27,
         "wide | OFFSET",
-        "parameter of tseq `Make`",
+        "argument `seed` to `Make`",
     );
     assert!(
-        stderr.contains("64-bit") && stderr.contains("narrows"),
+        stderr.contains("64-bit") && stderr.contains("narrowing"),
         "{stderr}"
     );
     assert!(!stderr.contains("internal error"), "{stderr}");
@@ -926,7 +926,7 @@ end test DefaultWidthTest
 
 #[test]
 fn check_reports_name_and_arity_errors_together_with_source_locations() {
-    let path = source_file("semantic_both.harc", "function add2(a: uint<8>, b: uint<8>) -> uint<8>\n    return a + b\nend function add2\ntest CheckDepthTest\n    run\n        let x : uint<8> = undefined_identifier + 1\n        let y : uint<8> = add2(1)\n    end run\nend test CheckDepthTest\n");
+    let path = source_file("semantic_both.harc", "function add2(a: uint<8>, b: uint<8>) -> uint<8>\n    return (a + b).trunc<8>()\nend function add2\ntest CheckDepthTest\n    run\n        let x : uint<8> = undefined_identifier + 1\n        let y : uint<8> = add2(1)\n    end run\nend test CheckDepthTest\n");
     let output = Command::new(harc_bin())
         .args(["check", path.to_str().unwrap()])
         .env("NO_COLOR", "1")

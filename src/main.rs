@@ -1429,133 +1429,12 @@ fn cmd_learn_bootstrap(path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-/// Resolve `use Name;` items in the parsed test files against a small
-/// set of search paths and return any extra parsed `SourceFile`s
-/// containing the imported items (currently `bus` decls). Search
-/// order:
-///
-/// 1. `$HARC_LIB_PATH` (colon-separated, like `PATH`).
-/// 2. The repo's own `stdlib/` directory (relative to the first
-///    input file, then to the working directory).
-/// 3. Sibling `../arch-com/stdlib/` and `../arch-com/examples/`
-///    (relative to the input file's directory).
-///
-/// Each resolved file is parsed; only `Item::Bus` items survive (the
-/// rest are dropped — HARC isn't a full ARCH compiler). Unresolved
-/// `use` paths silently no-op so existing fixtures with
-/// `use arc.stdlib.BusAxi4` lines that don't yet match anything keep
-/// parsing.
+/// Resolve source imports strictly, preserving each importing file's context.
 fn resolve_use_imports(
     files: &[harc::ast::SourceFile],
-    first_input: Option<&PathBuf>,
+    _first_input: Option<&PathBuf>,
 ) -> Result<Vec<harc::ast::SourceFile>> {
-    use harc::ast::Item;
-
-    let mut wanted: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for f in files {
-        for it in &f.items {
-            if let Item::Use(u) = it {
-                if let Some(last) = u.path.segments.last() {
-                    wanted.insert(last.name.clone());
-                }
-            }
-        }
-    }
-    if wanted.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    // Build search-path list.
-    let mut search: Vec<PathBuf> = Vec::new();
-    if let Ok(envp) = std::env::var("HARC_LIB_PATH") {
-        for p in envp.split(':') {
-            if !p.is_empty() {
-                search.push(PathBuf::from(p));
-            }
-        }
-    }
-    let input_dir = first_input
-        .and_then(|p| p.parent().map(|p| p.to_path_buf()))
-        .unwrap_or_else(|| PathBuf::from("."));
-    for file in files {
-        for source in &file.sources {
-            if let Some(parent) = Path::new(source.name.as_ref()).parent() {
-                let parent = parent.to_path_buf();
-                if !search.contains(&parent) {
-                    search.push(parent);
-                }
-            }
-        }
-    }
-    search.push(input_dir.clone());
-    search.push(input_dir.join("stdlib"));
-    search.push(PathBuf::from("stdlib"));
-    search.push(input_dir.join("../arch-com/stdlib"));
-    search.push(input_dir.join("../arch-com/examples"));
-    search.push(PathBuf::from("../arch-com/stdlib"));
-    search.push(PathBuf::from("../arch-com/examples"));
-
-    let mut imported: Vec<harc::ast::SourceFile> = Vec::new();
-    let mut already: std::collections::HashSet<String> = files
-        .iter()
-        .flat_map(|f| f.items.iter())
-        .filter(|it| !matches!(it, Item::Use(_) | Item::Apply(_) | Item::Extend(_)))
-        .map(|it| it.as_construct().name().name.clone())
-        .collect();
-    let mut pending: std::collections::BTreeSet<String> = wanted.into_iter().collect();
-    let mut visited = std::collections::HashSet::new();
-    while let Some(name) = pending.pop_first() {
-        if already.contains(&name) || !visited.insert(name.clone()) {
-            continue;
-        }
-        let mut found_path: Option<PathBuf> = None;
-        for dir in &search {
-            for ext in &["arch", "harc"] {
-                let candidate = dir.join(format!("{name}.{ext}"));
-                if candidate.exists() {
-                    found_path = Some(candidate);
-                    break;
-                }
-            }
-            if found_path.is_some() {
-                break;
-            }
-        }
-        let Some(path) = found_path else {
-            continue;
-        };
-
-        if let Some(parent) = path.parent() {
-            let parent = parent.to_path_buf();
-            if !search.contains(&parent) {
-                search.insert(0, parent);
-            }
-        }
-        let src = read_source_file(&path, None)?;
-        let mut parsed = parse_file_source(&path, &src)?;
-        // ARCH imports expose buses; HARC libraries expose their declarations.
-        if path.extension().is_some_and(|e| e == "arch") {
-            let (items, sources) = parsed
-                .items
-                .into_iter()
-                .zip(parsed.item_sources)
-                .filter(|(it, _)| matches!(it, Item::Bus(_)))
-                .unzip();
-            parsed.items = items;
-            parsed.item_sources = sources;
-        }
-        for item in &parsed.items {
-            if let Item::Use(u) = item {
-                if let Some(last) = u.path.segments.last() {
-                    pending.insert(last.name.clone());
-                }
-            } else {
-                already.insert(item.as_construct().name().name.clone());
-            }
-        }
-        imported.push(parsed);
-    }
-    Ok(imported)
+    harc::imports::resolve(files)
 }
 
 /// Read a source/input file, naming the path (and the CLI flag that
@@ -3004,16 +2883,7 @@ fn cmd_sim(
         parsed_files.push(parse_file(f)?);
     }
     let parse_elapsed = parse_started.elapsed();
-    // Resolve `use Name` declarations against the search path. For each
-    // unresolved `use`, look for `<Name>.arch` (or `<Name>.harc`) in
-    // a small set of conventional locations, parse it, and append any
-    // `bus` items it declares to the synthetic file list. Unresolved
-    // uses silently no-op (back-compat — many existing fixtures
-    // include `use arc.stdlib.X` lines that don't resolve to anything
-    // yet).
-    // `resolve_use_imports` probes the search path and PARSES whatever it
-    // resolves, so it is timed with parse rather than merge — folding it
-    // into "merge" hid an imported file's parse cost under the wrong label.
+    // Import parsing is timed with parsing, before declaration composition.
     let imports_started = Instant::now();
     let extra_files = resolve_use_imports(&parsed_files, files.first())?;
     let mut all_files = parsed_files;

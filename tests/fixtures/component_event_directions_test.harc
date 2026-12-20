@@ -18,7 +18,7 @@ env EventHub
     end on
 
     on flag(v)
-        total = total + v * 100
+        total = (total + v * 100).resize<32>()
     end on
 end env EventHub
 
