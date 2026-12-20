@@ -122,12 +122,12 @@ fn regblock_read_let_annotations_follow_the_typed_let_rule() {
             ),
             (
                 "wo_register_narrows",
-                &[("let n = regs.N", "let n : uint<8> = regs.N")],
+                &[("let n = regs.N", "let n : uint<8> = regs.N"), ("assert n == 0xFFF", "assert n == 0xFF")],
                 "`let n` is declared uint<8>, but register `regs.N` is a uint<12> value",
             ),
             (
                 "bus_register_narrows",
-                &[("let s = regs.SA.S", "let s : uint<8> = regs.SA")],
+                &[("let s = regs.SA.S", "let s : uint<8> = regs.SA"), ("assert s / 3 == -1", "assert s / 3 == 1")],
                 "`let s` is declared uint<8>, but register `regs.SA` is a uint<32> value",
             ),
             (
@@ -135,7 +135,7 @@ fn regblock_read_let_annotations_follow_the_typed_let_rule() {
                 &[(
                     "let e = regs.R.F",
                     "let e : uint<8> = regs.record_read(0x00)",
-                )],
+                ), ("assert e == -2", "assert e == 2"), ("assert e >> 1 == -1", "assert e >> 1 == 1"), ("assert e / 2 == -1", "assert e / 2 == 1")],
                 "`let e` is declared uint<8>, but `regs.record_read(...)` is a uint<32> value",
             ),
         ],
@@ -152,7 +152,7 @@ fn addrmap_read_let_annotation_follows_the_typed_let_rule() {
             &[(
                 "let wide : sint<16> = chip.mm2s.SA.S",
                 "let wide : sint<4> = chip.mm2s.SA.S",
-            )],
+            ), ("assert wide == -100", "assert wide == -4")],
             "`let wide` is declared sint<4>, but register field `chip.mm2s.SA.S` is a sint<8> \
              value, so the initialization narrows",
         )],

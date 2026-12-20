@@ -829,6 +829,35 @@ pub(crate) fn fold_const_exact(
     fold_const_inner(e, consts, self_name, None, &mut Vec::new())
 }
 
+/// Source scalar literals retain their declared width. Dimension expressions
+/// use literal values without changing the backend constant evaluator's scope.
+pub(crate) fn fold_source_scalar(
+    e: &crate::ast::Expr,
+    consts: &HashMap<String, ConstVal>,
+    name: &str,
+) -> Result<ConstVal, ConstFoldErr> {
+    if let crate::ast::ExprKind::Int(s) = e.kind.as_ref() {
+        if let Some((width, bits)) = exprs::parse_sized_int_literal_with_width(s) {
+            return Ok(ConstVal::typed(bits, IrType::UInt(Some(width))));
+        }
+    }
+    fold_const_exact(&sized_literals_as_values(e), consts, name)
+}
+
+/// Evaluate a source constant without constructing or validating backend IR.
+pub(crate) fn fold_source_const(
+    e: &crate::ast::Expr,
+    consts: &HashMap<String, ConstVal>,
+    name: &str,
+    functions: &HashMap<String, crate::ast::FunctionDecl>,
+) -> Result<ConstVal, ConstFoldErr> {
+    let registry = helpers::HelperRegistry::for_source_constants(functions.values());
+    // Constants treat sized literal spellings as values, matching the
+    // existing constant declaration rules; procedural literals retain widths.
+    let value = sized_literals_as_values(e);
+    fold_const_with_helpers(&value, consts, name, &registry)
+}
+
 fn fold_const_with_helpers(
     e: &crate::ast::Expr,
     consts: &HashMap<String, ConstVal>,

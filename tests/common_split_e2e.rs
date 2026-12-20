@@ -1993,7 +1993,8 @@ end transactor Helper
 
 test BadInstantiation
     let dut : SplitAdder
-    let h : Helper = mk()
+    let original : Helper
+    let h : Helper = original
     run
         wait 1 cycle
     end run

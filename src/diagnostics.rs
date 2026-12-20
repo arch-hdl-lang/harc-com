@@ -136,3 +136,24 @@ impl CompileError {
         }
     }
 }
+
+/// An independently located source-checking error in an accumulated report.
+#[derive(Debug, Error, Diagnostic)]
+#[error("{message}")]
+pub struct SemanticError {
+    pub message: String,
+    #[source_code]
+    pub source_code: miette::NamedSource<String>,
+    #[label("here")]
+    pub span: SourceSpan,
+    #[help]
+    pub help: Option<String>,
+}
+
+#[derive(Debug, Error, Diagnostic)]
+#[error("{count} semantic error(s)")]
+pub struct SemanticErrors {
+    pub count: usize,
+    #[related]
+    pub errors: Vec<SemanticError>,
+}

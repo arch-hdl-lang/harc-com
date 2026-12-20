@@ -14,6 +14,8 @@ mod numeric_semantics;
 pub mod parser;
 pub mod pretty;
 pub mod solver;
+pub mod semantic;
+pub mod imports;
 
 /// Maximum destination width accepted by the bit-vector width-method
 /// intrinsics (`trunc`, `zext`, `sext`, and `resize`).

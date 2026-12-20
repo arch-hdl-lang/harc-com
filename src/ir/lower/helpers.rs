@@ -61,6 +61,21 @@ pub(crate) struct HelperRegistry<'a> {
 }
 
 impl<'a> HelperRegistry<'a> {
+    /// Registry for source constant evaluation. The evaluator checks scalar
+    /// signatures, single-return bodies, supported expressions, and call cycles;
+    /// this path deliberately imposes no backend lowering restrictions.
+    pub(crate) fn for_source_constants(functions: impl Iterator<Item = &'a FunctionDecl>) -> Self {
+        Self {
+            by_name: functions
+                .map(|decl| {
+                    let pure = matches!(decl.body.stmts.as_slice(), [stmt]
+                        if matches!(stmt.kind, StmtKind::Return(Some(_))));
+                    (decl.name.name.clone(), HelperEntry { decl, pure, function: None })
+                })
+                .collect(),
+        }
+    }
+
     /// Collect every file-level `function`, categorize pure vs impure,
     /// and reject recursion (direct or mutual).
     pub(crate) fn build(

@@ -20,6 +20,19 @@ use crate::ast::*;
 /// still need their parsed files afterwards should clone at the call site,
 /// where the cost is visible.
 pub fn merge_for_sim(files: Vec<SourceFile>, pick: Option<&str>) -> Result<SourceFile, String> {
+    merge_sources(files, pick, true)
+}
+
+/// Compose source declarations and extensions without requiring a runnable test.
+pub fn merge_for_check(files: Vec<SourceFile>) -> Result<SourceFile, String> {
+    merge_sources(files, None, false)
+}
+
+fn merge_sources(
+    files: Vec<SourceFile>,
+    pick: Option<&str>,
+    require_test: bool,
+) -> Result<SourceFile, String> {
     // Index test bases by name and collect extends targeting tests.
     let mut tests: std::collections::HashMap<String, (TestDecl, SourceId)> =
         std::collections::HashMap::new();
@@ -110,7 +123,7 @@ pub fn merge_for_sim(files: Vec<SourceFile>, pick: Option<&str>) -> Result<Sourc
             return Err(format!("no test named `{name}` in input files"));
         }
     }
-    if tests.is_empty() {
+    if require_test && tests.is_empty() {
         return Err("no `test` declaration found in input files".into());
     }
 
