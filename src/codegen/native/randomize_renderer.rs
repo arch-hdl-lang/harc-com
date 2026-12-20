@@ -382,7 +382,7 @@ impl Emitter {
         let owner = self
             .randomize_site_owners
             .get(&SourceSite::new(self.current_source_id, target.span))
-            .cloned()
+            .map(|(owner, _)| owner.clone())
             .or_else(|| {
                 self.current_component_method
                     .as_ref()
@@ -394,7 +394,12 @@ impl Emitter {
             &[&source.tag.to_le_bytes(), owner.as_bytes()],
         );
         (
-            stable_component_randomize_site_id(source, &owner, target.span),
+            // Semantic IDs use source name, owner, target/type and occurrence,
+            // never byte offsets. Spans remain only in internal C++ cell names.
+            self.randomize_site_owners
+                .get(&SourceSite::new(self.current_source_id, target.span))
+                .map(|(_, id)| *id)
+                .unwrap_or_else(|| stable_component_randomize_site_id(source, &owner, target.span)),
             format!(
                 "_solver_site_h{:016x}_b{}_e{}",
                 owner_tag, target.span.start, target.span.end
