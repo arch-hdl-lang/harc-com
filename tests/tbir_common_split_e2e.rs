@@ -8950,3 +8950,26 @@ fn tbir_common_abi_anchor_survives_optimized_objects_and_rejects_stale_links() {
     let _ = std::fs::remove_dir_all(inputs);
     let _ = std::fs::remove_dir_all(outdir);
 }
+
+#[test]
+fn solver_context_cache_runs_in_mt_layouts() {
+    if !verilator_present() {
+        return;
+    }
+    let sv = Path::new("tests/dut/top_counter.sv");
+    let tb = Path::new("benchmarks/solver_context_reuse/benchmark.harc");
+    let self_out = fresh_dir("context_cache_mt_self");
+    let common_out = fresh_dir("context_cache_mt_common");
+    let self_log = build_self_contained_mt(sv, tb, "Top", &self_out);
+    let common_log = build_common_suite_mt(sv, tb, "Top", &common_out);
+    let checksums = |log: &str| {
+        log.lines()
+            .filter(|line| line.contains("CHECKSUM "))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    assert!(!checksums(&self_log).is_empty());
+    assert_eq!(checksums(&self_log), checksums(&common_log));
+    std::fs::remove_dir_all(self_out).unwrap();
+    std::fs::remove_dir_all(common_out).unwrap();
+}

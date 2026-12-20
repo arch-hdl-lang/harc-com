@@ -9,6 +9,42 @@
 #include <cstdint>
 #include <cstddef>
 #include <z3++.h>
+#include <memory>
+#include <mutex>
+
+// A cache belongs to one generated call site in one simulation run. Solvers,
+// expressions and all assertions remain call-local. The lease spans a synchronous
+// solve (no coroutine suspension) and serializes workers that share this site.
+class HarcZ3ContextLease;
+class HarcZ3ContextCache {
+    friend class HarcZ3ContextLease;
+    std::recursive_mutex mutex_;
+    std::unique_ptr<z3::context> context_;
+    bool busy_ = false;
+};
+
+class HarcZ3ContextLease {
+    HarcZ3ContextCache& cache_;
+    std::unique_lock<std::recursive_mutex> lock_;
+    std::unique_ptr<z3::context> nested_;
+public:
+    explicit HarcZ3ContextLease(HarcZ3ContextCache& cache)
+        : cache_(cache), lock_(cache.mutex_) {
+        if (cache_.busy_) nested_ = std::make_unique<z3::context>();
+        else {
+            if (!cache_.context_) cache_.context_ = std::make_unique<z3::context>();
+            cache_.busy_ = true;
+        }
+    }
+    ~HarcZ3ContextLease() {
+        if (!nested_) cache_.busy_ = false;
+    }
+    HarcZ3ContextLease(const HarcZ3ContextLease&) = delete;
+    HarcZ3ContextLease& operator=(const HarcZ3ContextLease&) = delete;
+    z3::context& context() {
+        return nested_ ? *nested_ : *cache_.context_;
+    }
+};
 
 inline z3::expr harc_z3_bv_words(
     z3::context& ctx,
