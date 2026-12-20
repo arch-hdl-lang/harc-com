@@ -12,14 +12,17 @@
 #include <memory>
 #include <mutex>
 
-// A cache belongs to one generated call site in one simulation run. Solvers,
-// expressions and all assertions remain call-local. The lease spans a synchronous
+// A cache belongs to one generated call site in one simulation run. A solver
+// retains only static assertions; each call scopes its dynamic assertions.
+// The lease spans a synchronous
 // solve (no coroutine suspension) and serializes workers that share this site.
 class HarcZ3ContextLease;
 class HarcZ3ContextCache {
     friend class HarcZ3ContextLease;
     std::recursive_mutex mutex_;
     std::unique_ptr<z3::context> context_;
+    std::unique_ptr<z3::solver> solver_;
+    bool initialized_ = false;
     bool busy_ = false;
 };
 
@@ -27,6 +30,9 @@ class HarcZ3ContextLease {
     HarcZ3ContextCache& cache_;
     std::unique_lock<std::recursive_mutex> lock_;
     std::unique_ptr<z3::context> nested_;
+    std::unique_ptr<z3::solver> nested_solver_;
+    bool nested_initialized_ = false;
+    bool used_solver_ = false;
 public:
     explicit HarcZ3ContextLease(HarcZ3ContextCache& cache)
         : cache_(cache), lock_(cache.mutex_) {
@@ -37,13 +43,61 @@ public:
         }
     }
     ~HarcZ3ContextLease() {
-        if (!nested_) cache_.busy_ = false;
+        if (!nested_) {
+            // A failed static initializer must not leave a partial base behind.
+            if (used_solver_ && !cache_.initialized_) cache_.solver_.reset();
+            cache_.busy_ = false;
+        }
     }
     HarcZ3ContextLease(const HarcZ3ContextLease&) = delete;
     HarcZ3ContextLease& operator=(const HarcZ3ContextLease&) = delete;
     z3::context& context() {
         return nested_ ? *nested_ : *cache_.context_;
     }
+    z3::solver& solver() {
+        auto& slot = nested_ ? nested_solver_ : cache_.solver_;
+        if (!slot) slot = std::make_unique<z3::solver>(context());
+        used_solver_ = true;
+        return *slot;
+    }
+    bool initializing() const {
+        return !(nested_ ? nested_initialized_ : cache_.initialized_);
+    }
+    void commit_static() {
+        (nested_ ? nested_initialized_ : cache_.initialized_) = true;
+    }
+    void discard_solver() noexcept {
+        (nested_ ? nested_solver_ : cache_.solver_).reset();
+        (nested_ ? nested_initialized_ : cache_.initialized_) = false;
+    }
+
+};
+
+// Own every scope opened during a call, including accepted soft preferences.
+// This guard is declared before call-local expressions/models, which therefore
+// die before cleanup. It must also run on UNSAT, exceptions and early returns.
+class HarcZ3SolverCall {
+    HarcZ3ContextLease& lease_;
+    z3::solver& solver_;
+    unsigned base_;
+public:
+    explicit HarcZ3SolverCall(HarcZ3ContextLease& lease)
+        : lease_(lease), solver_(lease.solver()),
+          base_(Z3_solver_get_num_scopes(lease.context(), solver_)) {
+        solver_.push();
+        lease_.commit_static();
+    }
+    ~HarcZ3SolverCall() noexcept {
+        try {
+            unsigned current = Z3_solver_get_num_scopes(lease_.context(), solver_);
+            if (current > base_) solver_.pop(current - base_);
+            else lease_.discard_solver(); // caller corrupted the scope boundary
+        } catch (...) {
+            lease_.discard_solver();
+        }
+    }
+    HarcZ3SolverCall(const HarcZ3SolverCall&) = delete;
+    HarcZ3SolverCall& operator=(const HarcZ3SolverCall&) = delete;
 };
 
 inline z3::expr harc_z3_bv_words(
