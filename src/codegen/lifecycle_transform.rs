@@ -338,6 +338,7 @@ impl<'a> ShareScan<'a> {
             return;
         }
         match e.kind.as_ref() {
+            ExprKind::Ref(inner) => self.expr(inner),
             // `randomize(t)` in expression position (`let x = randomize(t)`).
             ExprKind::Randomize { .. } => {
                 self.found = true;
@@ -1656,6 +1657,7 @@ fn rewrite_expr_for_impl(
     shadow: &std::collections::HashSet<String>,
 ) {
     match e.kind.as_mut() {
+        ExprKind::Ref(inner) => rewrite_expr_for_impl(inner, fields, methods, _pointers, shadow),
         ExprKind::Ident(id) => {
             // Bare ident matching a testbench field (non-shadowed)
             // → `_tb.<id>`.

@@ -1026,6 +1026,8 @@ impl Parser {
             name: l.name,
             direction: None,
             ty: l.ty.expect("checked above"),
+            is_ref: false,
+            is_const: false,
             bound_to: None,
             default: None,
             probes: l.probes,
@@ -1235,6 +1237,27 @@ impl Parser {
             }
             _ => None,
         };
+        // Optional `ref` / `const ref` for shared references (issue #329).
+        // `const ref` must appear as two tokens; bare `const` is not a type.
+        let is_const = if self.check(TokenKind::Const) {
+            self.advance();
+            true
+        } else {
+            false
+        };
+        let is_ref = if self.check(TokenKind::Ref) {
+            self.advance();
+            true
+        } else {
+            false
+        };
+        if is_const && !is_ref {
+            return Err(CompileError::general(
+                "`const` without `ref` is not a valid field type; write `const ref Type` for a read-only reference"
+                    .into(),
+                self.peek_span(),
+            ));
+        }
         let mut ty = self.parse_type_expr()?;
         // Optional transactor mode annotation on a component field
         // (env / agent / sequencer body):
@@ -1295,6 +1318,8 @@ impl Parser {
             name,
             direction,
             ty,
+            is_ref,
+            is_const,
             bound_to,
             default,
             probes: Vec::new(),
@@ -4416,6 +4441,12 @@ impl Parser {
                 let call = self.parse_postfix()?;
                 let s = span0.merge(call.span);
                 Ok(Expr::new(ExprKind::ForkCall { call }, s))
+            }
+            Some(TokenKind::Ref) => {
+                self.advance();
+                let inner = self.parse_unary()?;
+                let s = span0.merge(inner.span);
+                Ok(Expr::new(ExprKind::Ref(inner), s))
             }
             _ => self.parse_postfix(),
         }

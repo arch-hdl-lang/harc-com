@@ -1,0 +1,74 @@
+domain SysDomain
+  freq_mhz: 100
+end domain SysDomain
+
+scoreboard Board
+    count : uint<32>
+    function increment()
+        count = count +% 1
+    end function increment
+end scoreboard Board
+
+agent Ticker
+    beats : uint<32>
+    incoming : event<uint<8>>
+    seen : uint<32>
+    on incoming(v)
+        seen = seen +% 1
+    end on
+    on 1 cycles
+        beats = beats +% 1
+    end on
+end agent Ticker
+
+scoreboard DataBoard
+    count : uint<32>
+    pending : queue<uint<32>>
+end scoreboard DataBoard
+
+agent Checker
+    data : ref DataBoard
+    ticker : ref Ticker
+    sb : ref Board
+end agent Checker
+
+agent Env
+    checker : Checker
+end agent Env
+
+testbench Tb
+    dut : Top
+    sb : Board
+    ticker : Ticker
+    data : DataBoard
+    env : Env
+    copy : Env
+    other : Env
+end testbench Tb
+
+impl HandleTest for Tb
+    clock clk = SysDomain
+    run
+        env.checker.data = ref data
+        other.checker.data = ref env.checker.data
+        other.checker.data.pending.push(7)
+        assert data.pending.size() == 1 else fail("queue alias lost")
+        let item = env.checker.data.pending.pop()
+        assert item == 7 else fail("queue payload lost")
+        env.checker.ticker = ref ticker
+        other.checker.ticker = ref env.checker.ticker
+        emit other.checker.ticker.incoming(1)
+        wait 3 cycles
+        assert ticker.seen == 1 else fail("duplicate event handler")
+        assert ticker.beats == 2 else fail("periodic beats=${ticker.beats}")
+        env.checker.sb = ref sb
+        other.checker.sb = ref env.checker.sb
+        other.checker.sb.increment()
+        assert sb.count == 1 else fail("method alias lost")
+        copy.checker = env.checker
+        copy.checker.sb.count = 42
+        assert sb.count == 42 else fail("alias lost")
+        sb.count = 17
+        assert env.checker.sb.count == 17 else fail("alias lost")
+    end run
+end impl HandleTest

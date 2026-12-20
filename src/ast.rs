@@ -619,6 +619,11 @@ pub struct ComponentField {
     pub name: Ident,
     pub direction: Option<Direction>, // `in` / `out` for ports on driver/monitor
     pub ty: TypeExpr,
+    /// `ref` / `const ref` field — explicit shared reference to a component-shaped
+    /// declaration. By-value remains the default; a reference must be bound
+    /// with `ref <target>` before use. See issue #329.
+    pub is_ref: bool,
+    pub is_const: bool,
     /// `agent : AxiAgent bound to BusAxi4#(...)` — per-instance binding (§11).
     pub bound_to: Option<TypeExpr>,
     pub default: Option<Expr>,
@@ -1210,6 +1215,10 @@ pub enum ExprKind {
         expr: Expr,
         ty: TypeExpr,
     },
+    /// `ref <expr>` — explicit reference binding (issue #329). `ref y`
+    /// denotes the address of `y` for assignment to a `ref` field:
+    /// `a.sb = ref sb` binds `a.sb` to the same instance as `sb`.
+    Ref(Expr),
     /// `dut.s_axi_awready <- 1` — channel send / state write target.
     Send {
         target: Expr,

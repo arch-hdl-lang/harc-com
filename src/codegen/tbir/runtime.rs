@@ -257,6 +257,14 @@ using HarcTraceC = VerilatedFstC;
 #include "harc_queue_rt.h"
 #include "harc_trace_rt.h"
 #include "harc_log_rt.h"
+
+template<typename T> static T& harc_ref(T* p, const char* field) {
+    if (!p) {
+        std::fprintf(stderr, "HARC: unbound component ref: %s\n", field);
+        std::exit(EXIT_FAILURE);
+    }
+    return *p;
+}
 "#,
     );
     if let Some(co) = cosim {
@@ -965,6 +973,15 @@ pub(super) fn component_struct(
         name: c.name.clone(),
     };
     for (field_index, f) in c.fields.iter().enumerate() {
+        if f.is_ref {
+            let name = match &f.kind {
+                ComponentFieldKind::Sub { component, .. } => &components[component.index()].name,
+                ComponentFieldKind::ScoreboardSub { scoreboard } => &scoreboards[scoreboard.index()].name,
+                _ => unreachable!("validated component reference"),
+            };
+            writeln!(out, "{INDENT}{name}* {} = nullptr;", f.name).ok();
+            continue;
+        }
         match &f.kind {
             ComponentFieldKind::Scalar { ty, default } => {
                 let (cty, init) = scalar_field_decl(ty, default);
@@ -1175,6 +1192,10 @@ pub(super) fn component_struct(
     )
     .ok();
     for field in &c.fields {
+        if field.is_ref {
+            writeln!(out, "{INDENT}{INDENT}this->{} = source.{};", field.name, field.name).ok();
+            continue;
+        }
         match &field.kind {
             ComponentFieldKind::Event { .. } | ComponentFieldKind::Dut { .. } => {}
             ComponentFieldKind::Sub { component, .. } => {

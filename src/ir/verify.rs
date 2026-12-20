@@ -7949,7 +7949,23 @@ impl Checker<'_> {
                         }),
                     }
                 }
-                Stmt::ComponentSubAssign { dst, field, src } => {
+                Stmt::ComponentSubAssign { dst, field, src, is_ref } => {
+                    if *is_ref {
+                        let valid = self.component_value_base_id(dst).ok()
+                            .and_then(|id| self.prog.components.get(id.index()))
+                            .and_then(|c| c.field(field)).filter(|f| f.is_ref)
+                            .is_some_and(|f| match f.kind {
+                                ComponentFieldKind::Sub { component, .. } => self.component_value_base_id(src).ok() == Some(component),
+                                ComponentFieldKind::ScoreboardSub { scoreboard } => match src {
+                                    ComponentBase::Path(path) if path.len() == 1 => self.owner_testbench().is_some_and(|tb| tb.scoreboard_fields.iter().any(|(n, id)| n == &path[0] && *id == scoreboard)),
+                                    ComponentBase::Path(path) => path.last().is_some_and(|leaf| self.check_nested_scoreboard_path(scoreboard, leaf, path).is_ok()),
+                                    _ => false,
+                                },
+                                _ => false,
+                            });
+                        if !valid { self.errs.push(VerifyError::BadProgramRef { what: format!("fn{} b{} invalid component ref binding `{field}`", self.fid.0, self.bid.0) }); }
+                        continue;
+                    }
                     let destination = self.component_subfield_id(dst, field);
                     let source = self.component_value_base_id(src);
                     match (destination, source) {

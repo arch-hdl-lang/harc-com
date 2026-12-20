@@ -1082,19 +1082,7 @@ fn expr_cpp_node(cx: &ECx<'_>, e: &Expr) -> Result<String, EmitError> {
             // A `self`-rooted path re-roots at the running instance via
             // `self_subst` (self-relative sub-scoreboard read in a body).
             let base = match nested_path {
-                Some(p) if p.first().map(String::as_str) == Some("self") => {
-                    let root = cx.bindings.self_receiver.ok_or_else(|| {
-                        EmitError(format!(
-                            "tbir: self-owned scoreboard read in {} has no typed receiver",
-                            cx.func.name
-                        ))
-                    })?;
-                    std::iter::once(root.to_string())
-                        .chain(p.iter().skip(1).cloned())
-                        .collect::<Vec<_>>()
-                        .join(".")
-                }
-                Some(p) => p.join("."),
+                Some(p) => comp_base_cpp_subst_cx(cx, &crate::ir::ComponentBase::Path(p.clone()))?,
                 None => format!(
                     "{}.{}",
                     cx.bindings.testbench_receiver.ok_or_else(|| {
@@ -3647,7 +3635,7 @@ pub(super) fn comp_base_cpp_subst(
 /// rendering the parameter local's C++ name, and delegates every other
 /// base shape to the name-less [`comp_base_cpp_subst`] (carrying the
 /// `self_subst` from the emission context).
-pub(super) fn comp_base_cpp_subst_cx(
+fn comp_base_cpp_subst_raw_cx(
     cx: &ECx<'_>,
     base: &crate::ir::ComponentBase,
 ) -> Result<String, EmitError> {
@@ -3704,6 +3692,12 @@ pub(super) fn comp_base_cpp_subst_cx(
                     )));
                 }
             }
+            if let Some((head, tail)) = path.split_first() {
+                if owner_tb(cx).is_some_and(|tb| tb.scoreboard_fields.iter().any(|(n, _)| n == head)) {
+                    let receiver = cx.bindings.testbench_receiver.unwrap_or("_tb");
+                    return Ok(std::iter::once(format!("{receiver}.{head}")).chain(tail.iter().cloned()).collect::<Vec<_>>().join("."));
+                }
+            }
             comp_base_cpp_subst(base, cx.bindings.self_receiver)
         }
         crate::ir::ComponentBase::SelfField if cx.bindings.self_receiver.is_none() => {
@@ -3714,6 +3708,35 @@ pub(super) fn comp_base_cpp_subst_cx(
         }
         other => comp_base_cpp_subst(other, cx.bindings.self_receiver),
     }
+}
+
+/// Render every ref edge as a checked dereference, including paths rooted in
+/// a component parameter or a self-relative handler receiver.
+pub(super) fn comp_base_cpp_subst_cx(cx: &ECx<'_>, base: &crate::ir::ComponentBase) -> Result<String, EmitError> {
+    use crate::ir::{ComponentBase as B, ComponentFieldKind as K};
+    let (root, path): (B, &[String]) = match base {
+        B::Path(path) if !path.is_empty() => (B::Path(vec![path[0].clone()]), &path[1..]),
+        B::LocalPath { local, path } => (B::Local(*local), path),
+        _ => return comp_base_cpp_subst_raw_cx(cx, base),
+    };
+    let mut rendered = comp_base_cpp_subst_raw_cx(cx, &root)?;
+    if path.is_empty() { return Ok(rendered); }
+    let Some(prog) = cx.prog else { return Ok(comp_base_cpp_subst(base, cx.bindings.self_receiver)?); };
+    let mut component = super::func::component_base_schema(cx, &root).ok().and_then(|c| prog.components.iter().position(|p| std::ptr::eq(p, c))).map(|i| crate::ir::ComponentId(i as u32));
+    if component.is_none() && matches!(&root, B::Path(p) if p.first().map(String::as_str) == Some("self")) {
+        component = prog.components.iter().find(|c| c.methods.iter().any(|m| m.function == cx.func.id)
+            || c.on_handlers.iter().any(|h| h.function == cx.func.id)
+            || c.periodic_handlers.iter().any(|h| h.function == cx.func.id)
+            || c.cycle_handlers.iter().any(|h| h.function == cx.func.id)
+            || c.watchdog.as_ref().is_some_and(|w| w.function == cx.func.id)).and_then(|c| prog.components.iter().position(|p| std::ptr::eq(p, c))).map(|i| crate::ir::ComponentId(i as u32));
+    }
+    for segment in path {
+        let field = component.and_then(|id| prog.components.get(id.index())).and_then(|c| c.field(segment));
+        rendered = format!("{rendered}.{segment}");
+        if field.is_some_and(|f| f.is_ref) { rendered = format!("harc_ref({rendered}, \"{segment}\")"); }
+        component = field.and_then(|f| match f.kind { K::Sub { component, .. } => Some(component), _ => None });
+    }
+    Ok(rendered)
 }
 
 #[cfg(test)]

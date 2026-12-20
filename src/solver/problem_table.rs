@@ -729,6 +729,7 @@ fn collect_expr(
                 collect_call_arg(arg, env, context, source_id, out);
             }
         }
+        ExprKind::Ref(inner) => collect_expr(inner, env, context, source_id, out),
         ExprKind::Field { target, .. }
         | ExprKind::Cast { expr: target, .. }
         | ExprKind::Unary { expr: target, .. }

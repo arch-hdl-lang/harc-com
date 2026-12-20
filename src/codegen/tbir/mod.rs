@@ -273,6 +273,9 @@ impl SuiteScaffold {
         opts: &EmitOpts,
         dut_scope: &str,
     ) -> Result<Self, EmitError> {
+        if opts.mt && prog.components.iter().any(|c| c.fields.iter().any(|f| f.is_ref)) {
+            return Err(EmitError("component refs are not supported with --mt".into()));
+        }
         // All tests in one binary share the DUT type (same v0 rule as v1).
         let dut_type = validate_tests_share_dut(prog, dut_scope)?;
 
@@ -2450,6 +2453,7 @@ fn emit_on_handler_regs(
     }
     // Recurse into by-value sub-components (an env holding an agent).
     for f in &comp.fields {
+        if f.is_ref { continue; }
         if let ir::ComponentFieldKind::Sub { component: sub, .. } = &f.kind {
             let sub_path = format!("{inst_path}.{}", f.name);
             emit_on_handler_regs(
@@ -2714,6 +2718,7 @@ fn emit_nested_connects(
 ) {
     let comp = &prog.components[component.index()];
     for f in &comp.fields {
+        if f.is_ref { continue; }
         if let ir::ComponentFieldKind::Sub { component: sub, .. } = &f.kind {
             let sub_path = format!("{inst_path}.{}", f.name);
             let sub_comp = &prog.components[sub.index()];
@@ -3058,6 +3063,7 @@ pub(in crate::codegen::tbir) fn emit_lifecycle_checkers(
     // Recurse into by-value sub-components (an env holding an agent that
     // carries a watchdog / periodic handler).
     for f in &comp.fields {
+        if f.is_ref { continue; }
         if let ir::ComponentFieldKind::Sub { component: sub, .. } = &f.kind {
             let sub_path = format!("{inst_path}.{}", f.name);
             emit_lifecycle_checkers(
