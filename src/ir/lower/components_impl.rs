@@ -6250,13 +6250,15 @@ impl super::FuncBuilder<'_> {
         // impl-for desugaring prefixes a testbench-field component with
         // `_tb` (`emit _tb.prod.in_ev(..)`); strip it so both binding
         // shapes resolve through `component_fields` by the bare name.
-        let segs: Vec<String> = name.segments.iter().map(|s| s.name.clone()).collect();
-        let segs = self.strip_tb_prefix(&segs);
+        let raw: Vec<String> = name.segments.iter().map(|s| s.name.clone()).collect();
+        let explicit_tb = self.has_explicit_tb_component_prefix(&raw);
+        let segs = self.strip_tb_prefix(&raw);
         if segs.len() >= 2 {
             // A lexical local wins over a same-named self field. Component
             // parameters use `Local` plus an explicit subpath; path bases
             // carry their receiver directly, as before.
-            let target = if let Some(local) = self.lookup(&segs[0]) {
+            let local = (!explicit_tb).then(|| self.lookup(&segs[0])).flatten();
+            let target = if let Some(local) = local {
                 match self.component_of_local(local) {
                     Some(head_cid) => Some((
                         head_cid,
@@ -6274,7 +6276,7 @@ impl super::FuncBuilder<'_> {
                     }
                 }
             } else if let Some((head_cid, mut recv, tail, head_mode)) =
-                self.component_path_head(&segs)
+                self.component_path_head(&raw)
             {
                 let recv_tail = &tail[..tail.len() - 1];
                 recv.extend_from_slice(recv_tail);
@@ -6559,9 +6561,12 @@ impl super::FuncBuilder<'_> {
             return Ok(None);
         };
         let path = self.strip_tb_prefix(&raw).to_vec();
-        if let Some(root) = path.first() {
-            if let Some(local) = self.lookup(root) {
-                if let Some(head_cid) = self.component_of_local(local) {
+        if !self.has_explicit_tb_component_prefix(&raw) {
+            if let Some(root) = path.first() {
+                if let Some(local) = self.lookup(root) {
+                    let Some(head_cid) = self.component_of_local(local) else {
+                        return Ok(None);
+                    };
                     let cid = self.resolve_component_recv(head_cid, &path[1..])?;
                     return Ok(Some((ComponentBase::Local(local), cid, path[1..].to_vec())));
                 }

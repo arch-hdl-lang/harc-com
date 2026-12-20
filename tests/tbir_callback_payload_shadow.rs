@@ -230,3 +230,96 @@ fn bound_callbacks_respect_payload_and_testbench_scopes() {
         run(REFS, "tbir", common, &["CALLBACK REF PASSED"]);
     }
 }
+
+const EXPLICIT_TB: &str = r#"
+agent Holder
+ ev : event<uint<8>>
+ value : uint<8>
+ hookable ping()
+ end ping
+end agent Holder
+agent Source
+ hookable receive(P: Holder)
+ end receive
+end agent Source
+domain SysDomain
+ freq_mhz: 100
+end domain SysDomain
+testbench Bench
+ dut : Top
+ src : Source
+ P : Holder
+end testbench Bench
+impl T for Bench
+ run
+  let payload : Holder
+  let P : Holder
+  dut.rst = 1
+  dut.en = 0
+  wait 2 cycles
+  dut.rst = 0
+  on _tb.P.ev(v)
+   _tb.P.value = v
+  end on
+  on _tb.P.ping post
+   _tb.P.value = 9
+  end on
+  on src.receive post
+   emit P.ev(3)
+   assert _tb.P.value == 0 else fail("local emit reached testbench")
+   assert _tb.P.idle(1) else fail("explicit testbench predicate used payload")
+   assert _tb.P.quiesced(1) else fail("explicit testbench quiesced used payload")
+   assert !P.idle(1) else fail("local predicate used testbench")
+   emit _tb.P.ev(7)
+   assert _tb.P.value == 7 else fail("explicit testbench event lost")
+   _tb.P.ping()
+  end on
+  src.receive(payload)
+  assert _tb.P.value == 9 else fail("explicit testbench method hook lost")
+  assert P.value == 0 else fail("local receiver mutated")
+  log(info, "EXPLICIT TB CALLBACK PASSED")
+ end run
+end impl T
+"#;
+
+#[test]
+fn explicit_testbench_events_and_predicates_ignore_payload_shadow() {
+    if !available() {
+        return;
+    }
+    for common in [false, true] {
+        // Common layout rejects component heartbeat expressions explicitly;
+        // exercise their receiver semantics in the self-contained run.
+        let source = if common {
+            EXPLICIT_TB
+                .lines()
+                .filter(|line| !line.contains(".idle(") && !line.contains(".quiesced("))
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            EXPLICIT_TB.to_owned()
+        };
+        run(&source, "tbir", common, &["EXPLICIT TB CALLBACK PASSED"]);
+    }
+}
+
+#[test]
+fn local_subscription_receivers_do_not_redirect_to_testbench() {
+    for (original, local, expected) in [
+        (
+            "on _tb.P.ev(v)",
+            "on P.ev(v)",
+            "event subscription through local",
+        ),
+        (
+            "on _tb.P.ping post",
+            "on P.ping post",
+            "method-hook registration through local",
+        ),
+    ] {
+        let file = harc::parser::parse_source(&EXPLICIT_TB.replace(original, local)).unwrap();
+        let file = harc::codegen::merge::merge_for_sim(vec![file], None).unwrap();
+        let error = harc::ir::lower::lower_program(&file).unwrap_err();
+        assert!(format!("{error:?}").contains(expected), "{error:?}");
+    }
+}
