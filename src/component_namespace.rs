@@ -68,6 +68,11 @@ fn component_name(item: &Item) -> Option<&Ident> {
 struct Registry {
     names: HashMap<String, String>,
     members: HashMap<String, Vec<String>>,
+    test_bindings: HashMap<String, Vec<String>>,
+    test_imports: HashMap<String, Vec<UseDecl>>,
+    member_types: HashMap<(String, String), String>,
+    hook_params: HashMap<(String, String), Vec<Param>>,
+    test_types: HashMap<String, HashMap<String, Option<String>>>,
 }
 impl Registry {
     fn collect(
@@ -126,7 +131,7 @@ impl Registry {
 struct Rewrite<'a> {
     registry: &'a Registry,
     package: String,
-    scopes: Vec<HashSet<String>>,
+    scopes: Vec<HashMap<String, Option<String>>>,
     imports: HashMap<String, String>,
     source: SourceId,
     error: Option<NamespaceError>,
@@ -175,16 +180,82 @@ impl Rewrite<'_> {
         }
     }
     fn shadowed(&self, name: &str) -> bool {
-        self.scopes.iter().rev().any(|s| s.contains(name))
+        self.scopes.iter().rev().any(|s| s.contains_key(name))
     }
     fn bind(&mut self, name: &str) {
-        self.scopes.last_mut().unwrap().insert(name.into());
+        self.scopes.last_mut().unwrap().insert(name.into(), None);
     }
     fn scope(&mut self) {
-        self.scopes.push(HashSet::new());
+        self.scopes.push(HashMap::new());
     }
     fn pop(&mut self) {
         self.scopes.pop();
+    }
+    fn named_type(&self, ty: Option<&TypeExpr>) -> Option<String> {
+        let TypeExpr::Named { name, .. } = ty? else {
+            return None;
+        };
+        let path = name
+            .segments
+            .iter()
+            .map(|i| i.name.as_str())
+            .collect::<Vec<_>>()
+            .join(".");
+        Some(self.resolve(&path).unwrap_or(path))
+    }
+    fn expr_type(&self, expr: &Expr) -> Option<String> {
+        match &*expr.kind {
+            ExprKind::Ident(i) => {
+                for scope in self.scopes.iter().rev() {
+                    if let Some(ty) = scope.get(&i.name) {
+                        return ty.clone();
+                    }
+                }
+                self.resolve(&i.name).or_else(|| {
+                    self.registry
+                        .members
+                        .contains_key(&i.name)
+                        .then(|| i.name.clone())
+                })
+            }
+            ExprKind::Field { target, name } => self
+                .registry
+                .member_types
+                .get(&(self.expr_type(target)?, name.name.clone()))
+                .cloned(),
+            ExprKind::Call { callee, .. } | ExprKind::Paren(callee) | ExprKind::Ref(callee) => {
+                self.expr_type(callee)
+            }
+            ExprKind::Cast { ty, .. } => self.named_type(Some(ty)),
+            _ => None,
+        }
+    }
+    fn implicit_hook_bindings(&mut self, event: &Expr) {
+        let (owner, name) = match &*event.kind {
+            ExprKind::Field { target, name } => (self.expr_type(target), &name.name),
+            ExprKind::Ident(name) => (
+                self.scopes
+                    .iter()
+                    .rev()
+                    .find_map(|s| s.get("self").cloned())
+                    .flatten(),
+                &name.name,
+            ),
+            _ => return,
+        };
+        let Some(owner) = owner else {
+            return;
+        };
+        let Some(params) = self.registry.hook_params.get(&(owner, name.clone())) else {
+            return;
+        };
+        for param in params {
+            let ty = self.named_type(param.ty.as_ref());
+            self.scopes
+                .last_mut()
+                .unwrap()
+                .insert(param.name.name.clone(), ty);
+        }
     }
     fn path(&mut self, p: &mut Path) {
         let text = p
@@ -249,7 +320,11 @@ impl Rewrite<'_> {
             if let Some(e) = &mut p.default {
                 self.expr(e);
             }
-            self.bind(&p.name.name);
+            let ty = self.named_type(p.ty.as_ref());
+            self.scopes
+                .last_mut()
+                .unwrap()
+                .insert(p.name.name.clone(), ty);
         }
     }
     fn expr_path(e: &Expr) -> Option<Vec<Ident>> {
@@ -490,7 +565,13 @@ impl Rewrite<'_> {
         for p in &mut l.probes {
             self.ty(&mut p.ty);
         }
-        self.bind(&l.name.name);
+        let ty = self
+            .named_type(l.ty.as_ref())
+            .or_else(|| l.value.as_ref().and_then(|e| self.expr_type(e)));
+        self.scopes
+            .last_mut()
+            .unwrap()
+            .insert(l.name.name.clone(), ty);
     }
     fn handler(&mut self, h: &mut OnHandler) {
         if let ExprKind::Call { callee, args } = h.event.kind.as_mut() {
@@ -509,6 +590,7 @@ impl Rewrite<'_> {
         } else {
             self.expr(&mut h.event);
             self.scope();
+            self.implicit_hook_bindings(&h.event);
         }
         self.block(&mut h.body);
         self.pop();
@@ -642,10 +724,42 @@ impl Rewrite<'_> {
     fn members_scope(&mut self, id: &str) {
         self.scope();
         if let Some(ms) = self.registry.members.get(id) {
-            self.scopes.last_mut().unwrap().extend(ms.iter().cloned());
+            for name in ms {
+                let ty = self
+                    .registry
+                    .member_types
+                    .get(&(id.to_owned(), name.clone()))
+                    .cloned();
+                self.scopes.last_mut().unwrap().insert(name.clone(), ty);
+            }
+            self.scopes
+                .last_mut()
+                .unwrap()
+                .insert("self".into(), Some(id.into()));
         }
     }
     fn component_items(&mut self, items: &mut [ComponentItem]) {
+        // Extension members share their declaring component's lexical scope,
+        // including members declared after the method that uses them.
+        for item in items.iter() {
+            match item {
+                ComponentItem::Field(f) => {
+                    let ty = self.named_type(Some(&f.ty));
+                    self.scopes
+                        .last_mut()
+                        .unwrap()
+                        .insert(f.name.name.clone(), ty);
+                }
+                ComponentItem::Hookable(m) => {
+                    let ty = self.named_type(m.return_ty.as_ref());
+                    self.scopes
+                        .last_mut()
+                        .unwrap()
+                        .insert(m.name.name.clone(), ty);
+                }
+                _ => {}
+            }
+        }
         for item in items {
             match item {
                 ComponentItem::Field(f) => {
@@ -812,6 +926,12 @@ impl Rewrite<'_> {
                         .map(|i| i.name.as_str())
                         .collect::<Vec<_>>()
                         .join(".");
+                    let old_imports = self.imports.clone();
+                    if let Some(imports) = self.registry.test_imports.get(&text) {
+                        for u in imports {
+                            self.import(u);
+                        }
+                    }
                     let id = self.resolve(&text);
                     if let Some(id) = &id {
                         self.path(&mut e.target);
@@ -819,11 +939,21 @@ impl Rewrite<'_> {
                     } else {
                         self.scope();
                     }
+                    if let Some(bindings) = self.registry.test_bindings.get(&text) {
+                        self.scopes
+                            .last_mut()
+                            .unwrap()
+                            .extend(bindings.iter().cloned().map(|name| (name, None)));
+                    }
+                    if let Some(types) = self.registry.test_types.get(&text) {
+                        self.scopes.last_mut().unwrap().extend(types.clone());
+                    }
                     match &mut e.body {
                         ExtendBody::Component(xs) => self.component_items(xs),
                         ExtendBody::Test(xs) => self.test_items(xs),
                         ExtendBody::TxnLike(xs) => self.txn(xs),
                     }
+                    self.imports = old_imports;
                     self.pop();
                 }
                 Item::Test(t) => {
@@ -839,13 +969,19 @@ impl Rewrite<'_> {
                         .unwrap_or_default();
                     self.members_scope(&id);
                     self.scope();
-                    self.params(&mut t.params);
+                    if let Some(bindings) = self.registry.test_bindings.get(&t.name.name) {
+                        self.scopes
+                            .last_mut()
+                            .unwrap()
+                            .extend(bindings.iter().cloned().map(|name| (name, None)));
+                    }
                     let old_imports = self.imports.clone();
-                    for i in &t.items {
-                        if let TestItem::Use(u) = i {
+                    if let Some(imports) = self.registry.test_imports.get(&t.name.name) {
+                        for u in imports {
                             self.import(u);
                         }
                     }
+                    self.params(&mut t.params);
                     self.test_items(&mut t.items);
                     self.imports = old_imports;
                     self.pop();
@@ -925,10 +1061,31 @@ impl Rewrite<'_> {
                 }
                 Item::CoverSequence(c) => self.expr(&mut c.pattern),
                 Item::Covergroup(c) => {
+                    self.scope();
                     if let Some(t) = &mut c.trigger {
                         match t {
-                            CoverTrigger::Clock(e) | CoverTrigger::Hook { call: e, .. } => {
-                                self.expr(e)
+                            CoverTrigger::Clock(e) => self.expr(e),
+                            CoverTrigger::Hook { call, .. } => {
+                                if let ExprKind::Call { callee, args } = call.kind.as_mut() {
+                                    self.expr(callee);
+                                    for arg in args {
+                                        match arg {
+                                            CallArg::Expr(e)
+                                                if matches!(&*e.kind, ExprKind::Ident(_)) =>
+                                            {
+                                                if let ExprKind::Ident(name) = &*e.kind {
+                                                    self.bind(&name.name);
+                                                }
+                                            }
+                                            CallArg::Expr(e) | CallArg::Named { value: e, .. } => {
+                                                self.expr(e)
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    self.expr(call);
+                                    self.implicit_hook_bindings(call);
+                                }
                             }
                         }
                     }
@@ -940,6 +1097,7 @@ impl Rewrite<'_> {
                             }
                         }
                     }
+                    self.pop();
                 }
                 _ => {}
             }
@@ -969,6 +1127,205 @@ pub fn normalize(files: &mut [SourceFile]) -> Result<(), NamespaceError> {
             registry.collect(std::slice::from_ref(item), "", f.item_source(i))?;
         }
     }
+    fn signatures(
+        rw: &mut Rewrite<'_>,
+        items: &[Item],
+        types: &mut HashMap<(String, String), String>,
+        hooks: &mut HashMap<(String, String), Vec<Param>>,
+    ) {
+        let imports = rw.imports.clone();
+        for item in items {
+            if let Item::Use(u) = item {
+                rw.import(u);
+            }
+        }
+        for item in items {
+            if let Item::Package(p) = item {
+                let old = rw.package.clone();
+                rw.package = if old.is_empty() {
+                    p.name.name.clone()
+                } else {
+                    format!("{old}.{}", p.name.name)
+                };
+                signatures(rw, &p.items, types, hooks);
+                rw.package = old;
+                continue;
+            }
+            let (owner, groups): (Option<String>, Vec<&[ComponentItem]>) = match item {
+                Item::Agent(c) | Item::Env(c) | Item::Scoreboard(c) | Item::Sequencer(c) => {
+                    (Some(rw.declaration_id(&c.name.name)), vec![&c.items])
+                }
+                Item::Transactor(c) => (
+                    Some(rw.declaration_id(&c.name.name)),
+                    std::iter::once(c.items.as_slice())
+                        .chain(c.when_active.iter().map(Vec::as_slice))
+                        .collect(),
+                ),
+                Item::Extend(e) => {
+                    let target = e
+                        .target
+                        .segments
+                        .iter()
+                        .map(|i| i.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(".");
+                    (
+                        rw.resolve(&target),
+                        match &e.body {
+                            ExtendBody::Component(xs) => vec![xs],
+                            _ => vec![],
+                        },
+                    )
+                }
+                _ => (None, vec![]),
+            };
+            let Some(owner) = owner else {
+                continue;
+            };
+            for member in groups.into_iter().flatten() {
+                match member {
+                    ComponentItem::Field(f) => {
+                        if let Some(ty) = rw.named_type(Some(&f.ty)) {
+                            types.insert((owner.clone(), f.name.name.clone()), ty);
+                        }
+                    }
+                    ComponentItem::Hookable(m) => {
+                        if let Some(ty) = rw.named_type(m.return_ty.as_ref()) {
+                            types.insert((owner.clone(), m.name.name.clone()), ty);
+                        }
+                        let mut params = m.params.clone();
+                        for p in &mut params {
+                            if let Some(ty) = &mut p.ty {
+                                rw.ty(ty);
+                            }
+                        }
+                        hooks.insert((owner.clone(), m.name.name.clone()), params);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        rw.imports = imports;
+    }
+    let mut member_types = HashMap::new();
+    let mut hook_params = HashMap::new();
+    for f in files.iter() {
+        let mut rw = Rewrite {
+            registry: &registry,
+            package: String::new(),
+            scopes: vec![HashMap::new()],
+            imports: HashMap::new(),
+            source: f.item_source(0),
+            error: None,
+        };
+        signatures(&mut rw, &f.items, &mut member_types, &mut hook_params);
+    }
+    registry.member_types = member_types;
+    registry.hook_params = hook_params;
+    // Direct associated extensions contribute to the component's lexical
+    // member scope across files. Test extensions likewise see base bindings.
+    let mut extra_members: HashMap<String, Vec<String>> = HashMap::new();
+    let mut test_bindings: HashMap<String, Vec<String>> = HashMap::new();
+    let mut test_imports: HashMap<String, Vec<UseDecl>> = HashMap::new();
+    let mut test_types: HashMap<String, HashMap<String, Option<String>>> = HashMap::new();
+    for f in files.iter() {
+        let mut rw = Rewrite {
+            registry: &registry,
+            package: String::new(),
+            scopes: vec![HashMap::new()],
+            imports: HashMap::new(),
+            source: f.item_source(0),
+            error: None,
+        };
+        for item in &f.items {
+            if let Item::Use(u) = item {
+                rw.import(u);
+            }
+        }
+        for item in &f.items {
+            match item {
+                Item::Test(t) => {
+                    test_imports.entry(t.name.name.clone()).or_default().extend(
+                        t.items.iter().filter_map(|item| match item {
+                            TestItem::Use(u) => Some(u.clone()),
+                            _ => None,
+                        }),
+                    );
+                    let local_imports = rw.imports.clone();
+                    for item in &t.items {
+                        if let TestItem::Use(u) = item {
+                            rw.import(u);
+                        }
+                    }
+                    for item in &t.items {
+                        if let TestItem::Let(l) = item {
+                            test_types
+                                .entry(t.name.name.clone())
+                                .or_default()
+                                .insert(l.name.name.clone(), rw.named_type(l.ty.as_ref()));
+                        }
+                    }
+                    rw.imports = local_imports;
+                    let bindings = test_bindings.entry(t.name.name.clone()).or_default();
+                    bindings.extend(t.params.iter().map(|p| p.name.name.clone()));
+                    bindings.extend(t.items.iter().filter_map(|item| match item {
+                        TestItem::Let(l) => Some(l.name.name.clone()),
+                        _ => None,
+                    }));
+                    if let Some(tb) = &t.for_testbench {
+                        if let Some(id) = rw.resolve(&tb.name) {
+                            bindings
+                                .extend(registry.members.get(&id).into_iter().flatten().cloned());
+                        }
+                    }
+                }
+                Item::Extend(e) => {
+                    let target = e
+                        .target
+                        .segments
+                        .iter()
+                        .map(|i| i.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(".");
+                    match &e.body {
+                        ExtendBody::Component(items) => {
+                            if let Some(id) = rw.resolve(&target) {
+                                extra_members.entry(id).or_default().extend(
+                                    items.iter().filter_map(|item| match item {
+                                        ComponentItem::Field(f) => Some(f.name.name.clone()),
+                                        ComponentItem::Hookable(m) => Some(m.name.name.clone()),
+                                        _ => None,
+                                    }),
+                                );
+                            }
+                        }
+                        ExtendBody::Test(items) => {
+                            test_imports.entry(target.clone()).or_default().extend(
+                                items.iter().filter_map(|item| match item {
+                                    TestItem::Use(u) => Some(u.clone()),
+                                    _ => None,
+                                }),
+                            );
+                            test_bindings.entry(target).or_default().extend(
+                                items.iter().filter_map(|item| match item {
+                                    TestItem::Let(l) => Some(l.name.name.clone()),
+                                    _ => None,
+                                }),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    registry.test_bindings = test_bindings;
+    registry.test_imports = test_imports;
+    registry.test_types = test_types;
+    for (id, names) in extra_members {
+        registry.members.entry(id).or_default().extend(names);
+    }
     for f in files {
         let mut items = Vec::new();
         let mut sources = Vec::new();
@@ -997,7 +1354,7 @@ pub fn normalize(files: &mut [SourceFile]) -> Result<(), NamespaceError> {
             let mut rw = Rewrite {
                 registry: &registry,
                 package: String::new(),
-                scopes: vec![HashSet::new()],
+                scopes: vec![HashMap::new()],
                 imports: imports.clone(),
                 source,
                 error: None,
