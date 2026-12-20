@@ -20,6 +20,7 @@ use crate::codegen::randomize::{
     TBIR_RANDOMIZE_TSEQ_SCOPE_SENTINEL,
 };
 use crate::codegen::render_support::{c_ident, cpp_sint_for_width, cpp_uint_for_width};
+use crate::codegen::solver_preferences::solver_bv_value_call;
 use crate::codegen::source_transform::*;
 use crate::lexer::Span;
 use std::fmt::Write;
@@ -611,14 +612,6 @@ fn signed_domain_bound_exprs(width: u32) -> (String, String) {
             AutoCoverageValue::from_words(String::new(), signed_min_words(width)).c_expr,
             AutoCoverageValue::from_words(String::new(), signed_max_words(width)).c_expr,
         )
-    }
-}
-
-fn solver_bv_value_call(value: &str, signed: bool, value_width: u32, solver_width: u32) -> String {
-    if signed {
-        format!("harc_z3_bv_signed_value(_ctx, {value}, {value_width}, {solver_width})")
-    } else {
-        format!("harc_z3_bv_value(_ctx, {value}, {solver_width})")
     }
 }
 
@@ -4802,39 +4795,22 @@ impl TbirRandomizeEmitter {
             )
             .ok();
         }
-        self.pad(depth + 1);
-        writeln!(
-            self.out,
-            "_s.push();   // seeded candidate preferences (free fields only)"
-        )
-        .ok();
-        self.pad(depth + 1);
-        writeln!(self.out, "z3::expr_vector _harc_preferences(_ctx);").ok();
-        for f in &free_fields {
-            let c_name = c_ident(&f.name);
-            self.pad(depth + 1);
-            let pref_expr = format!("_pref_{cache_tag}_{c_name}");
-            writeln!(
-                self.out,
-                "_harc_preferences.push_back(_z_{} == {});",
-                c_name,
-                solver_bv_value_call(&pref_expr, f.signed, f.width, solver_width)
-            )
-            .ok();
-        }
-        // Explicit solve-order hints override default round-robin scheduling.
-        let rotation = if solve_order_directives.is_empty() {
-            "_harc_rt_iteration"
-        } else {
-            "0"
-        };
-        self.pad(depth + 1);
-        writeln!(self.out, "bool _harc_preferences_rejected = harc_z3_incremental_preferences(_s, _harc_preferences, {rotation});").ok();
-        if !auto_goals.is_empty() {
-            let cov_state = self.auto_cov_state_ref(&cache_tag);
-            self.pad(depth + 1);
-            writeln!(self.out, "if (_harc_preferences_rejected) harc_rt::random::harc_auto_cov_defer_selected(_auto_cov_plan_{cache_tag}, {cov_state}, _auto_cov_selection_{cache_tag});").ok();
-        }
+        let coverage_state = (!auto_goals.is_empty()).then(|| self.auto_cov_state_ref(&cache_tag));
+        crate::codegen::solver_preferences::emit_preference_setup(
+            &mut self.out,
+            depth + 1,
+            free_fields.iter().map(|f| {
+                crate::codegen::solver_preferences::PreferenceField {
+                    name: &f.name,
+                    signed: f.signed,
+                    width: f.width,
+                }
+            }),
+            &cache_tag,
+            solver_width,
+            !solve_order_directives.is_empty(),
+            coverage_state.as_deref(),
+        );
         self.pad(depth + 1);
         writeln!(self.out, "auto _r = _s.check();").ok();
         self.pad(depth + 1);

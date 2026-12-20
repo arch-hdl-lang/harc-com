@@ -101,6 +101,7 @@ pub use crate::codegen::runtime_support::{
     common_runtime_abi_fingerprint, COSIM_RT_HEADER, LOG_RT_HEADER, QUEUE_RT_HEADER,
     RANDOM_RT_HEADER, RUNTIME_HEADERS, THREAD_RT_HEADER, TRACE_RT_HEADER, Z3_RT_HEADER,
 };
+use crate::codegen::solver_preferences::solver_bv_value_call;
 use crate::codegen::source_transform::{
     and_join, collect_record_keeps, collect_temporal_occurrences, const_usize_expr,
     expr_source_str, fixed_vec_type_args, is_concurrent_assertion, is_list_type,
@@ -3863,14 +3864,6 @@ fn signed_domain_bound_exprs(width: u32) -> (String, String) {
             AutoCoverageValue::from_words(String::new(), signed_min_words(width)).c_expr,
             AutoCoverageValue::from_words(String::new(), signed_max_words(width)).c_expr,
         )
-    }
-}
-
-fn solver_bv_value_call(value: &str, signed: bool, value_width: u32, solver_width: u32) -> String {
-    if signed {
-        format!("harc_z3_bv_signed_value(_ctx, {value}, {value_width}, {solver_width})")
-    } else {
-        format!("harc_z3_bv_value(_ctx, {value}, {solver_width})")
     }
 }
 
