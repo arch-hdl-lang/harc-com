@@ -3,6 +3,8 @@
 #pragma once
 
 #include <cctype>
+#include <memory>
+#include <new>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -473,12 +475,28 @@ struct HarcLogContext {
     }
 };
 
+inline bool& harc_log_failed() {
+    static bool failed = false;
+    return failed;
+}
+
+inline void harc_log_failure(const char* reason) {
+    harc_log_failed() = true;
+    std::fprintf(stderr, "harc: log failure: %s\n", reason);
+}
+
+inline bool harc_log_immediate_flush() {
+    return harc_rt_log_immediate_flush();
+}
+
+
 inline int harc_finish_sim_run(
     HarcLogContext& log,
     harc_rt::trace::HarcTraceWriter& trace,
     uint64_t cycle,
     int errors) {
     log.close_all();
+    if (harc_log_failed() && errors == 0) errors = 1;
     harc_rt::trace::harc_finish_trace(trace, cycle, errors);
     if (trace.open_failed && errors == 0) errors = 1;
     return harc_report_test_result(errors);
@@ -487,10 +505,10 @@ inline int harc_finish_sim_run(
 // Verbosity (spec §7.7). Levels rank LOW < MEDIUM < HIGH < DEBUG < FULL.
 // A message prints when its verbosity is at or below its threshold. The
 // verbosity is the call's `verbosity=` when given, else the severity's
-// default (warn/info MEDIUM, debug HIGH). The threshold is the
+// default (info MEDIUM, debug HIGH). The threshold is the
 // `--verbosity-of ID=LEVEL` entry matching the call's `id=` exactly
 // (`HARC_VERBOSITY_OF`, comma-separated), else `--verbosity`
-// (`HARC_VERBOSITY`), else MEDIUM. error and fatal (and any other tag, e.g.
+// (`HARC_VERBOSITY`), else MEDIUM. warn, error and fatal (and any other tag, e.g.
 // assertion FAIL lines) always print.
 enum HarcVerbosity : int { HARC_V_LOW = 0, HARC_V_MEDIUM, HARC_V_HIGH, HARC_V_DEBUG, HARC_V_FULL };
 
@@ -585,7 +603,7 @@ inline bool harc_log_enabled(const char* sev) {
     int level;
     if (std::strcmp(sev, "DEBUG") == 0) {
         level = HARC_V_HIGH;
-    } else if (std::strcmp(sev, "INFO") == 0 || std::strcmp(sev, "WARN") == 0) {
+    } else if (std::strcmp(sev, "INFO") == 0) {
         level = HARC_V_MEDIUM;
     } else {
         return true;
@@ -605,6 +623,9 @@ inline void harc_log_stdout_line(uint64_t cycle, const char* sev, const char* ms
     std::printf("[cycle:%llu %s] ", static_cast<unsigned long long>(cycle), sev ? sev : "");
     std::printf("%s", msg ? msg : "");
     std::printf("\n");
+    if (harc_log_immediate_flush() || (sev &&
+        (std::strcmp(sev, "ERROR") == 0 || std::strcmp(sev, "FATAL") == 0 ||
+         std::strcmp(sev, "FAIL") == 0))) std::fflush(stdout);
 }
 
 inline void harc_log_file_line(FILE* f, uint64_t cycle, const char* sev, const char* msg) {
@@ -612,7 +633,9 @@ inline void harc_log_file_line(FILE* f, uint64_t cycle, const char* sev, const c
     std::fprintf(f, "[cycle:%llu %s] ", static_cast<unsigned long long>(cycle), sev ? sev : "");
     std::fprintf(f, "%s", msg ? msg : "");
     std::fprintf(f, "\n");
-    std::fflush(f);
+    if (harc_log_immediate_flush() || (sev &&
+        (std::strcmp(sev, "ERROR") == 0 || std::strcmp(sev, "FATAL") == 0 ||
+         std::strcmp(sev, "FAIL") == 0))) std::fflush(f);
 }
 
 inline void harc_log_line(
@@ -621,15 +644,14 @@ inline void harc_log_line(
     uint64_t cycle,
     const char* sev,
     const char* msg) {
-    // Below-threshold messages are not printed, but the semantic trace
-    // keeps every log event so trace diffs do not depend on verbosity.
-    if (harc_log_enabled(sev)) {
-        harc_log_stdout_line(cycle, sev, msg);
-        harc_log_file_line(sim_log, cycle, sev, msg);
-    }
+    if (!harc_log_enabled(sev)) return;
+    harc_log_stdout_line(cycle, sev, msg);
+    harc_log_file_line(sim_log, cycle, sev, msg);
     if (trace) trace->log(cycle, sev, msg ? msg : "");
 }
 
+// Format once on the stack for common messages. Retry with a fresh va_list
+// and exactly sized storage when the result does not fit.
 inline void harc_log_vline(
     FILE* sim_log,
     harc_rt::trace::HarcTraceWriter* trace,
@@ -637,12 +659,33 @@ inline void harc_log_vline(
     const char* sev,
     const char* fmt,
     va_list ap) {
-    char msg[4096];
-    va_list msg_ap;
-    va_copy(msg_ap, ap);
-    std::vsnprintf(msg, sizeof(msg), fmt ? fmt : "", msg_ap);
-    va_end(msg_ap);
-    harc_log_line(sim_log, trace, cycle, sev, msg);
+    if (!harc_log_enabled(sev)) return;
+    char local[4096];
+    va_list copy;
+    va_copy(copy, ap);
+    int size = std::vsnprintf(local, sizeof(local), fmt ? fmt : "", copy);
+    va_end(copy);
+    if (size < 0) {
+        harc_log_failure("formatting failed");
+        return;
+    }
+    if (static_cast<size_t>(size) < sizeof(local)) {
+        harc_log_line(sim_log, trace, cycle, sev, local);
+        return;
+    }
+    std::unique_ptr<char[]> msg(new (std::nothrow) char[static_cast<size_t>(size) + 1]);
+    if (!msg) {
+        harc_log_failure("allocation failed");
+        return;
+    }
+    va_copy(copy, ap);
+    int written = std::vsnprintf(msg.get(), static_cast<size_t>(size) + 1, fmt ? fmt : "", copy);
+    va_end(copy);
+    if (written != size) {
+        harc_log_failure("formatting failed on retry");
+        return;
+    }
+    harc_log_line(sim_log, trace, cycle, sev, msg.get());
 }
 
 inline void harc_log_file_only_line(FILE* f, uint64_t cycle, const char* sev, const char* msg) {
@@ -657,22 +700,7 @@ inline void harc_log_file_only_vline(
     const char* sev,
     const char* fmt,
     va_list ap) {
-    if (!harc_log_enabled(sev)) return;
-    std::printf("[cycle:%llu %s] ", static_cast<unsigned long long>(cycle), sev ? sev : "");
-    va_list stdout_ap;
-    va_copy(stdout_ap, ap);
-    std::vprintf(fmt ? fmt : "", stdout_ap);
-    va_end(stdout_ap);
-    std::printf("\n");
-
-    if (!f) return;
-    std::fprintf(f, "[cycle:%llu %s] ", static_cast<unsigned long long>(cycle), sev ? sev : "");
-    va_list file_ap;
-    va_copy(file_ap, ap);
-    std::vfprintf(f, fmt ? fmt : "", file_ap);
-    va_end(file_ap);
-    std::fprintf(f, "\n");
-    std::fflush(f);
+    harc_log_vline(f, nullptr, cycle, sev, fmt, ap);
 }
 
 } // namespace log

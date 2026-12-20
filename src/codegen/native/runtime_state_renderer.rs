@@ -65,8 +65,14 @@ impl Emitter {
         // unspecified evaluation order of C++ function arguments.
         self.pad(depth);
         writeln!(self.out, "{{").ok();
-        self.emit_interp_capture_temps(&caps, depth + 1);
-        self.pad(depth + 1);
+        if matches!(sev.as_str(), "DEBUG" | "INFO") {
+            self.pad(depth + 1);
+            writeln!(self.out, "if (harc_rt::log::harc_log_enabled(\"{sev}\")) {{").ok();
+        }
+        let guarded = matches!(sev.as_str(), "DEBUG" | "INFO");
+        let call_depth = depth + 1 + usize::from(guarded);
+        self.emit_interp_capture_temps(&caps, call_depth);
+        self.pad(call_depth);
         match file_path {
             Some(p) => {
                 write!(
@@ -86,6 +92,10 @@ impl Emitter {
             self.emit_interp_temp_arg(c, index);
         }
         writeln!(self.out, ");").ok();
+        if guarded {
+            self.pad(depth + 1);
+            writeln!(self.out, "}}").ok();
+        }
 
         // Spec §7.7 test-result semantics:
         //   `log(error, ...)` increments the failure counter; the test

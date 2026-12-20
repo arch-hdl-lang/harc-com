@@ -13451,3 +13451,30 @@ end test EmptyPrefix"#,
     );
     assert_eq!(output.artifact_plan.manifest_filename(), "artifacts.json");
 }
+
+#[test]
+fn disabled_reports_guard_argument_expressions() {
+    let src = r#"
+test T
+    let dut : Top
+    run
+        let value : uint<32> = 7
+        log(debug, "debug ${value}")
+        log(info, "info ${value}", verbosity=FULL)
+        log(warn, "warning")
+    end run
+end test T
+"#;
+    let parsed = parse_source(src).expect("parse");
+    let merged = merge::merge_for_sim(vec![parsed], None).expect("merge");
+    let prog = harc::ir::lower::lower_program(&merged).expect("lower");
+    let cpp = tbir::emit(&prog, &merged, &cpp_tb::EmitOpts::default()).expect("emit");
+    for sev in ["DEBUG", "INFO"] {
+        let guard = format!("if (harc_rt::log::harc_log_enabled(\"{sev}\")) {{");
+        let call = format!("sim_log_line(\"{sev}\",");
+        let start = cpp.find(&guard).expect("guard");
+        let body = &cpp[start..];
+        assert!(body.find(&call).unwrap() < body.find('}').unwrap(), "{body}");
+    }
+    assert!(!cpp.contains("harc_log_enabled(\"WARN\")"));
+}

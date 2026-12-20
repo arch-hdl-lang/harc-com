@@ -360,7 +360,9 @@ int run_TransactionBasicTest(int argc, char** argv) {
                         sim_log_line("FAIL", "cmd[%lld]: count_out=%lld, expected %lld", harc_rt::harc_printf_ll(i), harc_rt::harc_printf_ll(got), harc_rt::harc_printf_ll(cmd.expect));
                         ctx.errors++;
                     }
-                    sim_log_line("INFO", "cmd[%lld] ticks=%lld tag=%lld -> count_out=%lld", harc_rt::harc_printf_ll(i), harc_rt::harc_printf_ll(cmd.ticks), harc_rt::harc_printf_ll(cmd.tag), harc_rt::harc_printf_ll(got));
+                    if (harc_rt::log::harc_log_enabled("INFO")) {
+                        sim_log_line("INFO", "cmd[%lld] ticks=%lld tag=%lld -> count_out=%lld", harc_rt::harc_printf_ll(i), harc_rt::harc_printf_ll(cmd.ticks), harc_rt::harc_printf_ll(cmd.tag), harc_rt::harc_printf_ll(got));
+                    }
                     __bb = 4;
                     break;
                 }
@@ -383,7 +385,9 @@ int run_TransactionBasicTest(int argc, char** argv) {
                         sim_log_line("FAIL", "hold: count_out=%lld, expected %lld", harc_rt::harc_printf_ll(harc_rt::harc_read(dut->count_out)), harc_rt::harc_printf_ll(final_cmd.expect));
                         ctx.errors++;
                     }
-                    sim_log_line("INFO", "PASS: 3 commands, total=%lld", harc_rt::harc_printf_ll(final_cmd.expect));
+                    if (harc_rt::log::harc_log_enabled("INFO")) {
+                        sim_log_line("INFO", "PASS: 3 commands, total=%lld", harc_rt::harc_printf_ll(final_cmd.expect));
+                    }
                     __done = true;
                     break;
                 }

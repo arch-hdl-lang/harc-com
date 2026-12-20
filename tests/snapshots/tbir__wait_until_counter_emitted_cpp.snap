@@ -229,7 +229,9 @@ int run_WaitUntilCounterTest(int argc, char** argv) {
                     }
                     harc_rt::harc_assign(dut->rst, 0);
                     harc_rt::harc_assign(dut->en, 1);
-                    sim_log_line("INFO", "released reset, counting toward 8");
+                    if (harc_rt::log::harc_log_enabled("INFO")) {
+                        sim_log_line("INFO", "released reset, counting toward 8");
+                    }
                     __t0 = 100;
                     int64_t _wu_budget = (int64_t)(harc_rt::harc_u64_shift_count((uint64_t)(__t0), 4294967295ULL));
                     bool _wu_satisfied = co_await harc_rt::wait_until_timeout(_slot, [&]{ return (harc_rt::harc_read(dut->count_out) == 8); }, (uint32_t)_wu_budget);
@@ -241,7 +243,9 @@ int run_WaitUntilCounterTest(int argc, char** argv) {
                         sim_log_line("FAIL", "after wait: count_out=%lld, expected 8", harc_rt::harc_printf_ll(harc_rt::harc_read(dut->count_out)));
                         ctx.errors++;
                     }
-                    sim_log_line("INFO", "PASS: count reached 8 (count_out=%lld)", harc_rt::harc_printf_ll(harc_rt::harc_read(dut->count_out)));
+                    if (harc_rt::log::harc_log_enabled("INFO")) {
+                        sim_log_line("INFO", "PASS: count reached 8 (count_out=%lld)", harc_rt::harc_printf_ll(harc_rt::harc_read(dut->count_out)));
+                    }
                     __t1 = 100;
                     int64_t _wu_budget = (int64_t)(harc_rt::harc_u64_shift_count((uint64_t)(__t1), 4294967295ULL));
                     bool _wu_satisfied = co_await harc_rt::wait_until_timeout(_slot, [&]{ return ((harc_rt::harc_read(dut->count_out) >= 12)) && ((harc_rt::harc_read(dut->en) == 1)); }, (uint32_t)_wu_budget);
@@ -261,7 +265,9 @@ int run_WaitUntilCounterTest(int argc, char** argv) {
                         sim_log_line("FAIL", "after all-of wait: count_out=%lld, expected >= 12", harc_rt::harc_printf_ll(harc_rt::harc_read(dut->count_out)));
                         ctx.errors++;
                     }
-                    sim_log_line("INFO", "PASS: all-of wait quiesced at count_out=%lld", harc_rt::harc_printf_ll(harc_rt::harc_read(dut->count_out)));
+                    if (harc_rt::log::harc_log_enabled("INFO")) {
+                        sim_log_line("INFO", "PASS: all-of wait quiesced at count_out=%lld", harc_rt::harc_printf_ll(harc_rt::harc_read(dut->count_out)));
+                    }
                     __done = true;
                     break;
                 }

@@ -411,7 +411,9 @@ int run_RomLutTest(int argc, char** argv) {
                         sim_log_line("FAIL", "addr 7: got 0x%02llx", harc_rt::harc_printf_ll(harc_rt::harc_read(dut->rd_data)));
                         ctx.errors++;
                     }
-                    sim_log_line("INFO", "PASS: 8 ROM entries match the inline-init pattern");
+                    if (harc_rt::log::harc_log_enabled("INFO")) {
+                        sim_log_line("INFO", "PASS: 8 ROM entries match the inline-init pattern");
+                    }
                     __done = true;
                     break;
                 }

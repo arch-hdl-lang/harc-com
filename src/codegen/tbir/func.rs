@@ -8548,7 +8548,14 @@ fn emit_log_call(
     args: &FmtArgs,
     depth: usize,
 ) -> Result<(), EmitError> {
-    let pad = INDENT.repeat(depth);
+    let outer_pad = INDENT.repeat(depth);
+    // Keep argument expressions inside the guard: disabled reports must not
+    // evaluate their formatting arguments or open a named sink.
+    let guarded = matches!(sev, "DEBUG" | "INFO");
+    if guarded {
+        writeln!(out, "{outer_pad}if (harc_rt::log::harc_log_enabled(\"{sev}\")) {{").ok();
+    }
+    let pad = INDENT.repeat(depth + usize::from(guarded));
     let (fmt, rendered_args) = fmt_args_cpp(cx, args)?;
     match file {
         Some(p) => {
@@ -8573,6 +8580,9 @@ fn emit_log_call(
         write!(out, ", {rendered}").ok();
     }
     writeln!(out, ");").ok();
+    if guarded {
+        writeln!(out, "{outer_pad}}}").ok();
+    }
     Ok(())
 }
 

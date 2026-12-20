@@ -298,7 +298,9 @@ int run_BusArbiterTest(int argc, char** argv) {
                         sim_log_line("FAIL", "single req0: got grant_requester=%lld", harc_rt::harc_printf_ll(harc_rt::harc_read(dut->grant_requester)));
                         ctx.errors++;
                     }
-                    sim_log_line("INFO", "PASS: single requester 0 granted");
+                    if (harc_rt::log::harc_log_enabled("INFO")) {
+                        sim_log_line("INFO", "PASS: single requester 0 granted");
+                    }
                     harc_rt::harc_assign(dut->request_valid, 4);
                     co_await harc_rt::wait_cycles(_slot, (uint32_t)(1));
                     __bb = 3;
@@ -313,7 +315,9 @@ int run_BusArbiterTest(int argc, char** argv) {
                         sim_log_line("FAIL", "single req2: got grant_requester=%lld", harc_rt::harc_printf_ll(harc_rt::harc_read(dut->grant_requester)));
                         ctx.errors++;
                     }
-                    sim_log_line("INFO", "PASS: single requester 2 granted");
+                    if (harc_rt::log::harc_log_enabled("INFO")) {
+                        sim_log_line("INFO", "PASS: single requester 2 granted");
+                    }
                     harc_rt::harc_assign(dut->request_valid, 0);
                     co_await harc_rt::wait_cycles(_slot, (uint32_t)(1));
                     __bb = 4;
@@ -324,7 +328,9 @@ int run_BusArbiterTest(int argc, char** argv) {
                         sim_log_line("FAIL", "no request: grant_valid should be 0");
                         ctx.errors++;
                     }
-                    sim_log_line("INFO", "PASS: no grant when no request");
+                    if (harc_rt::log::harc_log_enabled("INFO")) {
+                        sim_log_line("INFO", "PASS: no grant when no request");
+                    }
                     __done = true;
                     break;
                 }

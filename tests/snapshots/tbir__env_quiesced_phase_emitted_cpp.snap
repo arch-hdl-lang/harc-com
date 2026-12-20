@@ -428,7 +428,9 @@ int run_EnvQuiescedPhaseTest(int argc, char** argv) {
                         sim_log_line("FAIL", "expected 3 pops, got %lld", harc_rt::harc_printf_ll(top.sb.popped));
                         ctx.errors++;
                     }
-                    sim_log_line("INFO", "PASS: environment drain/check phases completed");
+                    if (harc_rt::log::harc_log_enabled("INFO")) {
+                        sim_log_line("INFO", "PASS: environment drain/check phases completed");
+                    }
                     __done = true;
                     break;
                 }

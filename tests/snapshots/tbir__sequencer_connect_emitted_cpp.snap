@@ -307,7 +307,9 @@ int run_SequencerConnectTest(int argc, char** argv) {
                         sim_log_line("FAIL", "sequencer item sum=%lld, expected 10", harc_rt::harc_printf_ll(env.sb.sum));
                         ctx.errors++;
                     }
-                    sim_log_line("INFO", "PASS: sequencer dispatch stream connected to scoreboard sink");
+                    if (harc_rt::log::harc_log_enabled("INFO")) {
+                        sim_log_line("INFO", "PASS: sequencer dispatch stream connected to scoreboard sink");
+                    }
                     __done = true;
                     break;
                 }

@@ -234,7 +234,9 @@ int run_TlmMethodBlockingForkBusTest(int argc, char** argv) {
                         sim_log_line("FAIL", "forked blocking read got 0x%08llx, expected 0x00000105", harc_rt::harc_printf_ll(forked));
                         ctx.errors++;
                     }
-                    sim_log_line("INFO", "PASS: blocking fork bus tlm_method read");
+                    if (harc_rt::log::harc_log_enabled("INFO")) {
+                        sim_log_line("INFO", "PASS: blocking fork bus tlm_method read");
+                    }
                     __done = true;
                     break;
                 }
