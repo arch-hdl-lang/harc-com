@@ -4014,7 +4014,7 @@ end test KeepTest"#,
     let cpp = cpp_tb::emit(&parsed).expect("emit");
     // Z3 block emitted even though there's no `with`.
     assert!(
-        cpp.contains("HarcZ3ContextLease _harc_ctx_lease(") && cpp.contains("z3::solver _s(_ctx);"),
+        cpp.contains("HarcZ3ContextLease _harc_ctx_lease(") && cpp.contains("auto& _s = _harc_ctx_lease.solver();"),
         "bare randomize on a keep-bearing txn should still emit the Z3 block; got:\n{cpp}"
     );
     // The keep constraints are added to the solver — len in [1..16]
@@ -4774,7 +4774,7 @@ end test UniqueTest"#,
     .unwrap();
     let cpp = cpp_tb::emit(&parsed).expect("emit");
     assert!(
-        cpp.contains("z3::solver _s(_ctx);")
+        cpp.contains("auto& _s = _harc_ctx_lease.solver();")
             && cpp.contains(
                 "for (auto _v : harc_rt::random::harc_unique_values(ctx.rng.unique.get<uint64_t>("
             )
@@ -4869,7 +4869,7 @@ test BareUniqueTest
     end run
 end test BareUniqueTest"#;
     let cpp = v1_cpp(src);
-    assert!(cpp.contains("z3::solver _s(_ctx);"), "{cpp}");
+    assert!(cpp.contains("auto& _s = _harc_ctx_lease.solver();"), "{cpp}");
     assert!(!cpp.contains("harc_unique_values("), "{cpp}");
     assert!(!cpp.contains("harc_unique_clear("), "{cpp}");
     assert!(!cpp.contains("harc_unique_remember("), "{cpp}");
@@ -13284,34 +13284,34 @@ end test StableB"#,
     let expected = vec![
         (
             "stable__suite_api.hpp".to_string(),
-            "f84387424d0e632c".to_string(),
+            "58b82dd6f77af40d".to_string(),
         ),
         (
             "stable__runtime.cpp".to_string(),
-            "c2b185a47cfaeba5".to_string(),
+            "9e81c8505370162e".to_string(),
         ),
         (
             "stable__test_StableA.cpp".to_string(),
-            "91c86ddd2c08adef".to_string(),
+            "6c3a4cfcc8a81d2b".to_string(),
         ),
         (
             "stable__test_StableB.cpp".to_string(),
-            "7b84eaf055fc4d41".to_string(),
+            "cb2aa34ec32a1fb1".to_string(),
         ),
         (
             "stable__registry.cpp".to_string(),
-            "fba90e444d655748".to_string(),
+            "d4b4fad4f1491208".to_string(),
         ),
     ];
     assert_eq!(actual, expected);
-    assert_eq!(output.interface_abi, "fbae359563a585ec");
+    assert_eq!(output.interface_abi, "15f4ec87586518e2");
     assert_eq!(output.build_profile, "f11cada50936fa42");
     assert_eq!(
         output
             .artifact_plan
             .render_manifest(&output.interface_abi, &output.build_profile)
             .expect("render stable manifest"),
-        "{\"schema_version\":1,\"interface_abi\":\"fbae359563a585ec\",\"build_profile\":\"f11cada50936fa42\",\"tests\":[\"StableA\",\"StableB\"],\"artifacts\":[\"stable__suite_api.hpp\",\"stable__runtime.cpp\",\"stable__test_StableA.cpp\",\"stable__test_StableB.cpp\",\"stable__registry.cpp\",\"harc_thread_rt.h\",\"harc_random_rt.h\",\"harc_queue_rt.h\",\"harc_trace_rt.h\",\"harc_log_rt.h\",\"harc_z3_rt.h\"]}\n"
+        "{\"schema_version\":1,\"interface_abi\":\"15f4ec87586518e2\",\"build_profile\":\"f11cada50936fa42\",\"tests\":[\"StableA\",\"StableB\"],\"artifacts\":[\"stable__suite_api.hpp\",\"stable__runtime.cpp\",\"stable__test_StableA.cpp\",\"stable__test_StableB.cpp\",\"stable__registry.cpp\",\"harc_thread_rt.h\",\"harc_random_rt.h\",\"harc_queue_rt.h\",\"harc_trace_rt.h\",\"harc_log_rt.h\",\"harc_z3_rt.h\"]}\n"
     );
 }
 
@@ -13504,4 +13504,18 @@ end test T
     assert!(cpp.contains("uint64_t cycle_count = 0;"));
     assert!(cpp.contains("HarcLogAttrScope _harc_log_attrs(0, \"DRV\")"));
     assert!(cpp.contains("if (harc_rt::log::harc_log_enabled(\"DEBUG\"))"));
+}
+
+#[test]
+fn persistent_solver_keeps_static_base_outside_dynamic_scope() {
+    let parsed = parse_source(include_str!("../benchmarks/solver_context_reuse/benchmark.harc"))
+        .expect("parse constrained benchmark");
+    let program = harc::ir::lower::lower_program(&parsed).expect("lower");
+    let cpp = tbir::emit(&program, &parsed, &cpp_tb::EmitOpts::default()).expect("emit");
+    let static_keep = cpp.find("_s.add(_z_a + _z_b ==").expect("static keep");
+    let call_scope = cpp.find("HarcZ3SolverCall _harc_solver_call(").expect("call scope");
+    let captured_bound = cpp.find("_ctx.bv_val((uint64_t)(limit)").expect("captured bound");
+    assert!(static_keep < call_scope && call_scope < captured_bound, "{cpp}");
+    assert_eq!(cpp[..call_scope].matches("if (_harc_ctx_lease.initializing())").count(), 3);
+    assert_eq!(cpp.matches("HarcZ3SolverCall _harc_solver_call(").count(), 1);
 }

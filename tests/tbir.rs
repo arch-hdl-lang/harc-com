@@ -3227,7 +3227,7 @@ end test RandTest
     // TBIR emits the typed Z3 solve block with all mutable state owned by the
     // selected run context.
     let cpp = tbir::emit(&prog, &merged, &cpp_tb::EmitOpts::default()).expect("emits");
-    assert!(cpp.contains("z3::solver"), "Z3 solve block emitted");
+    assert!(cpp.contains("auto& _s = _harc_ctx_lease.solver();"), "Z3 solve block emitted");
     assert!(
         cpp.contains("#include \"harc_z3_rt.h\""),
         "z3 runtime header included"
@@ -16370,7 +16370,7 @@ fn the_record_field_arms_split_on_measured_v1_behaviour() {
     )
     .expect("component-only struct keep emits");
     assert!(component_cpp.contains("#include \"harc_z3_rt.h\""));
-    assert!(component_cpp.contains("z3::solver _s(_ctx);"));
+    assert!(component_cpp.contains("auto& _s = _harc_ctx_lease.solver();"));
 
     // Custom phases are separate TestItem bodies, not Scope run/check
     // blocks. They participate in the same source-level solver include
@@ -16385,7 +16385,7 @@ fn the_record_field_arms_split_on_measured_v1_behaviour() {
     )
     .expect("phase-only struct keep emits");
     assert!(phase_cpp.contains("#include \"harc_z3_rt.h\""));
-    assert!(phase_cpp.contains("z3::solver _s(_ctx);"));
+    assert!(phase_cpp.contains("auto& _s = _harc_ctx_lease.solver();"));
 
     // Both `default` shapes make v1 emit an initializer g++ rejects.
     for (decls, needle) in [
