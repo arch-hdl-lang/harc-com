@@ -2580,7 +2580,7 @@ fn emit_local_qualified_clock_wait(
 ) {
     writeln!(
         out,
-        "{pad}{{ if (_harc_actor_tick_due) {{ _harc_advance_actors(); _harc_actor_tick_due = false; }} uint64_t _remaining = (uint64_t)({cycles}); while (_remaining > 0 && !_fatal) {{"
+        "{pad}{{ if (_harc_actor_tick_due) {{ _harc_advance_actors(); harc_rt::cancellation_point(); _harc_actor_tick_due = false; }} uint64_t _remaining = (uint64_t)({cycles}); while (_remaining > 0 && !_fatal) {{"
     )
     .ok();
     writeln!(out, "{pad}{INDENT}uint64_t _before_rising = clocks_[{clock_index}].rising_count;").ok();
@@ -2596,7 +2596,7 @@ fn emit_local_qualified_clock_wait(
     writeln!(out, "{pad}{INDENT}if (_advanced > 0) _remaining = _advanced >= _remaining ? 0 : _remaining - _advanced;").ok();
     writeln!(
         out,
-        "{pad}{INDENT}if (cycle_count != _before_cycle) _harc_advance_actors();"
+        "{pad}{INDENT}if (cycle_count != _before_cycle) _harc_advance_actors(); harc_rt::cancellation_point();"
     )
     .ok();
     let abort = if abort_on_fatal {
@@ -2604,7 +2604,7 @@ fn emit_local_qualified_clock_wait(
     } else {
         ""
     };
-    writeln!(out, "{pad}}} for (auto& _c : _checkers) _c();{abort} }}").ok();
+    writeln!(out, "{pad}}} for (auto& _c : _checkers) {{ _c(); harc_rt::cancellation_point(); }}{abort} }}").ok();
 }
 
 fn event_payload_ir_type(payload: crate::ir::EventPayload) -> IrType {

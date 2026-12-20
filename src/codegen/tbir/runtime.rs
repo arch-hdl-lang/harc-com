@@ -92,18 +92,18 @@ pub(super) fn test_hook_belongs_to_test(
 }
 
 fn post_eval_service_body(services: &str, dut: &str) -> String {
-    format!("for (auto& _svc : {services}) _svc(); if (!{services}.empty()) {dut}->eval();")
+    format!("for (auto& _svc : {services}) {{ _svc(); harc_rt::cancellation_point(); }} if (!{services}.empty()) {dut}->eval();")
 }
 
 pub(super) fn post_eval_services(out: &mut String, depth: usize, services: &str, dut: &str) {
     let pad = INDENT.repeat(depth);
-    writeln!(out, "{pad}for (auto& _svc : {services}) _svc();").ok();
+    writeln!(out, "{pad}for (auto& _svc : {services}) {{ _svc(); harc_rt::cancellation_point(); }}").ok();
     writeln!(out, "{pad}if (!{services}.empty()) {dut}->eval();").ok();
 }
 
 pub(super) fn checker_callbacks(out: &mut String, depth: usize, checkers: &str) {
     let pad = INDENT.repeat(depth);
-    writeln!(out, "{pad}for (auto& _c : {checkers}) _c();").ok();
+    writeln!(out, "{pad}for (auto& _c : {checkers}) {{ _c(); harc_rt::cancellation_point(); }}").ok();
 }
 
 pub(super) fn automatic_coverage_reports(out: &mut String, depth: usize, reports: &str) {
@@ -1820,7 +1820,7 @@ pub(super) fn context_struct(
 #endif
     unsigned __int128 _trace_time = 0;
     int errors = 0;
-    bool _fatal = false;
+    harc_rt::FatalFlag _fatal = false;
     uint64_t cycle_count = 0;
     harc_rt::trace::HarcTraceWriter trace;
     harc_rt::log::HarcLogContext log_ctx;
@@ -1897,6 +1897,7 @@ pub(super) fn run_prologue(out: &mut String, test_name: &str, dut_type: &str, co
     auto& _trace_time = ctx._trace_time;
     auto& errors = ctx.errors;
     auto& _fatal = ctx._fatal;
+    harc_rt::FatalScope _fatal_scope(_fatal);
     auto& cycle_count = ctx.cycle_count;
     auto& trace = ctx.trace;
     auto& log_ctx = ctx.log_ctx;
@@ -1956,6 +1957,7 @@ pub(super) fn clocked_scheduler(out: &mut String, clocks: &[ClockSpec]) {
     writeln!(out).ok();
     out.push_str(
         r#"    auto eval_clocks_until = [&](unsigned __int128 t_ps) {
+        _fatal.check();
         // Complete the current edge (including post-eval services), then
         // stop before any later edge once a service raises fatal.
         while (now_ps < t_ps && !_fatal) {
@@ -2009,6 +2011,7 @@ pub(super) fn clocked_scheduler(out: &mut String, clocks: &[ClockSpec]) {
     };
 
     auto tick = [&]() {
+        _fatal.check();
         unsigned __int128 target = now_ps + clocks_[0].half_period_ps * 2;
         eval_clocks_until(target);
 "#,
@@ -2029,6 +2032,7 @@ pub(super) fn clockless_scheduler(out: &mut String) {
     out.push_str(
         r#"    unsigned __int128 now_ps = 0;
     auto eval_clocks_until = [&](unsigned __int128 t_ps) {
+        _fatal.check();
         // Like the clocked scheduler, time does not advance once a fatal
         // has been raised (spec §7.7).
         if (t_ps <= now_ps || _fatal) return;
@@ -2039,6 +2043,7 @@ pub(super) fn clockless_scheduler(out: &mut String) {
     };
 
     auto tick = [&]() {
+        _fatal.check();
         _harc_eval_negedge(dut);
         _harc_trace_dump_next("clk", (uint64_t)cycle_count);
         now_ps = (unsigned __int128)_trace_time;
@@ -2198,6 +2203,7 @@ pub(super) fn mt_worker_setup(
     writeln!(out, "{INDENT}harc_rt::Barrier _start_barrier(2);").ok();
     writeln!(out, "{INDENT}harc_rt::Barrier _end_barrier(2);").ok();
     writeln!(out, "{INDENT}std::thread _actor_worker([&]() {{").ok();
+    writeln!(out, "{INDENT}harc_rt::FatalScope _worker_fatal_scope(_fatal);").ok();
     writeln!(out, "{INDENT}{INDENT}while (true) {{").ok();
     writeln!(out, "{INDENT}{INDENT}{INDENT}_start_barrier.wait();").ok();
     writeln!(
@@ -2214,7 +2220,7 @@ pub(super) fn mt_worker_setup(
     if qualified_clock_wait {
         writeln!(out, "{INDENT}_harc_advance_actors = [&]() {{").ok();
         writeln!(out, "{INDENT}{INDENT}_start_barrier.wait();").ok();
-        writeln!(out, "{INDENT}{INDENT}_end_barrier.wait();").ok();
+        writeln!(out, "{INDENT}{INDENT}_end_barrier.wait(); harc_rt::cancellation_point();").ok();
         writeln!(out, "{INDENT}}};").ok();
         writeln!(out).ok();
     }
@@ -2303,7 +2309,7 @@ pub(super) fn drive_loop(
     }
 
     let barrier_gate = if mt {
-        "        _start_barrier.wait();\n        _end_barrier.wait();\n"
+        "        _start_barrier.wait();\n        _end_barrier.wait(); harc_rt::cancellation_point();\n"
     } else {
         ""
     };
@@ -2319,10 +2325,10 @@ pub(super) fn drive_loop(
         if mt && qualified_clock_wait {
             out.push_str("        _harc_actor_tick_due = true;\n");
         }
-        out.push_str("        sched.tick();\n");
+        out.push_str("        sched.tick(); harc_rt::cancellation_point();\n");
         if mt && qualified_clock_wait {
             out.push_str(
-                "        if (_harc_actor_tick_due) { _harc_advance_actors(); _harc_actor_tick_due = false; }\n",
+                "        if (_harc_actor_tick_due) { _harc_advance_actors(); harc_rt::cancellation_point(); _harc_actor_tick_due = false; }\n",
             );
         } else {
             out.push_str(barrier_gate);
@@ -2344,7 +2350,7 @@ pub(super) fn drive_loop(
         post_eval_services(out, 2, "_post_eval_services", "dut");
         out.push_str(
             r#"        if (!_post_eval_services.empty()) { _harc_trace_dump_next("clk", (uint64_t)cycle_count); now_ps = (unsigned __int128)_trace_time; }
-        sched.tick();
+        sched.tick(); harc_rt::cancellation_point();
 "#,
         );
         out.push_str(barrier_gate);

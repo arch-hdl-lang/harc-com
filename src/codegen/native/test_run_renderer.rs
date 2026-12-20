@@ -241,6 +241,7 @@ impl Emitter {
         )
         .ok();
         writeln!(self.out, "{INDENT}auto& _fatal = {runtime_context}._fatal;").ok();
+        writeln!(self.out, "{INDENT}harc_rt::FatalScope _fatal_scope(_fatal);").ok();
         writeln!(
             self.out,
             "{INDENT}auto& cycle_count = {runtime_context}.cycle_count;"
@@ -426,7 +427,7 @@ impl Emitter {
                 // The glue also owns the dump helpers' bodies — bind those
                 // names here too so drive-loop dumps compile unchanged.
                 writeln!(self.out, "{INDENT}HarcSuiteGlue _glue({runtime_context});").ok();
-                writeln!(self.out, "{INDENT}auto tick = [&]() {{ _glue.tick(); }};").ok();
+                writeln!(self.out, "{INDENT}auto tick = [&]() {{ harc_rt::cancellation_point(); _glue.tick(); }};").ok();
                 self.emit_capsule_dump_shims();
                 writeln!(self.out, "").ok();
             } else {
@@ -435,7 +436,7 @@ impl Emitter {
                 // `clk` port, so `_harc_eval_{negedge,posedge}` silently skip the
                 // assignment via `if constexpr (requires { dut->clk; })`.
                 // cycle_count increments once per tick.
-                writeln!(self.out, "{INDENT}auto tick = [&]() {{").ok();
+                writeln!(self.out, "{INDENT}auto tick = [&]() {{ harc_rt::cancellation_point();").ok();
                 writeln!(self.out, "{INDENT}{INDENT}_harc_eval_negedge(dut);").ok();
                 writeln!(
                     self.out,
@@ -451,7 +452,7 @@ impl Emitter {
                 writeln!(self.out, "{INDENT}{INDENT}cycle_count++;").ok();
                 writeln!(
                     self.out,
-                    "{INDENT}{INDENT}for (auto& _svc : _post_eval_services) _svc();"
+                    "{INDENT}{INDENT}for (auto& _svc : _post_eval_services) {{ _svc(); harc_rt::cancellation_point(); }}"
                 )
                 .ok();
                 writeln!(
@@ -464,7 +465,7 @@ impl Emitter {
             "{INDENT}{INDENT}if (!_post_eval_services.empty()) _harc_trace_dump_next(\"clk\", (uint64_t)cycle_count);"
         )
         .ok();
-                writeln!(self.out, "{INDENT}{INDENT}for (auto& _c : _checkers) _c();").ok();
+                writeln!(self.out, "{INDENT}{INDENT}for (auto& _c : _checkers) {{ _c(); harc_rt::cancellation_point(); }}").ok();
                 writeln!(self.out, "{INDENT}}};").ok();
                 writeln!(self.out, "").ok();
             }
@@ -504,7 +505,7 @@ impl Emitter {
                 "{INDENT}auto eval_clocks_until = [&](long long t_ps) {{ _glue.eval_clocks_until(t_ps); }};"
             )
             .ok();
-                writeln!(self.out, "{INDENT}auto tick = [&]() {{ _glue.tick(); }};").ok();
+                writeln!(self.out, "{INDENT}auto tick = [&]() {{ harc_rt::cancellation_point(); _glue.tick(); }};").ok();
                 self.emit_capsule_dump_shims();
                 writeln!(self.out, "").ok();
             } else {
@@ -617,7 +618,7 @@ impl Emitter {
         .ok();
                 writeln!(
             self.out,
-            "{INDENT}{INDENT}{INDENT}if (_primary_rising) {{ for (auto& _svc : _post_eval_services) _svc(); if (!_post_eval_services.empty()) dut->eval(); }}"
+            "{INDENT}{INDENT}{INDENT}if (_primary_rising) {{ for (auto& _svc : _post_eval_services) {{ _svc(); harc_rt::cancellation_point(); }} if (!_post_eval_services.empty()) dut->eval(); }}"
         )
         .ok();
                 writeln!(
@@ -630,14 +631,14 @@ impl Emitter {
                 writeln!(self.out, "").ok();
                 // `tick()` advances by one full primary clock period (one rising
                 // edge). Other clocks tick at their natural rate during this span.
-                writeln!(self.out, "{INDENT}auto tick = [&]() {{").ok();
+                writeln!(self.out, "{INDENT}auto tick = [&]() {{ harc_rt::cancellation_point();").ok();
                 writeln!(
                     self.out,
                     "{INDENT}{INDENT}long long target = now_ps + clocks_[0].half_period_ps * 2;"
                 )
                 .ok();
                 writeln!(self.out, "{INDENT}{INDENT}eval_clocks_until(target);").ok();
-                writeln!(self.out, "{INDENT}{INDENT}for (auto& _c : _checkers) _c();").ok();
+                writeln!(self.out, "{INDENT}{INDENT}for (auto& _c : _checkers) {{ _c(); harc_rt::cancellation_point(); }}").ok();
                 writeln!(self.out, "{INDENT}}};").ok();
                 writeln!(self.out, "").ok();
             }
@@ -1148,6 +1149,7 @@ impl Emitter {
             writeln!(self.out, "{INDENT}std::vector<std::thread> _workers;").ok();
             for (sched_var, _) in &self.actor_threads {
                 writeln!(self.out, "{INDENT}_workers.emplace_back([&]() {{").ok();
+                writeln!(self.out, "{INDENT}harc_rt::FatalScope _worker_fatal_scope(_fatal);").ok();
                 writeln!(self.out, "{INDENT}{INDENT}while (true) {{").ok();
                 writeln!(self.out, "{INDENT}{INDENT}{INDENT}_start_barrier.wait();").ok();
                 writeln!(
@@ -1163,12 +1165,13 @@ impl Emitter {
             if qualified_clock_wait {
                 writeln!(self.out, "{INDENT}_harc_advance_actors = [&]() {{").ok();
                 writeln!(self.out, "{INDENT}{INDENT}_start_barrier.wait();").ok();
-                writeln!(self.out, "{INDENT}{INDENT}_end_barrier.wait();").ok();
+                writeln!(self.out, "{INDENT}{INDENT}_end_barrier.wait(); _fatal.check();").ok();
                 writeln!(self.out, "{INDENT}}};").ok();
                 writeln!(self.out, "").ok();
             }
         }
 
+        writeln!(self.out, "{INDENT}try {{").ok();
         writeln!(
             self.out,
             "{INDENT}// Drive the clock until the run coroutine completes."
@@ -1282,7 +1285,7 @@ impl Emitter {
             writeln!(self.out, "{INDENT}{INDENT}cycle_count++;").ok();
             writeln!(
                 self.out,
-                "{INDENT}{INDENT}for (auto& _svc : _post_eval_services) _svc();"
+                "{INDENT}{INDENT}for (auto& _svc : _post_eval_services) {{ _svc(); harc_rt::cancellation_point(); }}"
             )
             .ok();
             writeln!(
@@ -1296,10 +1299,10 @@ impl Emitter {
         )
         .ok();
             // Then advance the run coroutine for the next cycle's inputs.
-            writeln!(self.out, "{INDENT}{INDENT}sched.tick();").ok();
+            writeln!(self.out, "{INDENT}{INDENT}sched.tick(); _fatal.check();").ok();
             if mt {
                 writeln!(self.out, "{INDENT}{INDENT}_start_barrier.wait();").ok();
-                writeln!(self.out, "{INDENT}{INDENT}_end_barrier.wait();").ok();
+                writeln!(self.out, "{INDENT}{INDENT}_end_barrier.wait(); _fatal.check();").ok();
             }
             // Falling edge + comb resettle with the new inputs.
             writeln!(self.out, "{INDENT}{INDENT}_harc_eval_negedge(dut);").ok();
@@ -1308,7 +1311,7 @@ impl Emitter {
                 "{INDENT}{INDENT}_harc_trace_dump_next(\"clk\", (uint64_t)cycle_count);"
             )
             .ok();
-            writeln!(self.out, "{INDENT}{INDENT}for (auto& _c : _checkers) _c();").ok();
+            writeln!(self.out, "{INDENT}{INDENT}for (auto& _c : _checkers) {{ _c(); harc_rt::cancellation_point(); }}").ok();
             writeln!(self.out, "{INDENT}}}").ok();
         } else {
             // Multi-clock: initial bare eval() to settle combinational
@@ -1341,17 +1344,18 @@ impl Emitter {
             if mt && qualified_clock_wait {
                 writeln!(self.out, "{INDENT}{INDENT}_harc_actor_tick_due = true;").ok();
             }
-            writeln!(self.out, "{INDENT}{INDENT}sched.tick();").ok();
+            writeln!(self.out, "{INDENT}{INDENT}sched.tick(); _fatal.check();").ok();
             if mt && qualified_clock_wait {
-                writeln!(self.out, "{INDENT}{INDENT}if (_harc_actor_tick_due) {{ _harc_advance_actors(); _harc_actor_tick_due = false; }}").ok();
+                writeln!(self.out, "{INDENT}{INDENT}if (_harc_actor_tick_due) {{ _harc_advance_actors(); harc_rt::cancellation_point(); _harc_actor_tick_due = false; }}").ok();
             } else if mt {
                 writeln!(self.out, "{INDENT}{INDENT}_start_barrier.wait();").ok();
-                writeln!(self.out, "{INDENT}{INDENT}_end_barrier.wait();").ok();
+                writeln!(self.out, "{INDENT}{INDENT}_end_barrier.wait(); _fatal.check();").ok();
             }
-            writeln!(self.out, "{INDENT}{INDENT}for (auto& _c : _checkers) _c();").ok();
+            writeln!(self.out, "{INDENT}{INDENT}for (auto& _c : _checkers) {{ _c(); harc_rt::cancellation_point(); }}").ok();
             writeln!(self.out, "{INDENT}}}").ok();
         }
 
+        writeln!(self.out, "{INDENT}}} catch (const harc_rt::HarcFatalAbort&) {{}}").ok();
         if mt {
             // Shutdown sequence: workers are blocked on _start_barrier
             // (their next iteration). Set _shutdown, wake them via the

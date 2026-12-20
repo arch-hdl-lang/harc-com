@@ -2243,7 +2243,7 @@ end test T"#,
 
     // Sanity: the test-result flag is declared.
     assert!(
-        cpp.contains("bool _fatal = false;"),
+        cpp.contains("harc_rt::FatalFlag _fatal = false;"),
         "expected `_fatal` flag declaration in main()"
     );
 
@@ -3329,7 +3329,7 @@ end test ClockedPostEvalTest"#;
         .find("trace.set_timing((uint64_t)now_ps")
         .expect("expected set_timing before post_eval services");
     let services = body
-        .find("for (auto& _svc : _post_eval_services) _svc();")
+        .find("for (auto& _svc : _post_eval_services) { _svc(); harc_rt::cancellation_point(); }")
         .expect("expected post_eval services in the loop");
     let dump = body
         .find("_harc_trace_dump_at((uint64_t)now_ps")
@@ -3824,7 +3824,7 @@ end test T"#,
         .find("_harc_eval_posedge(dut);")
         .expect("expected posedge eval inside loop");
     let service_pos = body
-        .find("for (auto& _svc : _post_eval_services) _svc();")
+        .find("for (auto& _svc : _post_eval_services) { _svc(); harc_rt::cancellation_point(); }")
         .expect("expected post-eval services inside loop");
     let tick_pos = body
         .find("sched.tick();")
@@ -13273,34 +13273,34 @@ end test StableB"#,
     let expected = vec![
         (
             "stable__suite_api.hpp".to_string(),
-            "cfd8e32d6d2b360a".to_string(),
+            "b1b4bf366e469430".to_string(),
         ),
         (
             "stable__runtime.cpp".to_string(),
-            "ed89eb3adcfdbc1a".to_string(),
+            "d419a2ead28d06b5".to_string(),
         ),
         (
             "stable__test_StableA.cpp".to_string(),
-            "08a01ab01762806a".to_string(),
+            "3ee20050d8dcc67f".to_string(),
         ),
         (
             "stable__test_StableB.cpp".to_string(),
-            "6c203f822e9d6482".to_string(),
+            "2c0e75700aeb537d".to_string(),
         ),
         (
             "stable__registry.cpp".to_string(),
-            "4f468165f9515500".to_string(),
+            "8618bb58efcc64d4".to_string(),
         ),
     ];
     assert_eq!(actual, expected);
-    assert_eq!(output.interface_abi, "4365b61f920910a5");
+    assert_eq!(output.interface_abi, "ee3b8c46665c9b83");
     assert_eq!(output.build_profile, "f11cada50936fa42");
     assert_eq!(
         output
             .artifact_plan
             .render_manifest(&output.interface_abi, &output.build_profile)
             .expect("render stable manifest"),
-        "{\"schema_version\":1,\"interface_abi\":\"4365b61f920910a5\",\"build_profile\":\"f11cada50936fa42\",\"tests\":[\"StableA\",\"StableB\"],\"artifacts\":[\"stable__suite_api.hpp\",\"stable__runtime.cpp\",\"stable__test_StableA.cpp\",\"stable__test_StableB.cpp\",\"stable__registry.cpp\",\"harc_thread_rt.h\",\"harc_random_rt.h\",\"harc_queue_rt.h\",\"harc_trace_rt.h\",\"harc_log_rt.h\",\"harc_z3_rt.h\"]}\n"
+        "{\"schema_version\":1,\"interface_abi\":\"ee3b8c46665c9b83\",\"build_profile\":\"f11cada50936fa42\",\"tests\":[\"StableA\",\"StableB\"],\"artifacts\":[\"stable__suite_api.hpp\",\"stable__runtime.cpp\",\"stable__test_StableA.cpp\",\"stable__test_StableB.cpp\",\"stable__registry.cpp\",\"harc_thread_rt.h\",\"harc_random_rt.h\",\"harc_queue_rt.h\",\"harc_trace_rt.h\",\"harc_log_rt.h\",\"harc_z3_rt.h\"]}\n"
     );
 }
 

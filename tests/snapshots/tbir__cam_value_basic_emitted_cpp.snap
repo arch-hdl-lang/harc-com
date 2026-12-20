@@ -70,7 +70,7 @@ struct HarcTestContext {
 #endif
     unsigned __int128 _trace_time = 0;
     int errors = 0;
-    bool _fatal = false;
+    harc_rt::FatalFlag _fatal = false;
     uint64_t cycle_count = 0;
     harc_rt::trace::HarcTraceWriter trace;
     harc_rt::log::HarcLogContext log_ctx;
@@ -92,6 +92,7 @@ int run_CamValueBasicTest(int argc, char** argv) {
     auto& _trace_time = ctx._trace_time;
     auto& errors = ctx.errors;
     auto& _fatal = ctx._fatal;
+    harc_rt::FatalScope _fatal_scope(_fatal);
     auto& cycle_count = ctx.cycle_count;
     auto& trace = ctx.trace;
     auto& log_ctx = ctx.log_ctx;
@@ -128,6 +129,7 @@ int run_CamValueBasicTest(int argc, char** argv) {
     dut->clk = 0;
 
     auto eval_clocks_until = [&](unsigned __int128 t_ps) {
+        _fatal.check();
         // Complete the current edge (including post-eval services), then
         // stop before any later edge once a service raises fatal.
         while (now_ps < t_ps && !_fatal) {
@@ -157,15 +159,16 @@ int run_CamValueBasicTest(int argc, char** argv) {
             // state. VCD cannot represent two dumps at the same physical
             // timestamp, so we dump exactly once per `now_ps` (issue #477).
             trace.set_timing(now_ps, _last_edge_clock, _last_edge_cycle);
-            if (_primary_rising) { for (auto& _svc : _post_eval_services) _svc(); if (!_post_eval_services.empty()) dut->eval(); }
+            if (_primary_rising) { for (auto& _svc : _post_eval_services) { _svc(); harc_rt::cancellation_point(); } if (!_post_eval_services.empty()) dut->eval(); }
             _harc_trace_dump_at(now_ps, _last_edge_clock, _last_edge_cycle);
         }
     };
 
     auto tick = [&]() {
+        _fatal.check();
         unsigned __int128 target = now_ps + clocks_[0].half_period_ps * 2;
         eval_clocks_until(target);
-        for (auto& _c : _checkers) _c();
+        for (auto& _c : _checkers) { _c(); harc_rt::cancellation_point(); }
     };
 
     auto sim_logf_line = [&](FILE* f, const char* sev, const char* fmt, ...) {
@@ -435,6 +438,7 @@ int run_CamValueBasicTest(int argc, char** argv) {
     // before the first clock edge. Single-threaded — workers
     // haven't been spawned yet.
     sched.bootstrap();
+    try {
 
     // Drive the clock until the run coroutine completes.
     //
@@ -458,9 +462,10 @@ int run_CamValueBasicTest(int argc, char** argv) {
     while (_run_slot.kind != harc_rt::WaitKind::Done && !_fatal) {
         unsigned __int128 _target = now_ps + clocks_[0].half_period_ps * 2;
         eval_clocks_until(_target);
-        sched.tick();
-        for (auto& _c : _checkers) _c();
+        sched.tick(); harc_rt::cancellation_point();
+        for (auto& _c : _checkers) { _c(); harc_rt::cancellation_point(); }
     }
+    } catch (const harc_rt::HarcFatalAbort&) {}
 
 
     for (auto& _r : _auto_cov_reports) _r();

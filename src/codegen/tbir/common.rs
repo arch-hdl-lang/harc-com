@@ -5729,7 +5729,7 @@ fn render_common_interface_template(plan: &CommonCppPlan) -> Result<String, Emit
     writeln!(out, "#endif").ok();
     writeln!(out, "{INDENT}unsigned __int128 trace_time = 0;").ok();
     writeln!(out, "{INDENT}int errors = 0;").ok();
-    writeln!(out, "{INDENT}bool fatal = false;").ok();
+    writeln!(out, "{INDENT}harc_rt::FatalFlag fatal = false;").ok();
     writeln!(out, "{INDENT}bool run_complete = false;").ok();
     writeln!(out, "{INDENT}uint64_t cycle_count = 0;").ok();
     writeln!(out, "{INDENT}unsigned __int128 now_ps = 0;").ok();
@@ -6245,6 +6245,7 @@ fn render_common_runtime_template(plan: &CommonCppPlan) -> Result<String, EmitEr
     )
     .ok();
     writeln!(out, "{INDENT}HarcTestContext ctx;").ok();
+    writeln!(out, "{INDENT}harc_rt::FatalScope fatal_scope(ctx.fatal);").ok();
     writeln!(out, "{INDENT}ctx.verilated.commandArgs(argc, argv);").ok();
     writeln!(out, "{INDENT}ctx.dut = new V{dut_type}(&ctx.verilated);").ok();
     writeln!(out, "#if HARC_TRACE_ENABLED").ok();
@@ -6364,6 +6365,7 @@ fn render_common_runtime_template(plan: &CommonCppPlan) -> Result<String, EmitEr
         )
         .ok();
         writeln!(out, "{INDENT}{INDENT}actor_worker = std::thread([&]() {{").ok();
+        writeln!(out, "{INDENT}harc_rt::FatalScope worker_fatal_scope(ctx.fatal);").ok();
         writeln!(out, "{INDENT}{INDENT}{INDENT}while (true) {{").ok();
         writeln!(out, "{INDENT}{INDENT}{INDENT}{INDENT}worker_start->wait();").ok();
         writeln!(
@@ -6380,8 +6382,9 @@ fn render_common_runtime_template(plan: &CommonCppPlan) -> Result<String, EmitEr
         writeln!(out, "{INDENT}{INDENT}{INDENT}}}").ok();
         writeln!(out, "{INDENT}{INDENT}}});").ok();
         writeln!(out, "{INDENT}}}").ok();
-        writeln!(out, "{INDENT}if (worker_start) ctx.advance_actor_schedulers = [&]() {{ worker_start->wait(); worker_end->wait(); }};").ok();
+        writeln!(out, "{INDENT}if (worker_start) ctx.advance_actor_schedulers = [&]() {{ worker_start->wait(); worker_end->wait(); harc_rt::cancellation_point(); }};").ok();
     }
+    writeln!(out, "{INDENT}try {{").ok();
     writeln!(out, "{INDENT}if (ctx.clocks.empty()) {{").ok();
     writeln!(out, "{INDENT}{INDENT}harc_eval_clockless_edge(ctx, 0);").ok();
     writeln!(out, "{INDENT}{INDENT}harc_trace_clockless_edge(ctx, 0);").ok();
@@ -6417,9 +6420,9 @@ fn render_common_runtime_template(plan: &CommonCppPlan) -> Result<String, EmitEr
     writeln!(out, "{INDENT}{INDENT}{INDENT}ctx.cycle_count++;").ok();
     super::runtime::post_eval_services(&mut out, 3, "ctx._post_eval_services", "ctx.dut");
     writeln!(out, "{INDENT}{INDENT}{INDENT}if (!ctx._post_eval_services.empty()) harc_trace_clockless_edge(ctx, (uint64_t)ctx.cycle_count);").ok();
-    writeln!(out, "{INDENT}{INDENT}{INDENT}ctx.scheduler.tick();").ok();
+    writeln!(out, "{INDENT}{INDENT}{INDENT}ctx.scheduler.tick(); harc_rt::cancellation_point();").ok();
     if plan.mt {
-        writeln!(out, "{INDENT}{INDENT}{INDENT}if (worker_start && !ctx.run_complete && !ctx.fatal) {{ worker_start->wait(); worker_end->wait(); }}").ok();
+        writeln!(out, "{INDENT}{INDENT}{INDENT}if (worker_start && !ctx.run_complete && !ctx.fatal) {{ worker_start->wait(); worker_end->wait(); harc_rt::cancellation_point(); }}").ok();
     }
     writeln!(
         out,
@@ -6446,14 +6449,15 @@ fn render_common_runtime_template(plan: &CommonCppPlan) -> Result<String, EmitEr
     if plan.mt {
         writeln!(out, "{INDENT}{INDENT}{INDENT}ctx.actor_tick_due = true;").ok();
     }
-    writeln!(out, "{INDENT}{INDENT}{INDENT}ctx.scheduler.tick();").ok();
+    writeln!(out, "{INDENT}{INDENT}{INDENT}ctx.scheduler.tick(); harc_rt::cancellation_point();").ok();
     if plan.mt {
-        writeln!(out, "{INDENT}{INDENT}{INDENT}if (ctx.actor_tick_due && worker_start && !ctx.run_complete && !ctx.fatal) {{ ctx.advance_actor_schedulers(); ctx.actor_tick_due = false; }}").ok();
+        writeln!(out, "{INDENT}{INDENT}{INDENT}if (ctx.actor_tick_due && worker_start && !ctx.run_complete && !ctx.fatal) {{ ctx.advance_actor_schedulers(); harc_rt::cancellation_point(); ctx.actor_tick_due = false; }}").ok();
     }
     super::runtime::checker_callbacks(&mut out, 3, "ctx._checkers");
     writeln!(out, "{INDENT}{INDENT}}}").ok();
     writeln!(out, "{INDENT}}}").ok();
     writeln!(out).ok();
+    writeln!(out, "{INDENT}}} catch (const harc_rt::HarcFatalAbort&) {{}}").ok();
     if plan.mt {
         writeln!(out, "{INDENT}if (worker_start) {{").ok();
         writeln!(
@@ -6539,7 +6543,7 @@ fn emit_common_tseq_tick(out: &mut String, plan: &CommonCppPlan) {
     writeln!(out).ok();
     writeln!(
         out,
-        "void harc_eval_clocks_until(HarcTestContext& ctx, unsigned __int128 target_ps) {{"
+        "void harc_eval_clocks_until(HarcTestContext& ctx, unsigned __int128 target_ps) {{ harc_rt::cancellation_point();"
     )
     .ok();
     writeln!(out, "{INDENT}if (ctx.clocks.empty()) {{").ok();
@@ -6633,7 +6637,7 @@ fn emit_common_tseq_tick(out: &mut String, plan: &CommonCppPlan) {
     )
     .ok();
     writeln!(out, "{INDENT}uint64_t remaining = (uint64_t)cycles;").ok();
-    writeln!(out, "{INDENT}if (ctx.actor_tick_due) {{ ctx.advance_actor_schedulers(); ctx.actor_tick_due = false; }}").ok();
+    writeln!(out, "{INDENT}if (ctx.actor_tick_due) {{ ctx.advance_actor_schedulers(); harc_rt::cancellation_point(); ctx.actor_tick_due = false; }}").ok();
     writeln!(
         out,
         "{INDENT}while (remaining > 0 && !ctx.fatal) {{"
@@ -6652,7 +6656,7 @@ fn emit_common_tseq_tick(out: &mut String, plan: &CommonCppPlan) {
     writeln!(out, "{INDENT}{INDENT}if (advanced > 0) remaining = advanced >= remaining ? 0 : remaining - advanced;").ok();
     writeln!(
         out,
-        "{INDENT}{INDENT}if (ctx.cycle_count != before_cycle) ctx.advance_actor_schedulers();"
+        "{INDENT}{INDENT}if (ctx.cycle_count != before_cycle) ctx.advance_actor_schedulers(); harc_rt::cancellation_point();"
     )
     .ok();
     writeln!(out, "{INDENT}}}").ok();
@@ -6660,7 +6664,7 @@ fn emit_common_tseq_tick(out: &mut String, plan: &CommonCppPlan) {
     writeln!(out, "{INDENT}return remaining == 0;").ok();
     writeln!(out, "}}").ok();
     writeln!(out).ok();
-    writeln!(out, "void harc_tseq_tick(HarcTestContext& ctx) {{").ok();
+    writeln!(out, "void harc_tseq_tick(HarcTestContext& ctx) {{ harc_rt::cancellation_point();").ok();
     writeln!(out, "{INDENT}if (ctx.clocks.empty()) {{").ok();
     writeln!(out, "{INDENT}{INDENT}harc_eval_clockless_edge(ctx, 0);").ok();
     writeln!(
