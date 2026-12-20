@@ -61,6 +61,7 @@ fn numeric_range_boundaries_in_both_backends() {
     fs::create_dir_all(&dir).unwrap();
     let mut body = String::new();
     for (n, (range, expected)) in [
+        ("(0 - 1) ..< 1", 2),
         ("-2 ..< 2", 4),
         ("-2 ..= 2", 5),
         ("9223372036854775807 ..= 9223372036854775807", 1),
@@ -77,14 +78,16 @@ fn numeric_range_boundaries_in_both_backends() {
     .iter()
     .enumerate()
     {
-        body += &format!("let n{n} : uint<64> = 0\nfor i in {range}\n n{n} = n{n} + 1\n assert n{n} <= 6 else fail(\"nontermination\")\n continue\nend for\nassert n{n} == {expected} else fail(\"count\")\n");
+        body += &format!("let n{n} : uint<64> = 0\nfor i in {range}\n n{n} = (n{n} + 1).trunc<64>()\n assert n{n} <= 6 else fail(\"nontermination\")\n continue\nend for\nassert n{n} == {expected} else fail(\"count\")\n");
     }
-    body += "let bound : uint<64> = 3\nlet n : uint<64> = 0\nfor i in 0 ..< bound\n bound = 0\n n = n + 1\nend for\nassert n == 3 else fail(\"bound snapshot\")\nfor i in 0 ..= 5\n n = n + 1\n break\nend for\nassert n == 4 else fail(\"break\")\n";
-    body += "bound = 3\nn = 0\nfor i in 0 ..= bound\n bound = 0\n n = n + 1\nend for\nassert n == 4 else fail(\"inclusive bound snapshot\")\nn = 0\nfor i in 0 ..< 2\n for j in 0 ..= 1\n  n = n + 1\n end for\nend for\nassert n == 4 else fail(\"nested ranges\")\n";
+    body += "let bound : uint<64> = 3\nlet n : uint<64> = 0\nfor i in 0 ..< bound\n bound = 0\n n = (n + 1).trunc<64>()\nend for\nassert n == 3 else fail(\"bound snapshot\")\nfor i in 0 ..= 5\n n = (n + 1).trunc<64>()\n break\nend for\nassert n == 4 else fail(\"break\")\n";
+    body += "bound = 3\nn = 0\nfor i in 0 ..= bound\n bound = 0\n n = (n + 1).trunc<64>()\nend for\nassert n == 4 else fail(\"inclusive bound snapshot\")\nn = 0\nfor i in 0 ..< 2\n for j in 0 ..= 1\n  n = (n + 1).trunc<64>()\n end for\nend for\nassert n == 4 else fail(\"nested ranges\")\n";
     for op in ["..<", "..="] {
-        body += &format!("n = 0\nfor i in 0 {op} 2\n n = n + 1\n i = 18446744073709551615\n if n > 2\n  break\n end if\n continue\nend for\nassert n == 1 else fail(\"counter mutation\")\n");
+        for upper in ["2", "(true ? 2 : 3)"] {
+            body += &format!("n = 0\nfor i in 0 {op} {upper}\n n = (n + 1).trunc<64>()\n i = 18446744073709551615\n if n > 2\n  break\n end if\n continue\nend for\nassert n == 1 else fail(\"counter mutation\")\n");
+        }
     }
-    body += "let limit : uint<64> = 3\nn = 0\nfor limit in 0 ..< limit\n n = n + 1\nend for\nassert n == 3 else fail(\"outer bound scope\")\n";
+    body += "let limit : uint<64> = 3\nn = 0\nfor limit in 0 ..< limit\n n = (n + 1).trunc<64>()\nend for\nassert n == 3 else fail(\"outer bound scope\")\n";
     let tb = dir.join("ranges.harc");
     fs::write(&tb, source(&body)).unwrap();
     for backend in ["v1", "tbir"] {
