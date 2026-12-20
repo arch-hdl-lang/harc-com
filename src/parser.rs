@@ -17,6 +17,7 @@ pub struct Parser {
     /// `property foo\n(body)` vs `property foo(args) body`) can check for
     /// newlines between tokens.
     source: Arc<str>,
+    pub bare_range_warnings: Vec<Span>,
     source_id: SourceId,
     source_name: Arc<str>,
 }
@@ -99,6 +100,19 @@ pub fn parse_type_expr_fragment(source: &str) -> Result<TypeExpr, CompileError> 
     p.parse_type_expr()
 }
 
+/// Parse with source spans for the configurable bare-loop-range warning.
+pub fn parse_source_with_warnings(source: &str) -> Result<(SourceFile, Vec<Span>), CompileError> {
+    parse_source_named_with_warnings("<input>", source)
+}
+
+pub fn parse_source_named_with_warnings(name: impl Into<String>, source: &str) -> Result<(SourceFile, Vec<Span>), CompileError> {
+    let tokens = crate::lexer::tokenize(source).map_err(lex_error)?;
+    let source_id = SourceId(NEXT_SOURCE_ID.fetch_add(1, Ordering::Relaxed));
+    let mut p = Parser::new_named(tokens, source, source_id, Arc::from(name.into()));
+    let file = p.parse_source_file()?;
+    Ok((file, p.bare_range_warnings))
+}
+
 pub fn parse_source(source: &str) -> Result<SourceFile, CompileError> {
     parse_source_named("<input>", source)
 }
@@ -129,6 +143,7 @@ impl Parser {
             pos: 0,
             no_angle: false,
             source: Arc::from(source),
+            bare_range_warnings: Vec::new(),
             source_id,
             source_name,
         }
@@ -4020,11 +4035,37 @@ impl Parser {
             self.expect_ident()?
         };
         self.expect(TokenKind::In)?;
-        let iter = self.parse_expr()?;
+        let first_token = self.pos;
+        let mut iter = self.parse_expr()?;
+        let range_end = match self.peek_kind() {
+            Some(TokenKind::DotDotLt) => Some(RangeEnd::Exclusive),
+            Some(TokenKind::DotDotEq) => Some(RangeEnd::Inclusive),
+            _ => None,
+        };
+        if range_end.is_some() {
+            self.advance();
+            let hi = self.parse_expr_bp(9)?;
+            let span = iter.span.merge(hi.span);
+            iter = Expr::new(
+                ExprKind::RangeLit {
+                    lo: Some(iter),
+                    hi: Some(hi),
+                },
+                span,
+            );
+        } else if matches!(&*iter.kind, ExprKind::RangeLit { .. }) {
+            if let Some(token) = self.tokens[first_token..self.pos]
+                .iter()
+                .find(|t| t.kind == TokenKind::DotDot)
+            {
+                self.bare_range_warnings.push(token.span);
+            }
+        }
         let body_start = self.peek_span();
         let stmts = self.parse_stmt_list_until_end()?;
         let end = self.expect_end_anon(TokenKind::For)?;
         Ok(ForStmt {
+            range_end,
             var,
             iter,
             body: self.block(stmts, body_start.merge(end)),

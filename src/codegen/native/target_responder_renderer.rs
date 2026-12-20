@@ -123,14 +123,7 @@ impl Emitter {
                     hi: Some(hi),
                 } = &*f.iter.kind
                 {
-                    write!(self.out, "for (int64_t {var} = ").ok();
-                    self.emit_expr(lo);
-                    // `for i in lo .. hi` is INCLUSIVE of `hi` (matches ARCH);
-                    // emit `<=`, not `<`. Keep in lockstep with the tbir
-                    // lowering in `ir::lower::control::lower_for`.
-                    write!(self.out, "; {var} <= ").ok();
-                    self.emit_expr(hi);
-                    writeln!(self.out, "; {var}++) {{").ok();
+                    self.emit_numeric_for_header(f, lo, hi);
                     self.push_probe_shadow_scope();
                     self.declare_probe_shadow(var);
                     self.emit_target_tlm_body(&f.body, rsp_var, rsp_ty, returned_var, depth + 1);

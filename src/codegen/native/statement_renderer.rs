@@ -3,6 +3,32 @@
 use super::*;
 
 impl Emitter {
+    pub(super) fn emit_numeric_for_header(&mut self, f: &ForStmt, lo: &Expr, hi: &Expr) {
+        let var = &f.var.name;
+        if let Some(end) = f.range_end {
+            let bound = self.fresh_internal_name("range_end");
+            let lower = self.fresh_internal_name("range_start");
+            let done = self.fresh_internal_name("range_done");
+            let signed = self.infer_expr_signed_best_effort(lo) || self.infer_expr_signed_best_effort(hi)
+                || fold_signed_int_literal(lo).is_some_and(|v| v < 0) || fold_signed_int_literal(hi).is_some_and(|v| v < 0);
+            let ty = if signed { "int64_t" } else { "uint64_t" };
+            write!(self.out, "for ({ty} {lower} = ").ok();
+            self.emit_expr(lo);
+            write!(self.out, ", {bound} = ").ok();
+            self.emit_expr(hi);
+            let cmp = if end == RangeEnd::Exclusive { "<" } else { "<=" };
+            // The update clause runs on continue, and never increments MAX.
+            writeln!(self.out, ", {var} = {lower}, {done} = 0; !{done} && {var} {cmp} {bound}; {done} = ({var} >= {bound}), {var} += !{done}) {{").ok();
+        } else {
+            write!(self.out, "for (int64_t {var} = ").ok();
+            self.emit_expr(lo);
+            write!(self.out, "; {var} <= ").ok();
+            self.emit_expr(hi);
+            writeln!(self.out, "; {var}++) {{").ok();
+        }
+    }
+
+
     pub(super) fn emit_tseq(&mut self, t: &TseqDecl, depth: usize) {
         // Inner type: pull T out of `TSeq<T>`. Default to `int64_t` if
         // the user wrote a bare `tseq`-as-block without a return clause.
@@ -205,11 +231,7 @@ impl Emitter {
                     // The range is INCLUSIVE of `hi` (matches ARCH), so the
                     // bound is `<=`, not `<`. Keep in lockstep with the tbir
                     // lowering in `ir::lower::control::lower_for`.
-                    write!(self.out, "for (int64_t {var} = ").ok();
-                    self.emit_expr(lo);
-                    write!(self.out, "; {var} <= ").ok();
-                    self.emit_expr(hi);
-                    writeln!(self.out, "; {var}++) {{").ok();
+                    self.emit_numeric_for_header(f, lo, hi);
                     self.emit_block_with_bindings(
                         &f.body,
                         depth + 1,

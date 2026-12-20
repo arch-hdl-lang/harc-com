@@ -11,6 +11,8 @@ use std::time::Instant;
 mod trace_merge;
 mod probe_width;
 
+static WARN_BARE_RANGES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 #[derive(Parser, Debug)]
 #[command(
     name = "harc",
@@ -18,6 +20,9 @@ mod probe_width;
     about = "HARC verification language compiler"
 )]
 struct Cli {
+    /// Suppress warnings about inclusive bare `..` numeric loop ranges.
+    #[arg(long, global = true)]
+    allow_bare_ranges: bool,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -609,6 +614,7 @@ enum GraphCmd {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    WARN_BARE_RANGES.store(!cli.allow_bare_ranges, AtomicOrdering::Relaxed);
     match cli.cmd {
         Cmd::Check { files, ast } => learn_wrap(&files, || cmd_check(files.clone(), ast)),
         Cmd::Fmt { file, write } => cmd_fmt(file, write),
@@ -1469,18 +1475,22 @@ fn require_input_file(path: &std::path::Path, flag: Option<&str>) -> Result<()> 
 
 fn parse_file(path: &PathBuf) -> Result<harc::ast::SourceFile> {
     let src = read_source_file(path, None)?;
-    harc::parser::parse_source_named(path.display().to_string(), &src).map_err(|e| {
-        Report::new(e).with_source_code(NamedSource::new(path.display().to_string(), src))
-    })
+    parse_file_source(path, &src)
 }
 
 fn parse_file_source(path: &PathBuf, src: &str) -> Result<harc::ast::SourceFile> {
-    harc::parser::parse_source_named(path.display().to_string(), src).map_err(|e| {
-        Report::new(e).with_source_code(NamedSource::new(
-            path.display().to_string(),
-            src.to_string(),
-        ))
-    })
+    let (file, warnings) = harc::parser::parse_source_named_with_warnings(path.display().to_string(), src).map_err(|e| {
+        Report::new(e).with_source_code(NamedSource::new(path.display().to_string(), src.to_string()))
+    })?;
+    if WARN_BARE_RANGES.load(AtomicOrdering::Relaxed) {
+        for span in warnings {
+            let prefix = &src[..span.start as usize];
+            let line = prefix.bytes().filter(|b| *b == b'\n').count() + 1;
+            let column = prefix.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+            eprintln!("{}:{line}:{column}: warning[bare-range]: `..` includes the upper bound (changed from half-open in June 2026); replace `..` with `..=` to preserve endpoint inclusion, or use `..<` to exclude the upper bound. Suppress with --allow-bare-ranges.", path.display());
+        }
+    }
+    Ok(file)
 }
 
 fn validate_semantics(file: &harc::ast::SourceFile) -> Result<()> {
