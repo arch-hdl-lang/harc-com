@@ -185,6 +185,10 @@ agent CopyOwner
     primary : CopyCell
     snapshot : CopyCell
 
+    hookable observe(cell: CopyCell) -> uint<8>
+        return cell.value
+    end observe
+
     hookable load(input_state: CopyCell)
         snapshot = copy(input_state)
     end load
@@ -230,6 +234,10 @@ test ComponentSubcopyValueTest
         assert owner.snapshot.value == 55
             else fail("self copy aliased source: ${owner.snapshot.value}")
 
+        log(info, "observed=${owner.observe(copy(owner.primary)):02x}")
+        for i in 0 .. owner.observe(copy(owner.primary))
+            assert i <= 12 else fail("bad range bound")
+        end for
         log(info, "ALL TESTS PASSED - component subcopy values are independent")
     end run
 end test ComponentSubcopyValueTest
@@ -353,4 +361,33 @@ end agent Owner
 "#,
     );
     assert!(component_copies::warnings(&[source]).is_empty());
+}
+
+#[test]
+fn interpolation_and_range_copies_warn_at_original_arguments() {
+    let decorated = COPY_RUNTIME.replace("observed=${", "λ\\n observed=${");
+    let implicit = decorated.replace(
+        "owner.observe(copy(owner.primary))",
+        "owner.observe(owner.primary)",
+    );
+    let file = parse("captures.harc", &implicit);
+    let warnings = component_copies::warnings(&[file]);
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    for warning in warnings {
+        assert_eq!(
+            &implicit[warning.span.start_usize()..warning.span.end_usize()],
+            "owner.primary"
+        );
+    }
+    let mut file = parse("captures.harc", &decorated);
+    assert!(component_copies::analyze(std::slice::from_mut(&mut file), true).is_empty());
+    let rendered = harc::pretty::print(&file);
+    assert!(
+        rendered.contains("λ\\n observed="),
+        "literal text must be preserved: {rendered}"
+    );
+    assert!(
+        rendered.contains("${owner.observe(owner.primary):02x}"),
+        "{rendered}"
+    );
 }

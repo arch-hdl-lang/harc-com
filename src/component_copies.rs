@@ -353,7 +353,44 @@ impl Walk<'_> {
         }
     }
     fn expr(&mut self, e: &mut Expr) {
+        let literal_span = e.span;
         match e.kind.as_mut() {
+            ExprKind::String(text) => {
+                let (_, captures) = crate::codegen::source_transform::process_interp(text);
+                let mut replacements = Vec::new();
+                for capture in captures {
+                    let Ok(mut expression) =
+                        crate::parser::parse_expr_fragment_complete(&capture.expr)
+                    else {
+                        continue;
+                    };
+                    let mut before = String::new();
+                    crate::pretty::print_expr(&mut before, &expression);
+                    let first_warning = self.warnings.len();
+                    self.expr(&mut expression);
+                    // Fragment spans start at zero; anchor them in the source
+                    // literal (one byte after its opening quote).
+                    let offset = literal_span.start_usize() + 1 + capture.expr_range.start;
+                    for warning in &mut self.warnings[first_warning..] {
+                        warning.span = Span::new(
+                            offset + warning.span.start_usize(),
+                            offset + warning.span.end_usize(),
+                        );
+                    }
+                    if self.normalize {
+                        let mut after = String::new();
+                        crate::pretty::print_expr(&mut after, &expression);
+                        if before != after {
+                            replacements.push((capture.expr_range, after));
+                        }
+                    }
+                }
+                // Rewrite only changed expression ranges, right to left, so
+                // format specs, escapes, Unicode and other captures stay intact.
+                for (range, replacement) in replacements.into_iter().rev() {
+                    text.replace_range(range, &replacement);
+                }
+            }
             ExprKind::Call { callee, args } => {
                 let sig = self.signature(callee);
                 self.expr(callee);
@@ -424,7 +461,70 @@ impl Walk<'_> {
                     self.expr(&mut f.value);
                 }
             }
-            _ => {}
+            ExprKind::RangeLit { lo, hi } => {
+                for bound in [lo, hi].into_iter().flatten() {
+                    self.expr(bound);
+                }
+            }
+            ExprKind::HashHash { count, expr } | ExprKind::SeqRepeat { count, expr } => {
+                self.hash_count(count);
+                self.expr(expr);
+            }
+            ExprKind::CoverArrow { lhs, rhs, count } => {
+                self.expr(lhs);
+                self.expr(rhs);
+                if let Some(count) = count {
+                    self.hash_count(count);
+                }
+            }
+            ExprKind::Randomize {
+                target, with_body, ..
+            } => {
+                self.expr(target);
+                for expr in with_body {
+                    self.expr(expr);
+                }
+            }
+            ExprKind::SoftConstraint(soft) => {
+                self.expr(&mut soft.expr);
+                if let Some(weight) = &mut soft.weight {
+                    self.expr(weight);
+                }
+            }
+            ExprKind::DistLit(entries) => self.dist_entries(entries),
+            ExprKind::DistDirective { target, entries } => {
+                self.expr(target);
+                self.dist_entries(entries);
+            }
+            ExprKind::ForEachConstraint { var, iter, body } => {
+                self.expr(iter);
+                self.scopes.push(HashMap::from([(var.name.clone(), None)]));
+                for expr in body {
+                    self.expr(expr);
+                }
+                self.scopes.pop();
+            }
+            ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::Time(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Ident(_)
+            | ExprKind::ImplicitSelf => {}
+        }
+    }
+    fn hash_count(&mut self, count: &mut HashCount) {
+        match count {
+            HashCount::Const(expr) => self.expr(expr),
+            HashCount::Range { lo, hi } => {
+                self.expr(lo);
+                self.expr(hi);
+            }
+        }
+    }
+    fn dist_entries(&mut self, entries: &mut [DistEntry]) {
+        for entry in entries {
+            self.expr(&mut entry.value);
+            self.expr(&mut entry.weight);
         }
     }
     fn stmt(&mut self, s: &mut Stmt) {
