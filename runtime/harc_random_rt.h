@@ -51,6 +51,7 @@ struct HarcRuntimeCallSite {
 };
 
 struct HarcRandomizeCall {
+    harc_call_iteration iteration = 0;
     const HarcRuntimeProblemDescriptor* problem = nullptr;
     harc_problem_id problem_id = 0;
     harc_seed seed = 0;
@@ -206,8 +207,10 @@ inline HarcRandomizeCall harc_prepare_randomize_call(
     harc_seed fallback_seed) {
     const HarcRuntimeProblemDescriptor* problem = harc_find_problem(table, problem_id);
     HarcRuntimeCallSite* site = harc_find_call_site(sites, site_count, problem_id);
+    harc_call_iteration iteration = site ? site->iteration : 0;
     harc_seed seed = site ? harc_call_site_next_seed(*site, global_seed) : fallback_seed;
     return HarcRandomizeCall{
+        iteration,
         problem,
         problem ? problem->id : problem_id,
         seed,

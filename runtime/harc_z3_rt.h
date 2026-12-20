@@ -101,3 +101,24 @@ inline uint64_t harc_z3_bv_low_u64(z3::context& ctx, const z3::expr& value) {
     }
     return raw;
 }
+
+// Retain each candidate only if it has a completion under all hard constraints
+// and earlier accepted candidates. Trial frames are always balanced; accepted
+// equalities belong to the caller's preference frame. No uniformity guarantee.
+inline bool harc_z3_incremental_preferences(
+    z3::solver& solver, const z3::expr_vector& preferences, uint64_t iteration) {
+    bool rejected = false;
+    const unsigned count = preferences.size();
+    if (count == 0) return false;
+    const unsigned start = iteration % count;
+    for (unsigned offset = 0; offset < count; ++offset) {
+        const auto candidate = preferences[(start + offset) % count];
+        solver.push();
+        solver.add(candidate);
+        const auto result = solver.check();
+        solver.pop();
+        if (result == z3::sat) solver.add(candidate);
+        else rejected = true; // unknown is never evidence of feasibility
+    }
+    return rejected;
+}
