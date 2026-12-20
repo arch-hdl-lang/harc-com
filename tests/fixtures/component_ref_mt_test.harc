@@ -1,0 +1,71 @@
+domain SysDomain
+    freq_mhz: 100
+end domain SysDomain
+bus DummyBus
+    handshake_channel beat: receive kind: valid_ready
+        data: UInt<8>;
+    end handshake_channel beat
+end bus DummyBus
+scoreboard Board
+    count : uint<32>
+    history : queue<uint<32>>
+    function record(v: uint<32>)
+        count = count +% 1
+        history.push(v)
+    end function record
+end scoreboard Board
+agent Ticker
+    beats : uint<32>
+    seen : uint<32>
+    incoming : event<uint<8>>
+    on incoming(v)
+        seen = seen +% 1
+    end on
+    on 1 cycles
+        beats = beats +% 1
+    end on
+end agent Ticker
+transactor Writer bound to DummyBus
+    board : ref Board
+    ticker : ref Ticker
+    when active
+        req : in event<uint<8>>
+        on req(v)
+            board.record(v)
+            emit ticker.incoming(v)
+        end on
+    end when
+end transactor Writer
+test SharedHandles
+    let dut : Top
+    let bus1 : DummyBus = bind dut
+    let first : Writer active = bind bus1
+    let second : Writer active = bind bus1
+    let board : Board
+    let ticker : Ticker
+    clock clk = SysDomain
+    run
+        first.ticker = ref ticker
+        second.ticker = ref first.ticker
+        emit second.ticker.incoming(1)
+        wait 3 cycles
+        assert ticker.seen == 1 else fail("duplicate callback")
+        assert ticker.beats == 2 else fail("duplicate periodic lifecycle")
+        first.board = ref board
+        second.board = ref board
+        for i in 1 .. 5
+            emit first.req(10)
+            emit second.req(20)
+            wait 1 cycle
+        end for
+        wait 2 cycles
+        assert board.count == 10 else fail("count=${board.count}")
+        assert ticker.seen == 11 else fail("actor callback duplicated or lost")
+        for i in 1 .. 5
+            let a = board.history.pop()
+            let b = board.history.pop()
+            assert a == 10 else fail("first order=${a}")
+            assert b == 20 else fail("second order=${b}")
+        end for
+    end run
+end test SharedHandles

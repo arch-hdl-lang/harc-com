@@ -273,9 +273,6 @@ impl SuiteScaffold {
         opts: &EmitOpts,
         dut_scope: &str,
     ) -> Result<Self, EmitError> {
-        if opts.mt && prog.components.iter().any(|c| c.fields.iter().any(|f| f.is_ref)) {
-            return Err(EmitError("component refs are not supported with --mt".into()));
-        }
         // All tests in one binary share the DUT type (same v0 rule as v1).
         let dut_type = validate_tests_share_dut(prog, dut_scope)?;
 
