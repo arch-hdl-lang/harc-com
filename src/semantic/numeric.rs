@@ -82,9 +82,6 @@ pub(super) fn binary(op: Op, a: Ty, b: Ty) -> Result<Ty, String> {
             BitOr => x.or(y),
             BitXor => x.xor(y),
             AddWrap | SubWrap | MulWrap => {
-                if x.is_negative() || y.is_negative() {
-                    return Err("wrapping arithmetic requires unsigned operands".into());
-                }
                 let w = x.literal_width().max(y.literal_width());
                 return Ok(Ty::Scalar(w, false));
             }
@@ -106,7 +103,7 @@ pub(super) fn binary(op: Op, a: Ty, b: Ty) -> Result<Ty, String> {
             || (alit && asigned && !bsigned)
             || (blit && bsigned && !asigned))
     {
-        return Err("mixed signed and unsigned operands require an explicit cast".into());
+        return Err("operation mixes signed and unsigned operands; use an explicit cast".into());
     }
     if comparison || matches!(op, BitAnd | BitOr | BitXor) {
         if let Ty::Literal(value) = &a {
@@ -130,9 +127,6 @@ pub(super) fn binary(op: Op, a: Ty, b: Ty) -> Result<Ty, String> {
         return Ok(Ty::Bool);
     }
     let signed = if alit { bsigned } else { asigned };
-    if matches!(op, AddWrap | SubWrap | MulWrap) && signed {
-        return Err("wrapping arithmetic requires unsigned operands".into());
-    }
     if shift && alit {
         return Err(
             "a shifted literal needs an explicit width when the shift count is not constant".into(),
@@ -160,7 +154,7 @@ pub(super) fn binary(op: Op, a: Ty, b: Ty) -> Result<Ty, String> {
     .ok_or("scalar result width overflow")?;
     Ok(Ty::Scalar(
         width,
-        if op == BitAnd && (!asigned || !bsigned) {
+        if matches!(op, AddWrap | SubWrap | MulWrap) || (op == BitAnd && (!asigned || !bsigned)) {
             false
         } else {
             signed

@@ -1457,7 +1457,12 @@ impl Checker {
                 if a == Ty::Error || b == Ty::Error {
                     Ty::Error
                 } else if let Err(message) = numeric::binary(BinaryOp::Eq, a.clone(), b.clone()) {
-                    self.error("E_SCALAR", message, e.span, None);
+                    self.error(
+                        "E_SCALAR",
+                        format!("incompatible arms of a conditional: {message}"),
+                        e.span,
+                        None,
+                    );
                     Ty::Error
                 } else {
                     Ty::Choice(Box::new(a), Box::new(b))
@@ -1602,6 +1607,10 @@ fn builtin(n: &str) -> bool {
             | "urandom"
             | "finish"
             | "idle"
+            | "past"
+            | "rose"
+            | "fell"
+            | "stable"
             | "posedge"
             | "negedge"
     )

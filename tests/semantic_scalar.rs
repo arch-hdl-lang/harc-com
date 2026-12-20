@@ -15,7 +15,7 @@ fn rejects_width_signedness_and_exact_fit_at_calls() {
         ("let a : uint<8> = 1\ntake_u8(a * a)", "16-bit"),
         (
             "let a : sint<8> = 1\nlet b : uint<8> = 1\nlet c = a + b",
-            "mixed signed",
+            "mixes signed and unsigned operands",
         ),
         ("let a : uint<8> = 1\nassert a == 300", "does not fit"),
     ] {
@@ -141,4 +141,16 @@ fn aggregate_arguments_require_exact_scalar_element_shapes() {
         let errors = check(&[parse_source_named("aggregate.harc", &source).unwrap()]);
         assert_eq!(errors.len(), expected_errors, "{element}: {errors:?}");
     }
+}
+
+#[test]
+fn signed_wrapping_operands_produce_unsigned_residues() {
+    let errors = check_body("let a : sint<8> = -1\nlet b : sint<8> = 2\ntake_u8(a +% b)\ntake_u8(a -% b)\ntake_u8(a *% b)\ntake_u8(-1 +% -2)");
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn temporal_builtins_remain_valid_source_calls() {
+    let errors = check_body("let a : uint<8> = 1\nassert past(a) == 1\nassert rose(a)\nassert fell(a)\nassert stable(a)");
+    assert!(errors.is_empty(), "{errors:?}");
 }
