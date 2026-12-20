@@ -842,7 +842,7 @@ end test RuntimeProblemTableTest
     assert!(cpp.contains("harc_rt::random::harc_solve_constrained("));
     assert!(cpp.contains("harc_rt::random::HarcSolveMode::Queued"));
     assert!(
-        cpp.contains("z3::context _ctx;"),
+        cpp.contains("HarcZ3ContextLease _harc_ctx_lease("),
         "runtime constrained callback must still delegate to generated inline Z3 for now; got:\n{cpp}"
     );
 }
@@ -878,7 +878,7 @@ end test RuntimeFastPathTest
     assert!(cpp.contains("harc_rt::random::harc_handle_solve_status(_harc_rt_status);"));
     assert!(!cpp.contains("randomize_Empty(&t);"));
     assert!(
-        !cpp.contains("z3::context _ctx;"),
+        !cpp.contains("HarcZ3ContextLease _harc_ctx_lease("),
         "unconstrained fast path should not enter inline Z3; got:\n{cpp}"
     );
 }
@@ -4014,7 +4014,7 @@ end test KeepTest"#,
     let cpp = cpp_tb::emit(&parsed).expect("emit");
     // Z3 block emitted even though there's no `with`.
     assert!(
-        cpp.contains("z3::context _ctx;") && cpp.contains("z3::solver _s(_ctx);"),
+        cpp.contains("HarcZ3ContextLease _harc_ctx_lease(") && cpp.contains("z3::solver _s(_ctx);"),
         "bare randomize on a keep-bearing txn should still emit the Z3 block; got:\n{cpp}"
     );
     // The keep constraints are added to the solver — len in [1..16]
@@ -5956,7 +5956,7 @@ end test UnsatOriginDiagnosticTest"#,
                 "sim_log_line(\"FAIL\", \"%s\", _harc_rt_status.message ? _harc_rt_status.message : \"randomize(t) with: constraint UNSAT\");"
             )
             && cpp.contains("randomize(t) with: constraint UNSAT")
-            && cpp.contains("z3::context _ctx;"),
+            && cpp.contains("HarcZ3ContextLease _harc_ctx_lease("),
         "UNSAT should construct a runtime status while preserving inline Z3 and message; got:\n{cpp}",
     );
     assert!(
@@ -13284,34 +13284,34 @@ end test StableB"#,
     let expected = vec![
         (
             "stable__suite_api.hpp".to_string(),
-            "99c99d89e005aa3b".to_string(),
+            "f84387424d0e632c".to_string(),
         ),
         (
             "stable__runtime.cpp".to_string(),
-            "59f0aba72d69ff70".to_string(),
+            "c2b185a47cfaeba5".to_string(),
         ),
         (
             "stable__test_StableA.cpp".to_string(),
-            "15fea417e4556517".to_string(),
+            "91c86ddd2c08adef".to_string(),
         ),
         (
             "stable__test_StableB.cpp".to_string(),
-            "2dce9cb55fdd7979".to_string(),
+            "7b84eaf055fc4d41".to_string(),
         ),
         (
             "stable__registry.cpp".to_string(),
-            "4ce0917cd773e4bc".to_string(),
+            "fba90e444d655748".to_string(),
         ),
     ];
     assert_eq!(actual, expected);
-    assert_eq!(output.interface_abi, "89f50de3cb667d76");
+    assert_eq!(output.interface_abi, "fbae359563a585ec");
     assert_eq!(output.build_profile, "f11cada50936fa42");
     assert_eq!(
         output
             .artifact_plan
             .render_manifest(&output.interface_abi, &output.build_profile)
             .expect("render stable manifest"),
-        "{\"schema_version\":1,\"interface_abi\":\"89f50de3cb667d76\",\"build_profile\":\"f11cada50936fa42\",\"tests\":[\"StableA\",\"StableB\"],\"artifacts\":[\"stable__suite_api.hpp\",\"stable__runtime.cpp\",\"stable__test_StableA.cpp\",\"stable__test_StableB.cpp\",\"stable__registry.cpp\",\"harc_thread_rt.h\",\"harc_random_rt.h\",\"harc_queue_rt.h\",\"harc_trace_rt.h\",\"harc_log_rt.h\",\"harc_z3_rt.h\"]}\n"
+        "{\"schema_version\":1,\"interface_abi\":\"fbae359563a585ec\",\"build_profile\":\"f11cada50936fa42\",\"tests\":[\"StableA\",\"StableB\"],\"artifacts\":[\"stable__suite_api.hpp\",\"stable__runtime.cpp\",\"stable__test_StableA.cpp\",\"stable__test_StableB.cpp\",\"stable__registry.cpp\",\"harc_thread_rt.h\",\"harc_random_rt.h\",\"harc_queue_rt.h\",\"harc_trace_rt.h\",\"harc_log_rt.h\",\"harc_z3_rt.h\"]}\n"
     );
 }
 

@@ -1,0 +1,23 @@
+transaction Packet
+    a : uint<8> with [range(0, 15)]
+    b : uint<8> with [range(0, 15)]
+    keep a + b == 15
+end transaction Packet
+
+test ContextBenchmark
+    let dut : Top
+    run
+        let checksum : uint<32> = 0
+        for i in 0 .. 499
+            let limit : uint<8> = (i % 16).trunc<8>()
+            let p : Packet
+            randomize(p) with
+                p.a <= limit
+            end randomize
+            assert p.a <= limit and p.a + p.b == 15 else fail("stale constraints")
+            checksum = (checksum + p.a).trunc<32>()
+        end for
+        log(info, "CHECKSUM ${checksum}")
+        wait 1 cycle
+    end run
+end test ContextBenchmark

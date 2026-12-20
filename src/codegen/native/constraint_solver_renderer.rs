@@ -684,7 +684,14 @@ impl Emitter {
         // preferences; persistent no-repeat history is reserved for explicit
         // `[unique]` fields.
         self.pad(depth + 1);
-        writeln!(self.out, "z3::context _ctx;").ok();
+        let context_cache = self.per_run_cell(
+            format!("{cache_tag}_z3_context"),
+            "HarcZ3ContextCache",
+            None,
+        );
+        writeln!(self.out, "HarcZ3ContextLease _harc_ctx_lease({context_cache});").ok();
+        self.pad(depth + 1);
+        writeln!(self.out, "auto& _ctx = _harc_ctx_lease.context();").ok();
         self.pad(depth + 1);
         writeln!(self.out, "z3::solver _s(_ctx);").ok();
         self.pad(depth + 1);
