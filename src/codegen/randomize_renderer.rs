@@ -1150,6 +1150,7 @@ fn collect_randomize_target_field_refs(
     out: &mut std::collections::HashSet<String>,
 ) {
     match &*e.kind {
+        ExprKind::Ref(inner) => collect_randomize_target_field_refs(inner, field_info, target_root, out),
         ExprKind::Ident(id) => {
             if field_info.contains_key(&id.name) {
                 out.insert(id.name.clone());

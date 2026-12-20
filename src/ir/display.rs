@@ -1040,9 +1040,10 @@ fn stmt_str(func: &TbFunction, s: &Stmt) -> String {
             local_str(func, *dest),
             comp_base_str(base)
         ),
-        Stmt::ComponentSubAssign { dst, field, src } => format!(
-            "ComponentSubAssign({}.{field} = {})",
+        Stmt::ComponentSubAssign { dst, field, src, is_ref } => format!(
+            "ComponentSubAssign({}.{field} = {}{})",
             comp_base_str(dst),
+            if *is_ref { "ref " } else { "" },
             comp_base_str(src)
         ),
         Stmt::ComponentAssign { dst, src } => format!(

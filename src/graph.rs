@@ -1774,6 +1774,7 @@ fn index_expr(builder: &mut GraphBuilder, owner: &str, expr: &Expr, file: &Parse
             index_expr(builder, owner, target, file);
             index_expr(builder, owner, value, file);
         }
+        ExprKind::Ref(inner) => index_expr(builder, owner, inner, file),
         ExprKind::Unary { expr, .. }
         | ExprKind::HashHash { expr, .. }
         | ExprKind::SeqRepeat { expr, .. } => index_expr(builder, owner, expr, file),

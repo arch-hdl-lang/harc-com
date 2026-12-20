@@ -2328,7 +2328,7 @@ fn test_hook_cpp_name(cx: &ECx<'_>, function: FunctionId) -> Result<String, Emit
         .test_hook(function)
 }
 
-fn component_base_schema<'a>(
+pub(super) fn component_base_schema<'a>(
     cx: &ECx<'a>,
     base: &crate::ir::ComponentBase,
 ) -> Result<&'a crate::ir::ComponentSchema, EmitError> {
@@ -4181,19 +4181,7 @@ fn emit_stmt(
             // a component body — re-root `self` at the running instance via
             // `self_subst` (the cycle-trigger / on-handler poke form).
             let base = match nested_path {
-                Some(p) if p.first().map(String::as_str) == Some("self") => {
-                    let root = cx.bindings.self_receiver.ok_or_else(|| {
-                        EmitError(format!(
-                            "tbir: self-owned scoreboard write in {} has no typed receiver",
-                            func.name
-                        ))
-                    })?;
-                    std::iter::once(root.to_string())
-                        .chain(p.iter().skip(1).cloned())
-                        .collect::<Vec<_>>()
-                        .join(".")
-                }
-                Some(p) => p.join("."),
+                Some(p) => comp_base_cpp_subst_cx(cx, &crate::ir::ComponentBase::Path(p.clone()))?,
                 None => format!(
                     "{}.{}",
                     cx.bindings.testbench_receiver.ok_or_else(|| {
@@ -4329,10 +4317,7 @@ fn emit_stmt(
                 rendered.push(scalar_sink_expr_cpp(cx, a, destination.clone())?);
             }
             let csv = rendered.join(", ");
-            let recv = std::iter::once(comp_base_cpp_subst_cx(cx, base)?)
-                .chain(subpath.iter().cloned())
-                .collect::<Vec<_>>()
-                .join(".");
+            let recv = super::expr::component_subpath_cpp(cx, base, subpath)?;
             let heartbeat = super::runtime::component_heartbeat_field(
                 component,
                 crate::ir::passes::runtime_cells::ComponentHeartbeat::Output,
@@ -4547,8 +4532,15 @@ fn emit_stmt(
         // `<dst>.<field> = <src>` — whole sub-component value copy. Both
         // bases use the context-aware renderer because method parameters and
         // self-relative paths are legal on this statement.
-        Stmt::ComponentSubAssign { dst, field, src } => {
+        Stmt::ComponentSubAssign { dst, field, src, is_ref } => {
+            if *is_ref {
+                writeln!(out, "{pad}{}.{field} = &{};", comp_base_cpp_subst_cx(cx, dst)?, comp_base_cpp_subst_cx(cx, src)?).ok();
+                return Ok(());
+            }
             let parent = component_base_schema(cx, dst)?;
+            if parent.field(field).is_some_and(|f| f.is_ref) {
+                return Err(EmitError("assignment to a ref field requires a test-owned `ref <target>` binding".into()));
+            }
             let component = parent
                 .field(field)
                 .and_then(|schema| match schema.kind {

@@ -1831,6 +1831,16 @@ fn prepare_suite<'a>(
     opts: &EmitOpts,
     suite_probe_catalog: Option<&crate::codegen::sv_stub::DutProbeCatalog>,
 ) -> Result<SuitePrep<'a>, EmitError> {
+    if file.items.iter().any(|item| {
+        let fields = match item {
+            Item::Agent(c) | Item::Env(c) | Item::Scoreboard(c) | Item::Sequencer(c) => &c.items,
+            Item::Transactor(c) => &c.items,
+            _ => return false,
+        };
+        fields.iter().any(|f| matches!(f, ComponentItem::Field(f) if f.is_ref))
+    }) {
+        return Err(EmitError("component refs require --codegen tbir".into()));
+    }
     // Desugar `impl <name> for <TbType>` tests into the classic
     // `test <name>` form before any other emission work runs. The
     // testbench-bound form (docs/test-ergonomics.md §3.3) folds a
@@ -4408,6 +4418,7 @@ fn collect_randomize_target_field_refs(
     out: &mut std::collections::HashSet<String>,
 ) {
     match &*e.kind {
+        ExprKind::Ref(inner) => collect_randomize_target_field_refs(inner, field_info, target_root, out),
         ExprKind::Ident(id) => {
             if field_info.contains_key(&id.name) {
                 out.insert(id.name.clone());

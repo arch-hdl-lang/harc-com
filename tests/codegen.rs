@@ -6319,7 +6319,18 @@ fn all_fixtures_emit_cleanly() {
             Ok(m) => m,
             Err(_) => parsed.clone(),
         };
-        match cpp_tb::emit(&to_emit) {
+        let result = cpp_tb::emit(&to_emit);
+        // These fixtures exercise explicit handles in TB-IR. The retiring
+        // v1 backend must reject them rather than silently emit value copies.
+        if matches!(name, "component_ref_handles_test.harc" | "component_ref_mt_test.harc") {
+            match result {
+                Err(e) if e.0.contains("component refs require --codegen tbir") => {}
+                Err(e) => failures.push(format!("[emit] {name}: unexpected rejection: {}", e.0)),
+                Ok(_) => failures.push(format!("[emit] {name}: v1 unexpectedly accepted refs")),
+            }
+            continue;
+        }
+        match result {
             Ok(_) => emitted += 1,
             // Fixtures that legitimately error (no test / no sim impl /
             // missing DUT) are skipped silently — those error paths

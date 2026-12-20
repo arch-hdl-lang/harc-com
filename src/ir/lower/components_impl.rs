@@ -848,6 +848,9 @@ pub(crate) fn lower_component_schema(
                         );
                         error
                     })?;
+                    if f.is_ref && (f.is_const || f.default.is_some() || !matches!(fk, ComponentFieldKind::Sub { .. } | ComponentFieldKind::ScoreboardSub { .. })) {
+                        return Err(LowerError::Invalid(format!("`ref` field `{name}.{}` must be a component or scoreboard without a default; const refs are not supported", f.name.name)));
+                    }
                     if fields.iter().any(|x| x.name == f.name.name) {
                         return Err(LowerError::Invalid(format!(
                             "component `{name}` declares field `{}` more than once",
@@ -857,6 +860,7 @@ pub(crate) fn lower_component_schema(
                     fields.push(ComponentFieldSchema {
                         name: f.name.name.clone(),
                         kind: fk,
+                        is_ref: f.is_ref,
                         activation,
                     });
                 }
@@ -3401,6 +3405,9 @@ fn resolve_sub_path(
                 V1Status::ReachabilityDependent,
             )
         })?;
+        if f.is_ref {
+            return Err(LowerError::Invalid(format!("`connect` cannot traverse ref field `{seg}`: connections are installed before runtime bindings")));
+        }
         match &f.kind {
             ComponentFieldKind::Sub { component, .. } => {
                 cid = Some(*component);
@@ -5017,6 +5024,50 @@ impl super::FuncBuilder<'_> {
         target: &AstExpr,
         value: &AstExpr,
     ) -> Result<bool, LowerError> {
+        // Handle bindings are limited to test-owned storage. In particular a
+        // component parameter or local may have a shorter lifetime.
+        if let Some(raw) = dotted_path(target) {
+            let path = self.strip_tb_prefix(&raw);
+            if path.len() >= 2 {
+                if let Some(&root) = self.ctx.component_fields.get(&path[0]).filter(|_| self.lookup(&path[0]).is_none() || self.has_explicit_tb_component_prefix(&raw)) {
+                  if let Ok(owner) = self.resolve_component_recv(root, &path[1..path.len()-1]) {
+                    if let Some(field) = self.ctx.components[owner.index()].field(path.last().unwrap()) {
+                        if field.is_ref {
+                            let ExprKind::Ref(inner) = &*value.kind else {
+                                return Err(LowerError::Invalid("assignment to a ref field requires `ref <target>`".into()));
+                            };
+                            let raw_src = dotted_path(inner).ok_or_else(|| LowerError::Invalid("ref target must be a test-owned component or scoreboard path".into()))?;
+                            let mut src = self.strip_tb_prefix(&raw_src);
+                            if src.first().map(String::as_str) == Some("_tb") { src = &src[1..]; }
+                            if src.first().is_some_and(|s| self.lookup(s).is_some()) && !self.has_explicit_tb_component_prefix(&raw_src) {
+                                return Err(LowerError::Invalid("ref target cannot be a local or parameter".into()));
+                            }
+                            let resolved = if src.len() == 1 {
+                                self.ctx.component_fields.get(&src[0]).map(|c| (0, c.0))
+                                    .or_else(|| self.ctx.scoreboard_fields.get(&src[0]).map(|s| (1, s.0)))
+                            } else if let Some(&r) = src.first().and_then(|s| self.ctx.component_fields.get(s)) {
+                                if let Some((s, _)) = self.resolve_scoreboard_sub(r, &src[1..], src[0].clone()) { Some((1, s.0)) }
+                                else { self.resolve_component_recv(r, &src[1..]).ok().map(|c| (0, c.0)) }
+                            } else { None };
+                            let expected = match field.kind {
+                                ComponentFieldKind::Sub { component, .. } => (0, component.0),
+                                ComponentFieldKind::ScoreboardSub { scoreboard } => (1, scoreboard.0),
+                                _ => unreachable!(),
+                            };
+                            if resolved != Some(expected) {
+                                return Err(LowerError::Invalid("ref target must be a test-owned instance of the field's type".into()));
+                            }
+                            self.push(IrStmt::ComponentSubAssign { dst: ComponentBase::Path(path[..path.len()-1].to_vec()), field: path.last().unwrap().clone(), src: ComponentBase::Path(src.to_vec()), is_ref: true });
+                            return Ok(true);
+                        }
+                    }
+                  }
+                }
+            }
+        }
+        if matches!(&*value.kind, ExprKind::Ref(_)) {
+            return Err(LowerError::Invalid("`ref` can only bind a test-owned ref field".into()));
+        }
         let Some((dst, field, dst_component)) = self.component_copy_destination(target)? else {
             return Ok(false);
         };
@@ -5042,7 +5093,7 @@ impl super::FuncBuilder<'_> {
             )));
         }
         match field {
-            Some(field) => self.push(IrStmt::ComponentSubAssign { dst, field, src }),
+            Some(field) => self.push(IrStmt::ComponentSubAssign { dst, field, src, is_ref: false }),
             None => self.push(IrStmt::ComponentAssign { dst, src }),
         }
         Ok(true)
