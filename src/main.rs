@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::time::Instant;
 
 mod trace_merge;
+mod probe_width;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -3874,6 +3875,16 @@ fn cmd_sim(
         let mut ref_src_abs = Vec::with_capacity(ref_src.len());
         for r in &ref_src {
             ref_src_abs.push(fs::canonicalize(r).into_diagnostic()?);
+        }
+        if probe_stub_path.is_some() {
+            let (dut, probes) = harc::codegen::probe_catalog::dut_probes(&codegen_source)
+                .map_err(|error| miette::miette!("probe catalog validation failed: {error}"))?
+                .ok_or_else(|| miette::miette!("probe stub exists without a probe catalog"))?;
+            probe_width::check(
+                if cosim_harness_path.is_some() { "HarcCosimTop" } else { &top_name },
+                &sv_abs, &vlt_abs, &outdir_abs, &params, &waves.verilator_args,
+                cosim_harness_path.is_some(), &dut, &probes,
+            )?;
         }
         return run_verilator(
             if cosim_harness_path.is_some() {

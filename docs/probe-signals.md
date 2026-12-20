@@ -104,9 +104,10 @@ The HARC type checker ensures:
 - Read access works on any declared probe.
 - Write access works only on `probe force` probes; assigning to a
   read-only probe is a HARC-level error pointing at the decl site.
-- The HARC type matches the SV signal width at Verilator-compile time.
-  A mismatch produces a Verilator error referencing both the HARC
-  probe decl line and the SV signal.
+- Before building the simulator, HARC compares each declared probe width
+  with the width reported by Verilator for the elaborated SV target.
+  Narrower and wider targets fail with the probe name, path and both widths,
+  including for force probes. The check requires Verilator's JSON output.
 
 ## 4. Lowering
 
