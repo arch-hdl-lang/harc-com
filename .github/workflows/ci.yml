@@ -4,8 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    # Run the full gate for the #946 follow-up stacked on PR #953.
-    branches: [main, codex/946-rotating-preferences]
+    branches: [main]
 
 env:
   CARGO_TERM_COLOR: always
