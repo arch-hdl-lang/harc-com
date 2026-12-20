@@ -54,6 +54,25 @@ namespace harc_rt {
 
 struct HarcFatalAbort {};
 
+// Fatal cancellation is test-local and shared atomically with actor workers.
+struct FatalFlag {
+    std::atomic<bool> value{false};
+    FatalFlag(bool initial = false) : value(initial) {}
+    void operator=(bool v) { value.store(v, std::memory_order_release); }
+    operator bool() const { return value.load(std::memory_order_acquire); }
+    void check() const { if (*this) throw HarcFatalAbort{}; }
+};
+inline thread_local const FatalFlag* active_fatal = nullptr;
+// Each OS worker installs the same token; nested test scopes restore their
+// predecessor so cancellation cannot leak into a later test.
+struct FatalScope {
+    const FatalFlag* previous;
+    explicit FatalScope(const FatalFlag& flag) : previous(active_fatal) { active_fatal = &flag; }
+    ~FatalScope() { active_fatal = previous; }
+    FatalScope(const FatalScope&) = delete;
+};
+inline void cancellation_point() { if (active_fatal) active_fatal->check(); }
+
 // ── Wide-vector interop ─────────────────────────────────────────────────────
 //
 // Verilator lowers SystemVerilog ports by bit-width:
@@ -1493,6 +1512,9 @@ struct ThreadScheduler;
 // handle is owned by the scheduler via a ThreadSlot.
 struct HarcThread {
     struct promise_type {
+        // Do not aggregate-initialize the promise from coroutine arguments:
+        // a ThreadSlot* argument can otherwise initialize this bool to true.
+        promise_type() = default;
         bool fatal_aborted = false;
         HarcThread get_return_object() {
             return HarcThread{ std::coroutine_handle<promise_type>::from_promise(*this) };
@@ -1523,7 +1545,12 @@ struct HarcThread {
     ~HarcThread() { destroy(); }
     bool done() const { return !h || h.done(); }
     bool fatal_aborted() const { return h && h.promise().fatal_aborted; }
-    void resume() { if (h && !h.done()) h.resume(); }
+    void resume() {
+        cancellation_point();
+        if (h && !h.done()) h.resume();
+        if (fatal_aborted()) throw HarcFatalAbort{};
+        cancellation_point();
+    }
     void destroy() { if (h) { h.destroy(); h = nullptr; } }
 };
 
@@ -1651,7 +1678,7 @@ struct ThreadScheduler {
     // Called once after coroutines are constructed and before the
     // first posedge — so test setup statements (driving rst, default
     // signal values) run before the DUT samples anything.
-    void bootstrap() {
+    void bootstrap() try {
         // A capsule may construct actor coroutines while bootstrapping its
         // run coroutine. Indexing re-reads `slots.size()` and remains valid
         // if that setup appends actor slots; a range iterator would be
@@ -1663,7 +1690,7 @@ struct ThreadScheduler {
                 if (s->thread.done()) s->kind = WaitKind::Done;
             }
         }
-    }
+    } catch (const HarcFatalAbort&) {}
 
     // Called by the test loop after the posedge eval / checker pass.
     // Semantics:
@@ -1681,7 +1708,8 @@ struct ThreadScheduler {
     // both promise at-least-one-cycle quantum from the suspend.
     void tick() { tick_except(nullptr); }
 
-    void tick_except(ThreadSlot* excluded) {
+    void tick_except(ThreadSlot* excluded) try {
+        cancellation_point();
         std::vector<bool> resumed(slots.size(), false);
 
         // Pass 1: advance counters / preds based on prior-tick state.
@@ -1750,7 +1778,7 @@ struct ThreadScheduler {
                 }
             }
         }
-    }
+    } catch (const HarcFatalAbort&) {}
 
     bool all_done() const {
         for (auto* s : slots) if (s->kind != WaitKind::Done) return false;

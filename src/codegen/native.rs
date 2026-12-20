@@ -648,7 +648,7 @@ fn emit_runtime_decls(
     writeln!(o, "#endif").ok();
     writeln!(o, "{INDENT}uint64_t _trace_time = 0;").ok();
     writeln!(o, "{INDENT}int errors = 0;").ok();
-    writeln!(o, "{INDENT}bool _fatal = false;").ok();
+    writeln!(o, "{INDENT}harc_rt::FatalFlag _fatal = false;").ok();
     writeln!(o, "{INDENT}uint64_t cycle_count = 0;").ok();
     writeln!(o, "{INDENT}harc_rt::trace::HarcTraceWriter trace;").ok();
     writeln!(o, "{INDENT}harc_rt::log::HarcLogContext log_ctx;").ok();
@@ -739,7 +739,7 @@ fn emit_runtime_decls(
     writeln!(o, "{INDENT}harc_rt::random::HarcRng& harc_rng;").ok();
     writeln!(o, "{INDENT}uint64_t& cycle_count;").ok();
     writeln!(o, "{INDENT}int& errors;").ok();
-    writeln!(o, "{INDENT}bool& _fatal;").ok();
+    writeln!(o, "{INDENT}harc_rt::FatalFlag& _fatal;").ok();
     writeln!(o, "{INDENT}uint64_t& _trace_time;").ok();
     writeln!(o, "#if HARC_TRACE_ENABLED").ok();
     writeln!(o, "{INDENT}HarcTraceC*& tfp;").ok();
@@ -1287,7 +1287,7 @@ fn emit_glue_definitions(e: &mut Emitter, prep: &SuitePrep) -> Result<(), EmitEr
     .ok();
     writeln!(
         o,
-        "{INDENT}{INDENT}if (_primary_rising) {{ for (auto& _svc : _post_eval_services) _svc(); if (!_post_eval_services.empty()) ctx.dut->eval(); }}"
+        "{INDENT}{INDENT}if (_primary_rising) {{ for (auto& _svc : _post_eval_services) {{ _svc(); harc_rt::cancellation_point(); }} if (!_post_eval_services.empty()) ctx.dut->eval(); }}"
     )
     .ok();
     writeln!(
@@ -1298,7 +1298,7 @@ fn emit_glue_definitions(e: &mut Emitter, prep: &SuitePrep) -> Result<(), EmitEr
     writeln!(o, "{INDENT}}}").ok();
     writeln!(o, "}}").ok();
     writeln!(o, "").ok();
-    writeln!(o, "void HarcSuiteGlue::tick() {{").ok();
+    writeln!(o, "void HarcSuiteGlue::tick() {{ harc_rt::cancellation_point();").ok();
     writeln!(o, "{INDENT}if (clocks_.empty()) {{").ok();
     writeln!(o, "{INDENT}{INDENT}// Single-clock / combinational path.").ok();
     writeln!(o, "{INDENT}{INDENT}_harc_eval_negedge(ctx.dut);").ok();
@@ -1316,7 +1316,7 @@ fn emit_glue_definitions(e: &mut Emitter, prep: &SuitePrep) -> Result<(), EmitEr
     writeln!(o, "{INDENT}{INDENT}cycle_count++;").ok();
     writeln!(
         o,
-        "{INDENT}{INDENT}for (auto& _svc : _post_eval_services) _svc();"
+        "{INDENT}{INDENT}for (auto& _svc : _post_eval_services) {{ _svc(); harc_rt::cancellation_point(); }}"
     )
     .ok();
     writeln!(
@@ -1325,7 +1325,7 @@ fn emit_glue_definitions(e: &mut Emitter, prep: &SuitePrep) -> Result<(), EmitEr
     )
     .ok();
     writeln!(o, "{INDENT}{INDENT}if (!_post_eval_services.empty()) _harc_trace_dump_next(\"clk\", (uint64_t)cycle_count);").ok();
-    writeln!(o, "{INDENT}{INDENT}for (auto& _c : _checkers) _c();").ok();
+    writeln!(o, "{INDENT}{INDENT}for (auto& _c : _checkers) {{ _c(); harc_rt::cancellation_point(); }}").ok();
     writeln!(o, "{INDENT}}} else {{").ok();
     writeln!(
         o,
@@ -1338,7 +1338,7 @@ fn emit_glue_definitions(e: &mut Emitter, prep: &SuitePrep) -> Result<(), EmitEr
     )
     .ok();
     writeln!(o, "{INDENT}{INDENT}eval_clocks_until(target);").ok();
-    writeln!(o, "{INDENT}{INDENT}for (auto& _c : _checkers) _c();").ok();
+    writeln!(o, "{INDENT}{INDENT}for (auto& _c : _checkers) {{ _c(); harc_rt::cancellation_point(); }}").ok();
     writeln!(o, "{INDENT}}}").ok();
     writeln!(o, "}}").ok();
     writeln!(o, "").ok();

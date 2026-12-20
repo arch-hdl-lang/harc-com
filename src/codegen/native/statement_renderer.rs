@@ -348,7 +348,7 @@ impl Emitter {
                     // actor schedulers through `_harc_advance_actors`.
                     write!(
                         self.out,
-                        "{{ if (_harc_actor_tick_due) {{ _harc_advance_actors(); _harc_actor_tick_due = false; }} long long _target = clocks_[{idx}].rising_count + (long long)("
+                        "{{ if (_harc_actor_tick_due) {{ _harc_advance_actors(); harc_rt::cancellation_point(); _harc_actor_tick_due = false; }} long long _target = clocks_[{idx}].rising_count + (long long)("
                     )
                     .ok();
                     self.emit_expr(duration);
@@ -368,11 +368,11 @@ impl Emitter {
                     self.pad(depth + 1);
                     writeln!(
                         self.out,
-                        "if (cycle_count != _before_cycle) _harc_advance_actors();"
+                        "if (cycle_count != _before_cycle) _harc_advance_actors(); harc_rt::cancellation_point();"
                     )
                     .ok();
                     self.pad(depth);
-                    writeln!(self.out, "}} for (auto& _c : _checkers) _c(); }}").ok();
+                    writeln!(self.out, "}} for (auto& _c : _checkers) {{ _c(); harc_rt::cancellation_point(); }} }}").ok();
                     return;
                 }
                 // Wall-clock duration (e.g. `wait 100ns`) advances absolute

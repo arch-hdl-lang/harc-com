@@ -1,0 +1,64 @@
+// #945: cancellation inside a main-thread helper while the actor worker(s) are parked.
+bus TlmMemBus
+    tlm_method read(addr: uint<8>) -> uint<32>: blocking;
+end bus TlmMemBus
+
+transactor CountingTarget bound to TlmMemBus
+    calls : uint<32> default 0
+
+    thread bus.read(addr: uint<8>)
+        calls = 1
+        return 0
+    end thread
+end transactor CountingTarget
+
+transactor FatalMonitor
+    dut : TlmDualReadInitiator
+    on dut.rst == 0 phase post_eval
+        log(fatal, "fatal raised with parked workers")
+    end on
+end transactor FatalMonitor
+
+testbench MultiTargetTb
+    dut : TlmDualReadInitiator
+    f : FatalMonitor passive
+    function inner()
+        wait until dut.done == 1
+        log(info, "UNREACHABLE inner")
+    end function inner
+    function outer()
+        inner()
+        log(info, "UNREACHABLE outer")
+    end function outer
+end testbench MultiTargetTb
+
+impl MultiTargetTest for MultiTargetTb
+    let left_bus  : TlmMemBus = bind dut with {
+        read.req_valid: "left_read_req_valid",
+        read.req_ready: "left_read_req_ready",
+        read.addr:      "left_read_addr",
+        read.rsp_valid: "left_read_rsp_valid",
+        read.rsp_ready: "left_read_rsp_ready",
+        read.rsp_data:  "left_read_rsp_data"
+    }
+    let right_bus : TlmMemBus = bind dut with {
+        read.req_valid: "right_read_req_valid",
+        read.req_ready: "right_read_req_ready",
+        read.addr:      "right_read_addr",
+        read.rsp_valid: "right_read_rsp_valid",
+        read.rsp_ready: "right_read_rsp_ready",
+        read.rsp_data:  "right_read_rsp_data"
+    }
+    let left  : CountingTarget passive = bind left_bus
+    let right : CountingTarget passive = bind right_bus
+
+    run
+        f.dut = dut
+        dut.rst = 1
+        wait 2 cycles
+        dut.rst = 0
+
+        outer()
+        log(info, "UNREACHABLE run")
+    end run
+end impl MultiTargetTest
