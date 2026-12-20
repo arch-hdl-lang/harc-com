@@ -85,3 +85,10 @@ fn direct_component_extension_signatures_are_visible() {
     assert_eq!(ds[0].code, "E_ARITY");
     assert!(ds[0].declaration.is_some());
 }
+#[test]
+fn package_extension_activation_is_local_to_the_applying_test() {
+    let ds = errors("agent A\nend agent A\npackage P\n extend A\n hookable f(a: uint<8>)\n end f\n end extend A\nend package P\ntest Active\n apply P\n let a : A\n run\n a.f(1)\n a.f()\n end run\nend test Active\ntest Inactive\n let a : A\n run\n a.f(1)\n end run\nend test Inactive\n");
+    assert_eq!(ds.len(), 2, "{ds:?}");
+    assert_eq!(ds[0].code, "E_ARITY");
+    assert_eq!(ds[1].code, "E_MEMBER");
+}

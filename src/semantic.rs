@@ -92,6 +92,8 @@ struct Checker {
     components: BTreeMap<String, (Item, SourceId)>,
     checked_components: std::collections::BTreeSet<String>,
     extensions: BTreeMap<String, Vec<(Vec<ComponentItem>, SourceId)>>,
+    packages: BTreeMap<String, (PackageDecl, SourceId)>,
+    active_packages: std::collections::BTreeSet<String>,
 }
 /// Check all supplied files together, preserving their original source spans.
 pub fn check(files: &[SourceFile]) -> Vec<Diagnostic> {
@@ -138,6 +140,14 @@ pub fn check(files: &[SourceFile]) -> Vec<Diagnostic> {
                         .or_default()
                         .push((items.clone(), c.source));
                 }
+            }
+        }
+    }
+    for file in files {
+        for (i, item) in file.items.iter().enumerate() {
+            if let Item::Apply(apply) = item {
+                c.source = file.item_source(i);
+                c.activate(apply);
             }
         }
     }
@@ -249,6 +259,8 @@ impl Checker {
                 }
             }
             Item::Package(p) => {
+                self.packages
+                    .insert(p.name.name.clone(), (p.clone(), self.source));
                 let outer = std::mem::take(&mut self.globals);
                 let outer_calls = std::mem::take(&mut self.calls);
                 for item in &p.items {
@@ -365,7 +377,76 @@ impl Checker {
         }
         scope
     }
+    fn activate(&mut self, apply: &ApplyDecl) {
+        let name = apply
+            .path
+            .segments
+            .iter()
+            .map(|i| i.name.as_str())
+            .collect::<Vec<_>>()
+            .join(".");
+        if !self.active_packages.insert(name.clone()) {
+            return;
+        }
+        let Some((package, source)) = self.packages.get(&name).cloned() else {
+            self.error(
+                "E_NAME",
+                format!("unknown aspect package `{name}`"),
+                apply.path.span,
+                None,
+            );
+            return;
+        };
+        let previous_source = self.source;
+        self.source = source;
+        for item in &package.items {
+            match item {
+                Item::Extend(extension) => {
+                    if let ExtendBody::Component(items) = &extension.body {
+                        let owner = Ident {
+                            name: extension
+                                .target
+                                .segments
+                                .iter()
+                                .map(|s| s.name.as_str())
+                                .collect::<Vec<_>>()
+                                .join("."),
+                            span: extension.target.span,
+                        };
+                        self.collect_members(&owner, items);
+                        self.extensions
+                            .entry(owner.name)
+                            .or_default()
+                            .push((items.clone(), source));
+                    }
+                }
+                Item::Apply(apply) => self.activate(apply),
+                _ => {}
+            }
+        }
+        self.source = previous_source;
+    }
     fn item(&mut self, item: &Item) {
+        let saved_aspects = if let Item::Test(t) = item {
+            let saved = (
+                self.globals.clone(),
+                self.calls.clone(),
+                self.members.clone(),
+                self.extensions.clone(),
+                self.active_packages.clone(),
+            );
+            for (i, item) in t.items.iter().enumerate() {
+                if let TestItem::Apply(apply) = item {
+                    let source = self.source;
+                    self.source = t.item_source(i);
+                    self.activate(apply);
+                    self.source = source;
+                }
+            }
+            Some(saved)
+        } else {
+            None
+        };
         let mut scope = self.globals.clone();
         match item {
             Item::Function(f) => {
@@ -479,6 +560,13 @@ impl Checker {
                 self.globals = saved;
             }
             _ => {}
+        }
+        if let Some((globals, calls, members, extensions, active)) = saved_aspects {
+            self.globals = globals;
+            self.calls = calls;
+            self.members = members;
+            self.extensions = extensions;
+            self.active_packages = active;
         }
     }
     fn component(&mut self, owner: &Ident, params: &[Param], items: &[ComponentItem]) {
