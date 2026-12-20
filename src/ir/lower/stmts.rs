@@ -2857,6 +2857,9 @@ impl FuncBuilder<'_> {
         value: &crate::ast::Expr,
     ) -> Result<(), LowerError> {
         self.reject_inactive_target_state_root(target)?;
+        if matches!(&*value.kind, ExprKind::Ref(_)) && self.lower_component_sub_assign(target, value)? {
+            return Ok(());
+        }
         // Scoreboard value write. Resolve this before generic component
         // paths: data-only scoreboard bindings are structural owners too,
         // but their value schema lives in `ScoreboardSchema`.
@@ -4809,7 +4812,7 @@ impl FuncBuilder<'_> {
     /// `ScoreboardSub` leaf. `segs` is the path after the head local;
     /// `acc` accumulates the full dotted access path (starting with the
     /// head local name). Returns the leaf scoreboard id + the full path.
-    fn resolve_scoreboard_sub(
+    pub(crate) fn resolve_scoreboard_sub(
         &self,
         head: crate::ir::ComponentId,
         segs: &[String],

@@ -1643,6 +1643,9 @@ impl FuncBuilder<'_> {
             }
         }
         match &*e.kind {
+            ExprKind::Ref(_) => {
+                return Err(LowerError::Invalid("`ref` is only valid when binding a component or scoreboard ref field".into()));
+            }
             ExprKind::Int(s) => {
                 if let Some(value) = parse_int_literal(s) {
                     return Ok(Expr::Literal {
