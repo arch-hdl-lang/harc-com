@@ -78,3 +78,10 @@ fn spelling_suggestion_uses_visible_names() {
     assert_eq!(ds.len(), 1, "{ds:?}");
     assert!(ds[0].message.contains("did you mean `payload`"));
 }
+#[test]
+fn direct_component_extension_signatures_are_visible() {
+    let ds = errors("agent A\nend agent A\nextend A\n hookable f(a: uint<8>)\n end f\nend extend A\ntest T\n let a : A\n run\n a.f(1)\n a.f()\n end run\nend test T\n");
+    assert_eq!(ds.len(), 1, "{ds:?}");
+    assert_eq!(ds[0].code, "E_ARITY");
+    assert!(ds[0].declaration.is_some());
+}

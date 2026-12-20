@@ -91,6 +91,7 @@ struct Checker {
     source: SourceId,
     components: BTreeMap<String, (Item, SourceId)>,
     checked_components: std::collections::BTreeSet<String>,
+    extensions: BTreeMap<String, Vec<(Vec<ComponentItem>, SourceId)>>,
 }
 /// Check all supplied files together, preserving their original source spans.
 pub fn check(files: &[SourceFile]) -> Vec<Diagnostic> {
@@ -111,6 +112,32 @@ pub fn check(files: &[SourceFile]) -> Vec<Diagnostic> {
                     item.as_construct().name().name.clone(),
                     (item.clone(), c.source),
                 );
+            }
+        }
+    }
+    // Direct top-level extensions are active without an apply clause. Package
+    // aspects are not made globally visible here.
+    for file in files {
+        for (i, item) in file.items.iter().enumerate() {
+            if let Item::Extend(extension) = item {
+                c.source = file.item_source(i);
+                if let ExtendBody::Component(items) = &extension.body {
+                    let owner = Ident {
+                        name: extension
+                            .target
+                            .segments
+                            .iter()
+                            .map(|s| s.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join("."),
+                        span: extension.target.span,
+                    };
+                    c.collect_members(&owner, items);
+                    c.extensions
+                        .entry(owner.name)
+                        .or_default()
+                        .push((items.clone(), c.source));
+                }
             }
         }
     }
@@ -455,6 +482,15 @@ impl Checker {
         }
     }
     fn component(&mut self, owner: &Ident, params: &[Param], items: &[ComponentItem]) {
+        if let Some(extensions) = self.extensions.remove(&owner.name) {
+            let source = self.source;
+            for (items, extension_source) in &extensions {
+                self.source = *extension_source;
+                self.component(owner, params, items);
+            }
+            self.source = source;
+            self.extensions.insert(owner.name.clone(), extensions);
+        }
         let mut scope = self.owner_scope(&owner.name);
         self.params(params, &mut scope);
         scope.insert("bus".into(), Ty::Unknown);
