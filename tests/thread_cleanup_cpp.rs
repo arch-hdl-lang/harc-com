@@ -118,3 +118,82 @@ fn fatal_suspended_run_and_actor_frames_are_destroyed_before_dut_teardown() {
         "during=2 fatal=1 clean=0 slots=0 preds=0 after=0 late=0\n"
     );
 }
+
+#[test]
+fn callback_growth_overlap_and_nested_dispatch() {
+    let Some(cxx) = cxx() else {
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("harc_callback_growth_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("probe.cpp");
+    std::fs::write(
+        &source,
+        r#"
+#include "harc_thread_rt.h"
+#include <cassert>
+using namespace harc_rt;
+HarcThread child(ThreadSlot* s, int* completed) {
+    co_await wait_until(s, [] { return true; });
+    ++*completed;
+}
+HarcThread spawn(ThreadScheduler* scheduler, ThreadSlot* self, int* completed) {
+    co_await wait_cycles(self, 1);
+    for (int i = 0; i < 300; ++i) {
+        auto& slot = scheduler->new_callback();
+        slot.thread = child(&slot, completed);
+        scheduler->start_callback(slot);
+    }
+    assert(*completed == 0);
+    scheduler->tick_except(self);
+    assert(*completed == 300);
+    // The enclosing invocation still holds indices and pointers. Nested
+    // dispatch must not reclaim or compact the completed callbacks yet.
+    assert(scheduler->callback_slots.size() == 300);
+}
+int main() {
+    ThreadScheduler scheduler;
+    ThreadSlot run;
+    int completed = 0;
+    scheduler.slots.push_back(&run);
+    run.thread = spawn(&scheduler, &run, &completed);
+    scheduler.bootstrap();
+    scheduler.tick();
+    assert(completed == 300);
+    assert(scheduler.callback_slots.empty());
+    assert(scheduler.slots.size() == 1);
+    for (int tick = 0; tick < 2000; ++tick) {
+        auto& slot = scheduler.new_callback();
+        slot.thread = child(&slot, &completed);
+        scheduler.start_callback(slot);
+        assert(scheduler.callback_slots.size() == 1);
+        scheduler.tick();
+        assert(scheduler.callback_slots.empty());
+        assert(scheduler.slots.size() == 1);
+    }
+    assert(completed == 2300);
+}
+"#,
+    )
+    .unwrap();
+    let binary = dir.join("probe");
+    let build = Command::new(cxx)
+        .args(["-std=c++20", "-fsanitize=address,undefined", "-g", "-I"])
+        .arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("runtime"))
+        .arg(&source)
+        .arg("-o")
+        .arg(&binary)
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(binary).output().unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
