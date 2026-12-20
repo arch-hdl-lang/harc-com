@@ -499,39 +499,16 @@ fn emit_stub_specs(dut_type: &str, probes: &[StubProbe<'_>]) -> Result<String, S
         )
         .ok();
     }
-    // Add a low bit to both sides to diagnose one-bit extensions too.
-    // Reserve every public probe and force signal before choosing pad names.
-    let mut used = std::collections::HashSet::new();
-    for p in probes {
-        used.insert(p.name.to_string());
-        if p.force {
-            used.insert(format!("{}_drv", p.name));
-            used.insert(format!("{}_en", p.name));
-        }
-    }
-    let mut pads = Vec::new();
-    for p in probes {
-        let mut pad = format!("__harc_probe_pad_{}", p.name);
-        while !used.insert(pad.clone()) {
-            pad.push('_');
-        }
-        writeln!(out, "    logic {pad};").ok();
-        pads.push(pad);
-    }
     // Read-side continuous assigns. Targets are qualified with the
     // bound module's name (`<DutType>.<path>`) — Verilator's bind-scope
     // upward reference resolves unqualified sub-instance ports (e.g.
     // `alu0.a`) but trips on local `logic`s of the bound module
     // itself (e.g. `decode_rs1_val`). Qualifying with the module
     // name makes both cases resolve uniformly.
-    for (p, pad) in probes.iter().zip(&pads) {
-        let width = match p.ty {
-            ProbeScalarType::Bit | ProbeScalarType::Bool => 1,
-            ProbeScalarType::UInt(w) | ProbeScalarType::SInt(w) | ProbeScalarType::Bits(w) => w,
-        };
+    for p in probes {
         writeln!(
             out,
-            "    assign {{{name}, {pad}}} = {{{dut_type}.{path}, 1'b0}}; // probe width {width}; width check adds one bit",
+            "    assign {name} = {dut_type}.{path};",
             name = p.name,
             path = p.path,
         )

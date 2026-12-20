@@ -1,155 +1,100 @@
-//! Probe width checks must survive the warning settings used by `harc sim`.
-use harc::{
-    codegen::{probe_catalog, sv_stub},
-    parser::parse_source,
-};
-use std::{fs, process::Command};
+//! Exercise the declared probe contract against Verilator elaboration.
+use std::{fs, path::Path, process::Command};
 
-#[test]
-fn probe_width_is_checked_during_elaboration() {
+fn available() -> bool {
     let present = Command::new("verilator")
         .arg("--version")
         .output()
-        .map(|o| o.status.success())
+        .map(|out| out.status.success())
         .unwrap_or(false);
     assert!(
         present || std::env::var_os("HARC_REQUIRE_VERILATOR").is_none(),
         "HARC_REQUIRE_VERILATOR is set but verilator is unavailable"
     );
-    if !present {
-        eprintln!("Skipping: verilator is unavailable");
-        return;
-    }
-    let dir = std::env::temp_dir().join(format!("harc_probe_width_{}", std::process::id()));
-    fs::create_dir_all(&dir).unwrap();
-    let dut = dir.join("dut.sv");
-    let stub = dir.join("stub.sv");
-    let wrapper = dir.join("wrapper.sv");
-    // The width is determined by elaboration.
-    fs::write(&dut, "module Counter #(parameter W = 8); logic [W-1:0] sig = '0; endmodule\nmodule Top #(parameter W = 8); logic [W-1:0] sig = '0; Counter #(.W(W)) ctr(); endmodule\n").unwrap();
-    for target in ["sig", "ctr.sig"] {
-        for width in [1, 8, 12] {
-            for force in [false, true] {
-                for declared in [1, 4, 8, 12, 16] {
-                    let kind = if force { "force " } else { "" };
-                    let source = format!("testbench Tb\nend testbench Tb\nimpl T for Tb\n    let dut : Top\n        probe {kind}sample : uint<{declared}> at {target}\n    end let dut\n    run\n    end run\nend impl T\n");
-                    let parsed = parse_source(&source).unwrap();
-                    let (_, probes) = probe_catalog::dut_probes(&parsed).unwrap().unwrap();
-                    fs::write(&stub, sv_stub::emit_stub("Top", &probes).unwrap()).unwrap();
-                    fs::write(&wrapper, format!(
-                        "/* verilator lint_off WIDTH */\n`include \"{}\"\n/* verilator lint_on WIDTH */\n`include \"{}\"\n",
-                        dut.display(), stub.display())).unwrap();
-                    let out = Command::new("verilator")
-                        .args([
-                            "--lint-only",
-                            "-Wno-fatal",
-                            "-Werror-WIDTH",
-                            "--top-module",
-                            "Top",
-                        ])
-                        .arg(format!("-GW={width}"))
-                        .arg(&wrapper)
-                        .output()
-                        .unwrap();
-                    let stderr = String::from_utf8_lossy(&out.stderr);
-                    assert_eq!(
-                        out.status.success(),
-                        declared == width,
-                        "force={force} declared={declared}: {stderr}"
-                    );
-                    if declared != width {
-                        assert!(
-                            stderr.contains("Error-WIDTH")
-                                && stderr.contains("sample")
-                                && stderr.contains(&format!("Top.{target}")),
-                            "{stderr}"
-                        );
-                    }
-                }
-            }
-        }
-    }
-    fs::remove_dir_all(dir).unwrap();
+    present
 }
 
-#[test]
-fn harc_sim_enforces_probe_width_with_dut_warnings_disabled() {
-    let present = Command::new("verilator")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    assert!(
-        present || std::env::var_os("HARC_REQUIRE_VERILATOR").is_none(),
-        "HARC_REQUIRE_VERILATOR is set but verilator is unavailable"
-    );
-    if !present {
-        return;
-    }
-    let dir = std::env::temp_dir().join(format!("harc_probe_cli_{}", std::process::id()));
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("child.sv"), "module Child; logic [7:0] sig = '0; logic [2:0] unrelated; assign unrelated = sig; endmodule\n").unwrap();
-    fs::write(
-        dir.join("dut.sv"),
-        "`include \"child.sv\"\nmodule Top(input logic clk); Child ctr(); endmodule\n",
-    )
-    .unwrap();
-    fs::write(
-        dir.join("extra.sv"),
-        "module Extra; logic [2:0] x; logic [7:0] y; assign x = y; endmodule\n",
-    )
-    .unwrap();
-    let test = dir.join("test.harc");
-    for declared in [4, 8, 16] {
-        fs::write(&test, format!("testbench Tb\nend testbench Tb\nimpl T for Tb\n    let dut : Top\n        probe sample : uint<{declared}> at ctr.sig\n    end let dut\n    run\n        wait 1 cycle\n    end run\nend impl T\n")).unwrap();
-        let out = Command::new(env!("CARGO_BIN_EXE_harc"))
-            .arg("sim")
-            .arg("--sv")
-            .arg(dir.join("dut.sv"))
-            .arg("--sv")
-            .arg(dir.join("extra.sv"))
-            .arg(&test)
-            .args(["--top", "Top", "--outdir"])
-            .arg(dir.join("build"))
-            .arg(format!("--verilator-arg=-I{}", dir.display()))
-            .arg("--verilator-arg=-Wno-WIDTH")
-            .output()
-            .unwrap();
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(
-            out.status.success(),
-            declared == 8,
-            "declared={declared}: {stderr}"
-        );
-        if declared != 8 {
-            assert!(
-                stderr.contains("Error-WIDTH") && stderr.contains("Top.ctr.sig"),
-                "{stderr}"
-            );
-        }
-    }
-    let vlt = dir.join("waiver.vlt");
-    fs::write(
-        &vlt,
-        "`verilator_config\nlint_off -rule WIDTH -file \"*\"\n",
-    )
-    .unwrap();
+fn write_test(path: &Path, force: bool, width: u32, target: &str) {
+    let kind = if force { "force " } else { "" };
+    fs::write(path, format!(
+        "testbench Tb\nend testbench Tb\nimpl T for Tb\n    let dut : Top\n        probe {kind}sample : uint<{width}> at {target}\n    end let dut\n    run\n        wait 1 cycle\n    end run\nend impl T\n"
+    )).unwrap();
+}
+
+fn run(dir: &Path, top: &str, width: u32) -> (bool, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_harc"))
         .arg("sim")
         .arg("--sv")
         .arg(dir.join("dut.sv"))
-        .arg(&test)
-        .args(["--top", "Top", "--outdir"])
+        .arg(dir.join("test.harc"))
+        .args(["--top", top, "--outdir"])
         .arg(dir.join("build"))
-        .arg("--vlt")
-        .arg(&vlt)
+        .args(["--param", &format!("W={width}")])
         .arg(format!("--verilator-arg=-I{}", dir.display()))
+        .arg("--verilator-arg=-Wno-WIDTH")
+        .arg("--verilator-arg=-f")
+        .arg(format!("--verilator-arg={}", dir.join("flags.f").display()))
         .output()
         .unwrap();
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        !out.status.success() && stderr.contains("possibly suppressing VLT"),
-        "{stderr}"
-    );
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn declared_width_matches_each_elaborated_target() {
+    if !available() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("harc_probe_width_{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("child.sv"),
+        "module Child #(parameter W=8); logic [W-1:0] sig = '0; endmodule\n",
+    )
+    .unwrap();
+    fs::write(dir.join("dut.sv"),
+        "`include \"child.sv\"\nmodule Top #(parameter W=8)(input logic clk); logic [W-1:0] sig = '0; Child #(.W(W)) ctr(); endmodule\n").unwrap();
+    fs::write(
+        dir.join("waiver.vlt"),
+        "`verilator_config\nlint_off -rule WIDTH -file \"*\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("flags.f"),
+        format!("{}\n", dir.join("waiver.vlt").display()),
+    )
+    .unwrap();
+    let test = dir.join("test.harc");
+    for target in ["sig", "ctr.sig", "ctr.sig[3:0]", "ctr.sig[0]"] {
+        for force in [false, true] {
+            for (declared, param) in [(1, 8), (8, 8), (8, 12), (16, 12)] {
+                let observed = match target {
+                    "ctr.sig[3:0]" => 4,
+                    "ctr.sig[0]" => 1,
+                    _ => param,
+                };
+                write_test(&test, force, declared, target);
+                let (ok, err) = run(&dir, "Top", param);
+                let normalized = err
+                    .replace('│', "")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if declared == observed {
+                    assert!(ok, "{target} force={force}: {err}");
+                } else {
+                    assert!(
+                        !ok && err.contains("probe width mismatch")
+                            && normalized.contains(&format!(
+                                "declared {declared} bits, elaborated SV target {observed} bits"
+                            )),
+                        "{target} force={force}: {err}"
+                    );
+                }
+            }
+        }
+    }
     fs::remove_dir_all(dir).unwrap();
 }

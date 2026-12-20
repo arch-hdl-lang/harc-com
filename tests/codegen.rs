@@ -7274,8 +7274,8 @@ end impl ProbeArrayTest"#,
         .any(|p| p.name.name == "gen_state" && p.path == "gen_stage[2].u_stage.state_q"));
 
     let stub = harc::codegen::sv_stub::emit_stub("Top", &probes).unwrap();
-    assert!(stub.contains("assign {lane0, __harc_probe_pad_lane0} = {Top.block.array_sig[0], 1'b0};"));
-    assert!(stub.contains("assign {gen_state, __harc_probe_pad_gen_state} = {Top.gen_stage[2].u_stage.state_q, 1'b0};"));
+    assert!(stub.contains("assign lane0 = Top.block.array_sig[0];"));
+    assert!(stub.contains("assign gen_state = Top.gen_stage[2].u_stage.state_q;"));
 }
 
 #[test]
@@ -13450,22 +13450,4 @@ end test EmptyPrefix"#,
         ]
     );
     assert_eq!(output.artifact_plan.manifest_filename(), "artifacts.json");
-}
-
-#[test]
-fn probe_padding_names_do_not_collide_with_probes() {
-    let parsed = parse_source(r#"testbench Tb
-    let dut : Top
-        probe foo : uint<8> at a
-        probe __harc_probe_pad_foo : uint<8> at b
-    end let dut
-end testbench Tb
-impl T for Tb
-    run
-    end run
-end impl T"#).unwrap();
-    let (_, probes) = harc::codegen::probe_catalog::dut_probes(&parsed).unwrap().unwrap();
-    let stub = harc::codegen::sv_stub::emit_stub("Top", &probes).unwrap();
-    assert!(stub.contains("assign {foo, __harc_probe_pad_foo_}"));
-    assert!(stub.contains("logic [7:0] __harc_probe_pad_foo "));
 }
