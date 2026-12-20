@@ -107,18 +107,20 @@ fn stable_component_randomize_site_id(
 
 fn component_randomize_site_owners(
     file: &SourceFile,
-) -> std::collections::HashMap<SourceSite, String> {
+) -> std::collections::HashMap<SourceSite, (String, u64)> {
     crate::solver::problem_table::build_component_scope_problem_table(file)
         .entries
         .into_iter()
-        .filter_map(|entry| match entry.source {
-            crate::solver::problem_table::TypedSolverProblemSource::RandomizeSite {
-                context,
-                source_id,
-                span,
-                ..
-            } => Some((SourceSite::new(source_id, span), context)),
-            _ => None,
+        .filter_map(|entry| {
+            let crate::solver::problem_table::TypedSolverProblemBuild::Z3 { typed, .. } = entry.build else {
+                return None;
+            };
+            match entry.source {
+                crate::solver::problem_table::TypedSolverProblemSource::RandomizeSite {
+                    context, source_id, span, ..
+                } => Some((SourceSite::new(source_id, span), (context, typed.problem_id.0))),
+                _ => None,
+            }
         })
         .collect()
 }
@@ -1784,7 +1786,7 @@ pub(crate) struct TbirRandomizeEmitter {
     txn_fields: std::collections::HashMap<String, Vec<TxnFieldInfo>>,
     runtime_randomize_problem_ids: std::collections::HashMap<SourceSite, u64>,
     source_identities: std::collections::HashMap<SourceId, StableSourceIdentity>,
-    randomize_site_owners: std::collections::HashMap<SourceSite, String>,
+    randomize_site_owners: std::collections::HashMap<SourceSite, (String, u64)>,
     current_source_id: SourceId,
     randomize_target_sentinel: Option<&'static str>,
     randomize_context_sentinel: Option<&'static str>,
@@ -2315,7 +2317,7 @@ impl TbirRandomizeEmitter {
         let owner = self
             .randomize_site_owners
             .get(&SourceSite::new(self.current_source_id, target.span))
-            .cloned()
+            .map(|(owner, _)| owner.clone())
             .or_else(|| {
                 self.current_component_method
                     .as_ref()
@@ -2327,7 +2329,12 @@ impl TbirRandomizeEmitter {
             &[&source.tag.to_le_bytes(), owner.as_bytes()],
         );
         (
-            stable_component_randomize_site_id(source, &owner, target.span),
+            // Semantic IDs use source name, owner, target/type and occurrence,
+            // never byte offsets. Spans remain only in internal C++ cell names.
+            self.randomize_site_owners
+                .get(&SourceSite::new(self.current_source_id, target.span))
+                .map(|(_, id)| *id)
+                .unwrap_or_else(|| stable_component_randomize_site_id(source, &owner, target.span)),
             format!(
                 "_solver_site_h{:016x}_b{}_e{}",
                 owner_tag, target.span.start, target.span.end

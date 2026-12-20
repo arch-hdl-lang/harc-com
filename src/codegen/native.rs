@@ -1699,18 +1699,20 @@ fn stable_component_randomize_site_id(
 
 fn component_randomize_site_owners(
     file: &SourceFile,
-) -> std::collections::HashMap<SourceSite, String> {
+) -> std::collections::HashMap<SourceSite, (String, u64)> {
     crate::solver::problem_table::build_component_scope_problem_table(file)
         .entries
         .into_iter()
-        .filter_map(|entry| match entry.source {
-            crate::solver::problem_table::TypedSolverProblemSource::RandomizeSite {
-                context,
-                source_id,
-                span,
-                ..
-            } => Some((SourceSite::new(source_id, span), context)),
-            _ => None,
+        .filter_map(|entry| {
+            let crate::solver::problem_table::TypedSolverProblemBuild::Z3 { typed, .. } = entry.build else {
+                return None;
+            };
+            match entry.source {
+                crate::solver::problem_table::TypedSolverProblemSource::RandomizeSite {
+                    context, source_id, span, ..
+                } => Some((SourceSite::new(source_id, span), (context, typed.problem_id.0))),
+                _ => None,
+            }
         })
         .collect()
 }
@@ -2344,7 +2346,7 @@ struct EmitterSeed {
     addrmaps: std::collections::HashMap<String, AddrmapDecl>,
     runtime_randomize_problem_ids: std::collections::HashMap<SourceSite, u64>,
     source_identities: std::collections::HashMap<SourceId, StableSourceIdentity>,
-    randomize_site_owners: std::collections::HashMap<SourceSite, String>,
+    randomize_site_owners: std::collections::HashMap<SourceSite, (String, u64)>,
 }
 
 fn empty_emitter_seed() -> EmitterSeed {
@@ -4664,7 +4666,7 @@ struct Emitter {
     /// behavior still uses the existing PRNG / inline Z3 solve paths.
     runtime_randomize_problem_ids: std::collections::HashMap<SourceSite, u64>,
     source_identities: std::collections::HashMap<SourceId, StableSourceIdentity>,
-    randomize_site_owners: std::collections::HashMap<SourceSite, String>,
+    randomize_site_owners: std::collections::HashMap<SourceSite, (String, u64)>,
     current_source_id: SourceId,
     randomize_target_sentinel: Option<&'static str>,
     randomize_context_sentinel: Option<&'static str>,
