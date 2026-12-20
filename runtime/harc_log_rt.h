@@ -496,7 +496,9 @@ inline int harc_finish_sim_run(
     uint64_t cycle,
     int errors) {
     log.close_all();
-    if (harc_log_failed() && errors == 0) errors = 1;
+    bool log_failed = harc_log_failed();
+    harc_log_failed() = false; // Each suite test has its own result.
+    if (log_failed && errors == 0) errors = 1;
     harc_rt::trace::harc_finish_trace(trace, cycle, errors);
     if (trace.open_failed && errors == 0) errors = 1;
     return harc_report_test_result(errors);

@@ -103,6 +103,16 @@ int main(int argc, char** argv) {
         std::printf("sizes=%ld,%ld\n", first, second);
         return 0;
     }
+    if (std::strcmp(mode, "suite_failure") == 0) {
+        HarcLogContext first;
+        harc_rt::trace::HarcTraceWriter trace1;
+        report(first.sim_log, &trace1, 1, "INFO", "%lc", wint_t(0xd800));
+        int failed = harc_finish_sim_run(first, trace1, 1, 0);
+        HarcLogContext second;
+        harc_rt::trace::HarcTraceWriter trace2;
+        int passed = harc_finish_sim_run(second, trace2, 1, 0);
+        return failed == 1 && passed == 0 ? 0 : 1;
+    }
     if (std::strcmp(mode, "failure") == 0) {
         HarcLogContext ctx;
         harc_rt::trace::HarcTraceWriter trace;
@@ -330,4 +340,13 @@ fn formatting_failure_fails_the_run() {
     let out = run(&probe, &probe.dir, &["failure"], &[]);
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("log failure: formatting failed"));
+}
+
+#[test]
+fn formatting_failure_does_not_poison_next_suite_test() {
+    let Some(probe) = build_probe("suite_failure") else { return; };
+    let out = run(&probe, &probe.dir, &["suite_failure"], &[]);
+    assert!(out.status.success(), "{} {}", stdout(&out), String::from_utf8_lossy(&out.stderr));
+    assert!(stdout(&out).contains("1 TESTS FAILED"));
+    assert!(stdout(&out).contains("ALL TESTS PASSED"));
 }

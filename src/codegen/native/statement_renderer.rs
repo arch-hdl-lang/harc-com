@@ -358,7 +358,7 @@ impl Emitter {
                     )
                     .ok();
                     self.pad(depth + 1);
-                    writeln!(self.out, "int _before_cycle = cycle_count;").ok();
+                    writeln!(self.out, "uint64_t _before_cycle = cycle_count;").ok();
                     self.pad(depth + 1);
                     writeln!(self.out, "long long _next = clocks_[0].next_edge_ps;").ok();
                     self.pad(depth + 1);

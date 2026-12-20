@@ -13478,3 +13478,19 @@ end test T
     }
     assert!(!cpp.contains("harc_log_enabled(\"WARN\")"));
 }
+
+#[test]
+fn native_logging_uses_attributes_and_wide_cycles() {
+    let source = parse_source(r#"
+test T
+    let dut : Top
+    run
+        log(debug, "message", verbosity=LOW, id="DRV")
+    end run
+end test T
+"#).expect("parse");
+    let cpp = cpp_tb::emit(&source).expect("emit");
+    assert!(cpp.contains("uint64_t cycle_count = 0;"));
+    assert!(cpp.contains("HarcLogAttrScope _harc_log_attrs(0, \"DRV\")"));
+    assert!(cpp.contains("if (harc_rt::log::harc_log_enabled(\"DEBUG\"))"));
+}

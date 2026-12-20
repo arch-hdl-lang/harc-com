@@ -65,6 +65,28 @@ impl Emitter {
         // unspecified evaluation order of C++ function arguments.
         self.pad(depth);
         writeln!(self.out, "{{").ok();
+        // Match the TBIR per-message attributes before checking the guard.
+        let mut verbosity = -1;
+        let mut id = None;
+        for arg in args {
+            if let CallArg::Named { name, value } = arg {
+                match (name.name.as_str(), &*value.kind) {
+                    ("verbosity", ExprKind::Ident(level)) => {
+                        if let Some(level) = crate::ir::LogVerbosity::parse(&level.name) {
+                            verbosity = i32::from(level.rank());
+                        }
+                    }
+                    ("id", ExprKind::String(value)) => id = Some(value.as_str()),
+                    _ => {}
+                }
+            }
+        }
+        let scoped = verbosity >= 0 || id.is_some();
+        if scoped {
+            let id = id.map_or("nullptr".to_string(), |v| format!("\"{}\"", escape_c(v)));
+            self.pad(depth + 1);
+            writeln!(self.out, "harc_rt::log::HarcLogAttrScope _harc_log_attrs({verbosity}, {id});").ok();
+        }
         if matches!(sev.as_str(), "DEBUG" | "INFO") {
             self.pad(depth + 1);
             writeln!(self.out, "if (harc_rt::log::harc_log_enabled(\"{sev}\")) {{").ok();

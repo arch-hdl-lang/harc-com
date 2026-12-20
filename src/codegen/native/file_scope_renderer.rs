@@ -563,7 +563,7 @@ impl Emitter {
             writeln!(self.out, "{INDENT}uint64_t _trace_time = 0;").ok();
             writeln!(self.out, "{INDENT}int errors = 0;").ok();
             writeln!(self.out, "{INDENT}bool _fatal = false;").ok();
-            writeln!(self.out, "{INDENT}int cycle_count = 0;").ok();
+            writeln!(self.out, "{INDENT}uint64_t cycle_count = 0;").ok();
             writeln!(self.out, "{INDENT}harc_rt::trace::HarcTraceWriter trace;").ok();
             writeln!(self.out, "{INDENT}harc_rt::log::HarcLogContext log_ctx;").ok();
             writeln!(self.out, "{INDENT}harc_rt::random::HarcRng rng;").ok();
