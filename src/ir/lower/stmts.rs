@@ -4712,6 +4712,9 @@ impl FuncBuilder<'_> {
                 }
             }
             ExprKind::Ident(root) => {
+                if self.lookup(&root.name).is_some() {
+                    return None;
+                }
                 if let Some(&sb) = self.ctx.scoreboard_fields.get(&root.name) {
                     return Some((sb, root.name.clone(), None));
                 }
@@ -4745,7 +4748,12 @@ impl FuncBuilder<'_> {
         // (`_tb.top.sb`) — strip it so both bindings resolve through
         // `component_fields` by the bare head name.
         let raw = super::components::dotted_path(e)?;
+        let explicit_tb = raw.len() >= 2 && Some(raw[0].as_str()) == self.ctx.tb_field.as_deref()
+            && self.ctx.component_fields.contains_key(&raw[1]);
         let path = self.strip_tb_prefix(&raw).to_vec();
+        if !explicit_tb && self.lookup(&path[0]).is_some() {
+            return None;
+        }
         if path.len() < 2 {
             return None;
         }

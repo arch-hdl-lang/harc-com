@@ -5939,7 +5939,12 @@ impl FuncBuilder<'_> {
         //     impl-for desugaring prepends `_tb`), so the instance name
         //     is the middle segment.
         let instance = match &*target.kind {
-            ExprKind::Ident(root) => root.name.clone(),
+            ExprKind::Ident(root) => {
+                if self.lookup(&root.name).is_some() {
+                    return None;
+                }
+                root.name.clone()
+            }
             ExprKind::Field {
                 target: inner,
                 name: mid,
@@ -6037,7 +6042,12 @@ impl FuncBuilder<'_> {
             return None;
         };
         let instance = match &*target.kind {
-            ExprKind::Ident(root) => root.name.clone(),
+            ExprKind::Ident(root) => {
+                if self.lookup(&root.name).is_some() {
+                    return None;
+                }
+                root.name.clone()
+            }
             ExprKind::Field {
                 target: inner,
                 name: mid,
