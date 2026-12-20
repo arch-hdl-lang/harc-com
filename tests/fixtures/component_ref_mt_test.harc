@@ -41,6 +41,7 @@ test SharedHandles
     let bus1 : DummyBus = bind dut
     let first : Writer active = bind bus1
     let second : Writer active = bind bus1
+    let alternate : Board
     let board : Board
     let ticker : Ticker
     clock clk = SysDomain
@@ -61,6 +62,21 @@ test SharedHandles
         wait 2 cycles
         assert board.count == 10 else fail("count=${board.count}")
         assert ticker.seen == 11 else fail("actor callback duplicated or lost")
+        // Rebind between actor phases: subsequent requests must mutate the
+        // new target, while the old shared target retains its previous state.
+        second.board = ref alternate
+        emit second.req(20)
+        wait 2 cycles
+        assert alternate.count == 1 else fail("rebound actor missed new target")
+        assert board.count == 10 else fail("rebound actor changed old target")
+        first.board = ref second.board
+        emit first.req(10)
+        wait 2 cycles
+        assert alternate.count == 2 else fail("ref-to-ref rebinding lost update")
+        let rebound_first = alternate.history.pop()
+        let rebound_second = alternate.history.pop()
+        assert rebound_first == 20 else fail("rebind order first")
+        assert rebound_second == 10 else fail("rebind order second")
         for i in 1 .. 5
             let a = board.history.pop()
             let b = board.history.pop()
