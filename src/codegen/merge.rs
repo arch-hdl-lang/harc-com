@@ -20,6 +20,9 @@ use crate::ast::*;
 /// still need their parsed files afterwards should clone at the call site,
 /// where the cost is visible.
 pub fn merge_for_sim(files: Vec<SourceFile>, pick: Option<&str>) -> Result<SourceFile, String> {
+    if let Err(error) = crate::component_privacy::validate(&files) {
+        return Err(error.render(&files));
+    }
     // Index test bases by name and collect extends targeting tests.
     let mut tests: std::collections::HashMap<String, (TestDecl, SourceId)> =
         std::collections::HashMap::new();
@@ -35,7 +38,43 @@ pub fn merge_for_sim(files: Vec<SourceFile>, pick: Option<&str>) -> Result<Sourc
         }
     }
 
-    for file in files {
+    // The parser cannot distinguish `extend X on ...` from a test
+    // extension until all declarations are available. Resolve it here.
+    let mut component_names = std::collections::HashSet::new();
+    let mut test_names = std::collections::HashSet::new();
+    for f in &files {
+        for item in &f.items {
+            match item {
+                Item::Agent(c) | Item::Env(c) | Item::Scoreboard(c) | Item::Sequencer(c) => {
+                    component_names.insert(c.name.name.clone());
+                }
+                Item::Transactor(c) => { component_names.insert(c.name.name.clone()); }
+                Item::Test(t) => { test_names.insert(t.name.name.clone()); }
+                _ => {}
+            }
+        }
+    }
+    for mut file in files {
+        for item in &mut file.items {
+            if let Item::Extend(e) = item {
+                if e.target.segments.len() == 1 {
+                    let target = &e.target.segments[0].name;
+                    if component_names.contains(target) && !test_names.contains(target) {
+                        if let ExtendBody::Test(items) = &mut e.body {
+                            let mut members = Vec::new();
+                            for item in std::mem::take(items) {
+                                match item {
+                                    TestItem::Stmt(Stmt { kind: StmtKind::On(h), .. }) =>
+                                        members.push(ComponentItem::OnHandler(h)),
+                                    _ => return Err(format!("component extension `{target}` must contain component members")),
+                                }
+                            }
+                            e.body = ExtendBody::Component(members);
+                        }
+                    }
+                }
+            }
+        }
         let SourceFile {
             items: file_items,
             item_sources: file_item_sources,

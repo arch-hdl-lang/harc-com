@@ -1749,6 +1749,9 @@ fn cmd_check(files: Vec<PathBuf>, ast: bool) -> Result<()> {
             None => report,
         });
     }
+    if let Err(error) = harc::component_privacy::validate(&parsed_files) {
+        return Err(miette::miette!("{}", error.render(&parsed_files)));
+    }
     report_component_copy_warnings(&parsed_files);
     if !ast {
         println!(

@@ -3,6 +3,7 @@ pub mod check_backends;
 pub mod codegen;
 pub mod constraints;
 pub mod component_copies;
+pub mod component_privacy;
 pub mod dev_graph;
 pub mod diagnostics;
 pub mod graph;

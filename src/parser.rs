@@ -958,7 +958,15 @@ impl Parser {
         existing_items: &[ComponentItem],
     ) -> Result<ComponentItem, CompileError> {
         let doc = self.consume_outer_doc();
-        match self.peek_kind() {
+        let visibility = if self.check_ident("private")
+            && !self.peek2().is_some_and(|t| t.kind == TokenKind::Colon)
+        {
+            self.advance();
+            MemberVisibility::Private
+        } else {
+            MemberVisibility::Public
+        };
+        let mut item = match self.peek_kind() {
             Some(TokenKind::Setup | TokenKind::Check | TokenKind::Teardown)
                 if component_kind == ComponentKind::Testbench =>
             {
@@ -1002,7 +1010,15 @@ impl Parser {
             Some(TokenKind::Apply) => Ok(ComponentItem::Apply(self.parse_apply()?)),
             Some(TokenKind::Watchdog) => Ok(ComponentItem::Watchdog(self.parse_watchdog()?)),
             _ => Ok(ComponentItem::Field(self.parse_component_field(doc)?)),
+        }?;
+        match &mut item {
+            ComponentItem::Field(f) => f.visibility = visibility,
+            ComponentItem::Hookable(m) => m.visibility = visibility,
+            _ if visibility != MemberVisibility::Public => return Err(CompileError::general(
+                "visibility applies only to component fields and methods".into(), self.peek_span())),
+            _ => {}
         }
+        Ok(item)
     }
 
     fn parse_testbench_let_field(
@@ -1023,6 +1039,7 @@ impl Parser {
             ));
         }
         Ok(ComponentField {
+            visibility: MemberVisibility::Public,
             name: l.name,
             direction: None,
             ty: l.ty.expect("checked above"),
@@ -1315,6 +1332,7 @@ impl Parser {
             .or(bound_to.as_ref().map(|t| t.span()))
             .unwrap_or(ty.span());
         Ok(ComponentField {
+            visibility: MemberVisibility::Public,
             name,
             direction,
             ty,
@@ -1435,6 +1453,7 @@ impl Parser {
         let stmts = self.parse_stmt_list_until_end()?;
         let end = self.expect_hookable_end(&name.name)?;
         Ok(HookableMethod {
+            visibility: MemberVisibility::Public,
             name,
             params,
             return_ty,
@@ -1492,6 +1511,7 @@ impl Parser {
         }
         let end = self.expect_end(TokenKind::Function, &name.name)?;
         Ok(HookableMethod {
+            visibility: MemberVisibility::Public,
             name,
             params,
             return_ty,
@@ -1881,7 +1901,7 @@ impl Parser {
             // `On` would be reachable here too, but the test-body arm above
             // already claims it (the dispatcher disambiguates structurally,
             // not by target-kind lookup). Keep the component-only tokens.
-            Some(TokenKind::Connect) | Some(TokenKind::Hookable) => {
+            Some(TokenKind::Connect) | Some(TokenKind::Hookable) | Some(TokenKind::Function) => {
                 let mut items = Vec::new();
                 while !self.check_end_keyword() {
                     items.push(self.parse_component_item(
@@ -1889,6 +1909,13 @@ impl Parser {
                         "<extend>",
                         &items,
                     )?);
+                }
+                ExtendBody::Component(items)
+            }
+            _ if self.check_ident("private") => {
+                let mut items = Vec::new();
+                while !self.check_end_keyword() {
+                    items.push(self.parse_component_item(ComponentKind::Env, "<extend>", &items)?);
                 }
                 ExtendBody::Component(items)
             }

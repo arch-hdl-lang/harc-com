@@ -595,6 +595,7 @@ fn print_component_item(out: &mut String, it: &ComponentItem, depth: usize) {
             print_doc(out, &f.doc, depth);
             if !f.probes.is_empty() {
                 pad(out, depth);
+                if f.visibility == MemberVisibility::Private { write!(out, "private ").ok(); }
                 write!(out, "let {} : ", f.name.name).ok();
                 print_type(out, &f.ty);
                 writeln!(out).ok();
@@ -606,6 +607,10 @@ fn print_component_item(out: &mut String, it: &ComponentItem, depth: usize) {
                 return;
             }
             pad(out, depth);
+            match f.visibility {
+                MemberVisibility::Private => write!(out, "private ").ok(),
+                MemberVisibility::Public => None,
+            };
             write!(out, "{} : ", f.name.name).ok();
             if let Some(d) = f.direction {
                 let s = match d {
@@ -666,6 +671,10 @@ fn print_component_item(out: &mut String, it: &ComponentItem, depth: usize) {
             // methods use `end function [<name>]` so the closer
             // mirrors the opener.
             pad(out, depth);
+            match h.visibility {
+                MemberVisibility::Private => write!(out, "private ").ok(),
+                MemberVisibility::Public => None,
+            };
             if h.is_hookable {
                 write!(out, "hookable {}", h.name.name).ok();
             } else {
