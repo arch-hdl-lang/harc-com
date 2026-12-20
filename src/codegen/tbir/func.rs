@@ -3065,6 +3065,19 @@ fn emit_stmt(
     let names = cx.names;
     match s {
         Stmt::Assign(l, e) => {
+            if let Some(resolved) = &func.sv_assignments {
+                let location = func.blocks.iter().enumerate().find_map(|(block, body)| {
+                    body.stmts.iter().position(|stmt| std::ptr::eq(stmt, s))
+                        .map(|statement| (block, statement))
+                }).ok_or_else(|| EmitError("SV assignment lost original statement identity".into()))?;
+                let row = resolved.iter().find(|row| row.block.index() == location.0
+                    && row.statement == location.1 && row.destination == *l)
+                    .ok_or_else(|| EmitError("SV assignment has no resolved expression".into()))?;
+                let name = local_cpp_name(cx, *l)?;
+                let value = super::sv_integer::render_sink(&row.expression, &|leaf| expr_cpp(cx, leaf))?;
+                writeln!(out, "{pad}{name} = {value};").ok();
+                return Ok(());
+            }
             // TransactorMethod call edge — the IR carries only the
             // call; the single-site backend expands it here into v1's
             // blocking req/rsp wire protocol (the verifier pinned the
@@ -9158,6 +9171,7 @@ mod lifecycle_classifier_tests {
             ret: None,
             implicit_returns: vec![],
             assignment_sources: Vec::new(),
+            sv_assignments: None,
             testbench_record_locals: vec![],
         }
     }

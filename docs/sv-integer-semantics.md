@@ -1,9 +1,45 @@
 # Integral expression contract for #941
 
-**Status: proposed target semantics, not implemented HARC behavior.** This first
-stage establishes the contract and executable SystemVerilog reference cases.
-Passing the SV oracle does not establish HARC conformance. Subsequent compiler
-changes must compare HARC results against these cases before switching defaults.
+**Status: partially implemented behind an explicit experimental mode.** Legacy
+semantics remain the default. The supported scalar runtime subset below is tested;
+this is not a claim of complete HARC/SV conformance and does not close #941.
+
+### Experimental code generation
+
+```sh
+harc sim --integer-semantics sv --sv tests/dut/top_counter.sv --top Top \
+  tests/fixtures/sv_integer_codegen_test.harc --outdir /tmp/harc-sv-integers
+```
+
+`--integer-semantics legacy` is the default. SV mode prepares a separate program
+with resolved assignment trees and corrected inferred local storage types. TB-IR
+renders explicit extensions, truncations and signedness conversions, masks each
+operation to its effective width, guards oversized shifts, and implements signed
+comparisons/storage without C++ signed overflow or out-of-range signed casts.
+The input program is not mutated. Generated C++ identifies `sv-scalar-v1`; the
+mode participates in the CLI native build fingerprint to prevent cross-mode
+binary reuse.
+
+This stage supports 1–64-bit scalar local assignments, ordinary arithmetic except
+`/` and `%`, bitwise/logical/comparison/conditional expressions within assignments,
+logging of local values, and fixed cycle waits. `>>` is logical in SV mode even
+for signed values. Arithmetic-right-shift `>>>` syntax is not implemented yet.
+Fixed waits retain their existing lowered literal scheduling behavior; they are
+not an additional source-expression sizing context.
+
+Unresolved assignments, wider values, division/remainder, assertion/branch/loop
+statements, DUT accesses, host state, constraints, and other schemas are rejected.
+Calls and explicit source width methods/casts remain outside the source adapter.
+Only monolithic TB-IR emission is enabled; native/v1, split/common layouts,
+multithreaded emission, cosimulation, and `--check-backends` are rejected. The mode
+never falls back silently to legacy expression emission. `harc check` still uses
+the existing lowering rules; it does not certify SV-mode support.
+
+The original reporter must run their regression suite before #941 is closed.
+The current subset is sufficient for the issue's small reproducer, not a general
+large-testbench migration. Unsupported diagnostics and changed checker results
+must be triaged before expanding support or changing defaults. In particular,
+narrow complements assigned wide and signed `>>` intentionally change values.
 
 ### Implemented inspection stage
 
@@ -46,9 +82,9 @@ untyped local initialized solely from an unsized literal.
 
 The typed expression representation is separate from executable `Expr` until
 the emitter can consume resolved operations. In this preview existing `Shr`
-means the proposed logical shift, not today's signed runtime behavior. Full
-arithmetic-shift syntax, wide literal values, all use-site contexts, and codegen
-integration remain subsequent steps; the preview must not be used as evidence
+means the proposed logical shift, also used by the experimental SV runtime mode. Full
+arithmetic-shift syntax, wide literal values, and remaining use-site/codegen
+contexts remain subsequent steps; the preview must not be used as evidence
 of runtime conformance.
 
 Issue: https://github.com/arch-hdl-lang/harc-com/issues/941

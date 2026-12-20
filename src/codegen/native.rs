@@ -1833,6 +1833,9 @@ fn prepare_suite<'a>(
     opts: &EmitOpts,
     suite_probe_catalog: Option<&crate::codegen::sv_stub::DutProbeCatalog>,
 ) -> Result<SuitePrep<'a>, EmitError> {
+    if opts.sv_integer_semantics {
+        return Err(EmitError("SV integer semantics requires the TB-IR backend".into()));
+    }
     if file.items.iter().any(|item| {
         let fields = match item {
             Item::Agent(c) | Item::Env(c) | Item::Scoreboard(c) | Item::Sequencer(c) => &c.items,
@@ -2554,6 +2557,9 @@ fn emitter_from_seed(seed: EmitterSeed) -> Emitter {
 }
 
 pub fn emit_with_opts(file: &SourceFile, opts: EmitOpts) -> Result<String, EmitError> {
+    if opts.sv_integer_semantics {
+        return Err(EmitError("SV integer semantics requires the TB-IR backend".into()));
+    }
     emit_with_opts_and_probe_catalog(file, opts, None)
 }
 

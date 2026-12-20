@@ -50,6 +50,14 @@ enum CodegenKind {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+enum IntegerSemantics {
+    #[default]
+    Legacy,
+    /// Experimental supported SV scalar subset; unsupported expressions error.
+    Sv,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
 enum CppSplit {
     /// Preserve the current single generated C++ translation unit.
     #[default]
@@ -166,6 +174,10 @@ enum Cmd {
         /// with a structured error.
         #[arg(long, value_enum)]
         codegen: Option<CodegenKind>,
+        /// Integer expression semantics. SV mode is experimental and fails on
+        /// unsupported constructs; legacy preserves current behavior.
+        #[arg(long, value_enum, default_value_t = IntegerSemantics::Legacy)]
+        integer_semantics: IntegerSemantics,
         /// Split generated C++ output. `tests` writes one dispatcher plus
         /// grouped C++ translation units for the tests so Verilator can
         /// compile generated HARC test objects independently.
@@ -629,6 +641,7 @@ fn main() -> Result<()> {
             test,
             compile_scope,
             codegen,
+            integer_semantics,
             cpp_split,
             cpp_split_group_size,
             emit_jobs,
@@ -683,6 +696,12 @@ fn main() -> Result<()> {
                     lib_dir: z3_lib_dir.clone(),
                 };
                 let codegen = effective_codegen(codegen);
+                if integer_semantics == IntegerSemantics::Sv
+                    && (codegen != CodegenKind::Tbir || cpp_split != CppSplit::Off
+                        || check_backends || cosim.is_some() || mt)
+                {
+                    return Err(miette::miette!("--integer-semantics sv currently requires monolithic TB-IR emission without --mt, --cosim, or --check-backends"));
+                }
                 // Name the missing/unreadable path and its flag up front,
                 // instead of a bare OS error from deep inside the build.
                 for (flag, paths) in [
@@ -773,6 +792,7 @@ fn main() -> Result<()> {
                         dut.clone(),
                         Vec::new(),
                         cosim.clone(),
+                        integer_semantics == IntegerSemantics::Sv,
                     )
                 }
             })
@@ -2798,6 +2818,7 @@ fn cmd_sim(
     catalog_sv: Vec<PathBuf>,
     // `--cosim dpi`: simulator-owned-time DPI-C co-sim (spec §10).
     cosim: Option<String>,
+    sv_integer_semantics: bool,
 ) -> Result<()> {
     validate_param_overrides(&params)?;
 
@@ -3110,6 +3131,9 @@ fn cmd_sim(
         .collect::<Vec<_>>();
     build_profile_inputs.push(format!("harc_version={}", env!("CARGO_PKG_VERSION")));
     build_profile_inputs.push(format!("backend={codegen_identity}"));
+    if sv_integer_semantics {
+        build_profile_inputs.push("integer_semantics=sv-scalar-v1".to_string());
+    }
     build_profile_inputs.push(format!("layout={layout_identity}"));
     build_profile_inputs.push(format!(
         "top={}",
@@ -3185,6 +3209,7 @@ fn cmd_sim(
     let mut native_build_identity =
         harc::codegen::common_artifacts::build_profile_fingerprint(mt, &build_profile_inputs);
     let emit_opts = harc::codegen::emission::EmitOpts {
+        sv_integer_semantics,
         mt,
         vec_lane_widths,
         dut_port_widths,
@@ -4080,6 +4105,7 @@ fn cmd_sim_check_backends(
         dut.clone(),
         sv.clone(),
         None,
+        false,
     )?;
 
     eprintln!("--check-backends: running Verilator (`--sv`) backend...");
@@ -4113,6 +4139,7 @@ fn cmd_sim_check_backends(
         dut.clone(),
         Vec::new(),
         None,
+        false,
     )?;
 
     if emit_only {

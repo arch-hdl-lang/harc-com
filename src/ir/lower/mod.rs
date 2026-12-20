@@ -4176,6 +4176,7 @@ fn lower_program_impl(
                     });
                     prog.functions.push(TbFunction {
                         assignment_sources: Vec::new(),
+                        sv_assignments: None,
                         id: function,
                         name: format!("tb_method_{}_{}", id.0, method.name.name),
                         kind: FunctionKind::TestbenchMethod {
@@ -7532,6 +7533,7 @@ fn lower_test(
         let id = FunctionId(prog.functions.len() as u32);
         prog.functions.push(TbFunction {
             assignment_sources: Vec::new(),
+            sv_assignments: None,
             id,
             name: format!("sample_{}_{}", t.name.name, field),
             kind: FunctionKind::SamplerAuto { covgroup: *cg },
@@ -10031,6 +10033,7 @@ fn declare_tb_record_fields(b: &mut FuncBuilder<'_>, ctx: &LowerCtx) {
 pub(crate) fn placeholder_function(id: FunctionId) -> TbFunction {
     TbFunction {
         assignment_sources: Vec::new(),
+        sv_assignments: None,
         id,
         name: format!("_pending_{}", id.0),
         kind: FunctionKind::TestHook {
@@ -10536,6 +10539,7 @@ impl FuncBuilder<'_> {
             .collect();
         Ok(TbFunction {
             assignment_sources,
+            sv_assignments: None,
             id,
             name,
             kind,
