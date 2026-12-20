@@ -125,13 +125,15 @@ pub fn merge_for_sim(files: Vec<SourceFile>, pick: Option<&str>) -> Result<Sourc
         items.push(Item::Test(test));
         item_sources.push(source);
     }
-    Ok(SourceFile {
+    let mut merged = SourceFile {
         items,
         item_sources,
         sources,
         inner_doc: None,
         frontmatter: None,
-    })
+    };
+    crate::component_copies::analyze(std::slice::from_mut(&mut merged), true);
+    Ok(merged)
 }
 
 /// Return a synthetic source file containing all non-test items and only the

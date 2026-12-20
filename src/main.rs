@@ -1710,6 +1710,20 @@ fn validate_check_backend_codegen_limitations(path: &PathBuf, src: &str) -> Resu
     Ok(())
 }
 
+fn report_component_copy_warnings(files: &[harc::ast::SourceFile]) {
+    for warning in harc::component_copies::warnings(files) {
+        let source = files.iter().find_map(|f| f.source_for_id(warning.source));
+        let location = source.map(|s| {
+            let offset = warning.span.start_usize().min(s.text.len());
+            let prefix = &s.text.as_bytes()[..offset];
+            let line = prefix.iter().filter(|&&b| b == b'\n').count() + 1;
+            let col = prefix.iter().rposition(|&b| b == b'\n').map_or(offset + 1, |i| offset - i);
+            format!("{}:{line}:{col}", s.name)
+        }).unwrap_or_else(|| "<unknown source>".into());
+        eprintln!("{location}: warning: implicit value copy of `{}` ({}) creates independent state; use `copy(...)` to acknowledge or a `ref` field to share state", warning.component, warning.reason);
+    }
+}
+
 fn cmd_check(files: Vec<PathBuf>, ast: bool) -> Result<()> {
     let mut total_items = 0;
     let mut parsed_files = Vec::with_capacity(files.len());
@@ -1735,6 +1749,7 @@ fn cmd_check(files: Vec<PathBuf>, ast: bool) -> Result<()> {
             None => report,
         });
     }
+    report_component_copy_warnings(&parsed_files);
     if !ast {
         println!(
             "ok: {} file(s), {} top-level item(s)",
@@ -1786,6 +1801,7 @@ fn cmd_dump_ir(files: Vec<PathBuf>, pass: Option<String>, profile: Option<String
     let extra_files = resolve_use_imports(&parsed_files, files.first());
     let mut all_files = parsed_files;
     all_files.extend(extra_files);
+    report_component_copy_warnings(&all_files);
     let merged = harc::codegen::merge::merge_for_sim(all_files, None)
         .map_err(|e| miette::miette!("{}", e))?;
     let prog = lower_tbir(&merged)?;
@@ -2976,6 +2992,7 @@ fn cmd_sim(
     let extra_files = resolve_use_imports(&parsed_files, files.first());
     let mut all_files = parsed_files;
     all_files.extend(extra_files);
+    report_component_copy_warnings(&all_files);
     let parse_elapsed = parse_elapsed + imports_started.elapsed();
 
     let merge_started = Instant::now();
