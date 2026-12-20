@@ -1,5 +1,10 @@
 # HARC v1 Specification
 
+> **Planned integer semantics change (#941):** The proposed
+> [SV integral expression contract](docs/sv-integer-semantics.md) defines the
+> target sizing, signedness, and shift behavior. It is not implemented by this
+> documentation/test stage; existing behavior below remains the current contract.
+
 *A verification language paired with the ARCH HDL — the **harness** for stimulus, properties, coverage, and testbench architecture.*
 
 > **HARC** = "harness of ARCh". File extension `.harc`, CLI `harc`. Pronounced as a single syllable.

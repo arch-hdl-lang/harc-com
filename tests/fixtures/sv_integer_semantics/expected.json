@@ -1,0 +1,98 @@
+{
+  "issue_shift": {
+    "width": 64,
+    "hex": "0000010000000000"
+  },
+  "issue_not": {
+    "width": 64,
+    "hex": "fffffffffffffff0"
+  },
+  "issue_nested": {
+    "width": 64,
+    "hex": "0000000000000080"
+  },
+  "narrow_shift": {
+    "width": 8,
+    "hex": "00"
+  },
+  "narrow_not": {
+    "width": 8,
+    "hex": "f0"
+  },
+  "narrow_nested": {
+    "width": 8,
+    "hex": "00"
+  },
+  "concat_boundary": {
+    "width": 64,
+    "hex": "0000000000000000"
+  },
+  "signed_logical": {
+    "width": 8,
+    "hex": "40"
+  },
+  "signed_arithmetic": {
+    "width": 8,
+    "hex": "c0"
+  },
+  "unsigned_arithmetic": {
+    "width": 8,
+    "hex": "40"
+  },
+  "signed_negative_count": {
+    "width": 8,
+    "hex": "00"
+  },
+  "arithmetic_context": {
+    "width": 9,
+    "hex": "100"
+  },
+  "arithmetic_narrow": {
+    "width": 8,
+    "hex": "00"
+  },
+  "comparison_context": {
+    "width": 1,
+    "hex": "1"
+  },
+  "ternary_context": {
+    "width": 9,
+    "hex": "100"
+  },
+  "wide_count": {
+    "width": 64,
+    "hex": "0000010000000000"
+  },
+  "count64": {
+    "width": 64,
+    "hex": "0000000000000000"
+  },
+  "count65": {
+    "width": 65,
+    "hex": "00000000000000000"
+  },
+  "count128": {
+    "width": 128,
+    "hex": "00000000000000000000000000000000"
+  },
+  "count129": {
+    "width": 129,
+    "hex": "000000000000000000000000000000000"
+  },
+  "edge64": {
+    "width": 64,
+    "hex": "8000000000000000"
+  },
+  "edge65": {
+    "width": 65,
+    "hex": "10000000000000000"
+  },
+  "edge128": {
+    "width": 128,
+    "hex": "80000000000000000000000000000000"
+  },
+  "edge129": {
+    "width": 129,
+    "hex": "100000000000000000000000000000000"
+  }
+}
