@@ -186,3 +186,39 @@ end extend T
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn empty_inputs_are_safe_in_every_position() {
+    let types =
+        "package P\n agent Vault\n private value : uint<8>\n end agent Vault\nend package P\n";
+    let empty = "// no declarations\n";
+    for texts in [[empty, types, ""], [types, "", empty], ["", empty, types]] {
+        let files: Vec<_> = texts.iter().map(|s| parse(s)).collect();
+        assert!(semantic::check(&files).is_empty());
+        assert!(harc::component_privacy::diagnostics(&files).is_empty());
+        harc::codegen::merge::merge_for_check(files.clone()).unwrap();
+        let mut normalized = files;
+        component_namespace::normalize(&mut normalized).unwrap();
+        component_namespace::normalize(&mut normalized).unwrap();
+        assert_eq!(normalized.iter().filter(|f| f.items.is_empty()).count(), 2);
+    }
+    let dir = std::env::temp_dir().join(format!("harc-empty-package-input-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let types_path = dir.join("types.harc");
+    let empty_path = dir.join("empty.harc");
+    std::fs::write(&types_path, types).unwrap();
+    std::fs::write(&empty_path, empty).unwrap();
+    for paths in [[&types_path, &empty_path], [&empty_path, &types_path]] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_harc"))
+            .arg("check")
+            .args(paths)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

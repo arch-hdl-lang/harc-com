@@ -1209,7 +1209,7 @@ pub fn normalize(files: &mut [SourceFile]) -> Result<(), NamespaceError> {
     }
     let mut member_types = HashMap::new();
     let mut hook_params = HashMap::new();
-    for f in files.iter() {
+    for f in files.iter().filter(|f| !f.items.is_empty()) {
         let mut rw = Rewrite {
             registry: &registry,
             package: String::new(),
@@ -1228,7 +1228,7 @@ pub fn normalize(files: &mut [SourceFile]) -> Result<(), NamespaceError> {
     let mut test_bindings: HashMap<String, Vec<String>> = HashMap::new();
     let mut test_imports: HashMap<String, Vec<UseDecl>> = HashMap::new();
     let mut test_types: HashMap<String, HashMap<String, Option<String>>> = HashMap::new();
-    for f in files.iter() {
+    for f in files.iter().filter(|f| !f.items.is_empty()) {
         let mut rw = Rewrite {
             registry: &registry,
             package: String::new(),
