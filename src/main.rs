@@ -371,9 +371,9 @@ enum Cmd {
         /// Log verbosity threshold (spec §7.7): LOW, MEDIUM, HIGH, DEBUG or
         /// FULL (case-insensitive). Only messages whose verbosity is at or
         /// below it print; `error`/`fatal` always print. Default MEDIUM:
-        /// `warn`/`info` (MEDIUM) print, `debug` (HIGH) is hidden until
-        /// `--verbosity HIGH` or above. Suppressed messages are still
-        /// recorded in the semantic trace. Forwarded to the simulation as
+        /// `info` (MEDIUM) prints, `debug` (HIGH) is hidden until
+        /// `--verbosity HIGH` or above. Warnings always print. Suppressed
+        /// reports are omitted from traces. Forwarded to the simulation as
         /// `HARC_VERBOSITY` (both legs under `--check-backends`).
         #[arg(long, value_enum, ignore_case = true)]
         verbosity: Option<Verbosity>,

@@ -384,7 +384,9 @@ int run_TbReactivePostEval(int argc, char** argv) {
                         sim_log_line("FAIL", "collector queue not drained: %lld", harc_rt::harc_printf_ll(((uint64_t)collector.samples.size())));
                         ctx.errors++;
                     }
-                    sim_log_line("INFO", "ALL TESTS PASSED - testbench_periodic_post_eval");
+                    if (harc_rt::log::harc_log_enabled("INFO")) {
+                        sim_log_line("INFO", "ALL TESTS PASSED - testbench_periodic_post_eval");
+                    }
                     __done = true;
                     break;
                 }

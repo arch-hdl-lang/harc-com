@@ -310,7 +310,9 @@ int run_TlmTargetThreadIfTest(int argc, char** argv) {
                         sim_log_line("FAIL", "target TLM prep_acc mismatch got=%lld, expected 54", harc_rt::harc_printf_ll(target.prep_acc));
                         ctx.errors++;
                     }
-                    sim_log_line("INFO", "PASS: HARC target-side TLM thread loop-prepared response state");
+                    if (harc_rt::log::harc_log_enabled("INFO")) {
+                        sim_log_line("INFO", "PASS: HARC target-side TLM thread loop-prepared response state");
+                    }
                     __done = true;
                     break;
                 }

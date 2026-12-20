@@ -36,8 +36,18 @@ fn cxx() -> Option<String> {
 const PROBE: &str = r#"#include "harc_log_rt.h"
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
+#include <string>
 
 using namespace harc_rt::log;
+
+static void report(FILE* f, harc_rt::trace::HarcTraceWriter* trace, uint64_t cycle, const char* sev, const char* fmt, ...) {
+    HARC_RT_LOG_PRINTF(f, trace, cycle, sev, fmt);
+}
+
+static void report_file(FILE* f, uint64_t cycle, const char* sev, const char* fmt, ...) {
+    HARC_RT_LOG_FILE_ONLY_PRINTF(f, cycle, sev, fmt);
+}
 
 static void enabled(const char* label, const char* sev, int verbosity, const char* id) {
     HarcLogAttrScope scope(verbosity, id);
@@ -62,6 +72,53 @@ static int run_b(int, char**) {
 
 int main(int argc, char** argv) {
     const char* mode = argc > 1 ? argv[1] : "";
+    if (std::strcmp(mode, "long") == 0) {
+        HarcLogContext ctx;
+        harc_rt::trace::HarcTraceWriter trace;
+        trace.open_env();
+        for (size_t n : {size_t(4095), size_t(4096), size_t(10000)}) {
+            std::string message(n, 'x');
+            report(ctx.sim_log, &trace, uint64_t(4294967297ULL), "INFO", "%s:%zu", message.c_str(), n);
+        }
+        report(ctx.sim_log, &trace, 1, "DEBUG", "%s", "HIDDEN");
+        std::string file_message(10000, 'y');
+        report_file(ctx.file("named.log"), 2, "INFO", "%s", file_message.c_str());
+        report_file(ctx.file("named.log"), 2, "DEBUG", "%s", "HIDDEN");
+        ctx.close_all();
+        trace.close();
+        return harc_log_failed() ? 1 : 0;
+    }
+    if (std::strcmp(mode, "flush") == 0) {
+        FILE* f = std::fopen("flush.log", "w");
+        if (!f) return 2;
+        harc_log_file_line(f, 1, "INFO", "first");
+        FILE* reader = std::fopen("flush.log", "r");
+        std::fseek(reader, 0, SEEK_END);
+        long first = std::ftell(reader);
+        harc_log_file_line(f, 2, "ERROR", "second");
+        std::fseek(reader, 0, SEEK_END);
+        long second = std::ftell(reader);
+        std::fclose(reader);
+        std::fclose(f);
+        std::printf("sizes=%ld,%ld\n", first, second);
+        return 0;
+    }
+    if (std::strcmp(mode, "suite_failure") == 0) {
+        HarcLogContext first;
+        harc_rt::trace::HarcTraceWriter trace1;
+        report(first.sim_log, &trace1, 1, "INFO", "%lc", wint_t(0xd800));
+        int failed = harc_finish_sim_run(first, trace1, 1, 0);
+        HarcLogContext second;
+        harc_rt::trace::HarcTraceWriter trace2;
+        int passed = harc_finish_sim_run(second, trace2, 1, 0);
+        return failed == 1 && passed == 0 ? 0 : 1;
+    }
+    if (std::strcmp(mode, "failure") == 0) {
+        HarcLogContext ctx;
+        harc_rt::trace::HarcTraceWriter trace;
+        report(ctx.sim_log, &trace, 1, "INFO", "%lc", wint_t(0xd800));
+        return harc_finish_sim_run(ctx, trace, 1, 0);
+    }
     if (std::strcmp(mode, "filter") == 0) {
         enabled("debug", "DEBUG", -1, nullptr);
         enabled("info", "INFO", -1, nullptr);
@@ -176,9 +233,9 @@ fn log_filter_honours_verbosity_verbosity_of_and_per_message_overrides() {
     ] {
         assert!(has(&d, line), "default: missing {line}:\n{d}");
     }
-    // --verbosity LOW hides info/warn but never error/fatal.
+    // --verbosity LOW hides info but never warning, error or fatal.
     let low = filter(&[("HARC_VERBOSITY", "low")]);
-    for line in ["info=0", "warn=0", "error=1", "fatal=1", "debug_low=1"] {
+    for line in ["info=0", "warn=1", "error=1", "fatal=1", "debug_low=1"] {
         assert!(has(&low, line), "LOW: missing {line}:\n{low}");
     }
     // --verbosity-of raises only the matching id ...
@@ -238,4 +295,58 @@ fn file_first_written_by_a_later_suite_test_starts_empty_each_run() {
     // sim.log is truncated per invocation too, then shared by both tests.
     let log = std::fs::read_to_string(cwd.join("sim.log")).expect("sim.log");
     assert_eq!(log.matches("[suite] test A").count(), 1, "{log}");
+}
+
+#[test]
+fn long_reports_reach_console_file_and_trace_without_truncation() {
+    let Some(probe) = build_probe("long") else { return; };
+    let out = run(&probe, &probe.dir, &["long"], &[("HARC_TRACE", "trace.jsonl")]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stdout = stdout(&out);
+    let file = std::fs::read_to_string(probe.dir.join("sim.log")).unwrap();
+    let trace = std::fs::read_to_string(probe.dir.join("trace.jsonl")).unwrap();
+    for n in [4095, 4096, 10000] {
+        let msg = format!("{}:{n}", "x".repeat(n));
+        assert!(stdout.contains(&msg) && file.contains(&msg) && trace.contains(&msg), "missing length {n}");
+    }
+    for dest in [&stdout, &file, &trace] {
+        assert!(!dest.contains("HIDDEN"));
+    }
+    let named = std::fs::read_to_string(probe.dir.join("named.log")).unwrap();
+    assert!(named.contains(&"y".repeat(10000)));
+    assert!(!named.contains("HIDDEN"));
+    assert!(stdout.contains(&"y".repeat(10000)));
+    assert!(stdout.contains("cycle:4294967297"));
+}
+
+#[test]
+fn file_reports_flush_on_errors_or_when_requested() {
+    let Some(probe) = build_probe("flush") else { return; };
+    for (env, buffered) in [(vec![("HARC_LOG_FLUSH", "0")], true), (vec![("HARC_LOG_FLUSH", "1")], false)] {
+        let out = run(&probe, &probe.dir, &["flush"], &env);
+        assert!(out.status.success());
+        let line = stdout(&out);
+        let sizes = line.trim().strip_prefix("sizes=").unwrap();
+        let (a, b) = sizes.split_once(',').unwrap();
+        let (a, b): (u64, u64) = (a.parse().unwrap(), b.parse().unwrap());
+        assert_eq!(a == 0, buffered);
+        assert!(b > a);
+    }
+}
+
+#[test]
+fn formatting_failure_fails_the_run() {
+    let Some(probe) = build_probe("failure") else { return; };
+    let out = run(&probe, &probe.dir, &["failure"], &[]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("log failure: formatting failed"));
+}
+
+#[test]
+fn formatting_failure_does_not_poison_next_suite_test() {
+    let Some(probe) = build_probe("suite_failure") else { return; };
+    let out = run(&probe, &probe.dir, &["suite_failure"], &[]);
+    assert!(out.status.success(), "{} {}", stdout(&out), String::from_utf8_lossy(&out.stderr));
+    assert!(stdout(&out).contains("1 TESTS FAILED"));
+    assert!(stdout(&out).contains("ALL TESTS PASSED"));
 }

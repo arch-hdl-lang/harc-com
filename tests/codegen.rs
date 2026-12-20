@@ -13284,34 +13284,34 @@ end test StableB"#,
     let expected = vec![
         (
             "stable__suite_api.hpp".to_string(),
-            "cc94ade36195021f".to_string(),
+            "cfd8e32d6d2b360a".to_string(),
         ),
         (
             "stable__runtime.cpp".to_string(),
-            "2460d205c27224f3".to_string(),
+            "ed89eb3adcfdbc1a".to_string(),
         ),
         (
             "stable__test_StableA.cpp".to_string(),
-            "312dd7ae04e59408".to_string(),
+            "08a01ab01762806a".to_string(),
         ),
         (
             "stable__test_StableB.cpp".to_string(),
-            "0f9d7022e37ca5ec".to_string(),
+            "6c203f822e9d6482".to_string(),
         ),
         (
             "stable__registry.cpp".to_string(),
-            "21a6f59c72b1c1f0".to_string(),
+            "4f468165f9515500".to_string(),
         ),
     ];
     assert_eq!(actual, expected);
-    assert_eq!(output.interface_abi, "8293cdb865955310");
+    assert_eq!(output.interface_abi, "4365b61f920910a5");
     assert_eq!(output.build_profile, "f11cada50936fa42");
     assert_eq!(
         output
             .artifact_plan
             .render_manifest(&output.interface_abi, &output.build_profile)
             .expect("render stable manifest"),
-        "{\"schema_version\":1,\"interface_abi\":\"8293cdb865955310\",\"build_profile\":\"f11cada50936fa42\",\"tests\":[\"StableA\",\"StableB\"],\"artifacts\":[\"stable__suite_api.hpp\",\"stable__runtime.cpp\",\"stable__test_StableA.cpp\",\"stable__test_StableB.cpp\",\"stable__registry.cpp\",\"harc_thread_rt.h\",\"harc_random_rt.h\",\"harc_queue_rt.h\",\"harc_trace_rt.h\",\"harc_log_rt.h\",\"harc_z3_rt.h\"]}\n"
+        "{\"schema_version\":1,\"interface_abi\":\"4365b61f920910a5\",\"build_profile\":\"f11cada50936fa42\",\"tests\":[\"StableA\",\"StableB\"],\"artifacts\":[\"stable__suite_api.hpp\",\"stable__runtime.cpp\",\"stable__test_StableA.cpp\",\"stable__test_StableB.cpp\",\"stable__registry.cpp\",\"harc_thread_rt.h\",\"harc_random_rt.h\",\"harc_queue_rt.h\",\"harc_trace_rt.h\",\"harc_log_rt.h\",\"harc_z3_rt.h\"]}\n"
     );
 }
 
@@ -13461,4 +13461,47 @@ end test EmptyPrefix"#,
         ]
     );
     assert_eq!(output.artifact_plan.manifest_filename(), "artifacts.json");
+}
+
+#[test]
+fn disabled_reports_guard_argument_expressions() {
+    let src = r#"
+test T
+    let dut : Top
+    run
+        let value : uint<32> = 7
+        log(debug, "debug ${value}")
+        log(info, "info ${value}", verbosity=FULL)
+        log(warn, "warning")
+    end run
+end test T
+"#;
+    let parsed = parse_source(src).expect("parse");
+    let merged = merge::merge_for_sim(vec![parsed], None).expect("merge");
+    let prog = harc::ir::lower::lower_program(&merged).expect("lower");
+    let cpp = tbir::emit(&prog, &merged, &cpp_tb::EmitOpts::default()).expect("emit");
+    for sev in ["DEBUG", "INFO"] {
+        let guard = format!("if (harc_rt::log::harc_log_enabled(\"{sev}\")) {{");
+        let call = format!("sim_log_line(\"{sev}\",");
+        let start = cpp.find(&guard).expect("guard");
+        let body = &cpp[start..];
+        assert!(body.find(&call).unwrap() < body.find('}').unwrap(), "{body}");
+    }
+    assert!(!cpp.contains("harc_log_enabled(\"WARN\")"));
+}
+
+#[test]
+fn native_logging_uses_attributes_and_wide_cycles() {
+    let source = parse_source(r#"
+test T
+    let dut : Top
+    run
+        log(debug, "message", verbosity=LOW, id="DRV")
+    end run
+end test T
+"#).expect("parse");
+    let cpp = cpp_tb::emit(&source).expect("emit");
+    assert!(cpp.contains("uint64_t cycle_count = 0;"));
+    assert!(cpp.contains("HarcLogAttrScope _harc_log_attrs(0, \"DRV\")"));
+    assert!(cpp.contains("if (harc_rt::log::harc_log_enabled(\"DEBUG\"))"));
 }

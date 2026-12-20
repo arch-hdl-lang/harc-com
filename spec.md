@@ -1629,7 +1629,7 @@ log(info, "...", id="AXI_DRV", verbosity=HIGH)
 | `info` | MEDIUM | yes |
 | `debug` | HIGH | no — must opt in via `--verbosity HIGH` or higher |
 
-The runtime exposes verbosity as a flag (`harc sim --verbosity HIGH`) and per-ID overrides (`--verbosity-of AXI_DRV=DEBUG`). Verbosity levels are LOW / MEDIUM / HIGH / DEBUG / FULL — only messages whose verbosity ≤ the runtime threshold print. The default threshold is MEDIUM. `error` and `fatal` always print regardless of threshold (they're test-result-bearing). A message hidden by the threshold is still recorded in the semantic trace.
+The runtime exposes verbosity as a flag (`harc sim --verbosity HIGH`) and per-ID overrides (`--verbosity-of AXI_DRV=DEBUG`). Verbosity levels are LOW / MEDIUM / HIGH / DEBUG / FULL — only messages whose verbosity ≤ the runtime threshold print. The default threshold is MEDIUM. `warn`, `error` and `fatal` always print regardless of threshold. A report hidden by the threshold is omitted from the semantic trace.
 
 **Message IDs are explicit.** A log call carries an ID only when it passes `id="..."` (a non-empty, non-interpolated string literal); there are no implicit component IDs. `--verbosity-of ID=LEVEL` (repeatable) matches that ID exactly and replaces the `--verbosity` threshold for those messages, in either direction; calls without a matching `id=` use `--verbosity`. A per-message `verbosity=LEVEL` replaces the severity's default verbosity. Neither affects `error`/`fatal`, which always print. `logf("path", ...)` file sinks obey the same filter as `log`: a message hidden by `--verbosity` / `--verbosity-of` is written to neither stdout nor the file.
 

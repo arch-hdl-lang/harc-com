@@ -275,7 +275,9 @@ int run_TlmBindRemapTest(int argc, char** argv) {
                         sim_log_line("FAIL", "updated read got 0x%08llx, expected 0xCAFEBABE", harc_rt::harc_printf_ll(updated));
                         ctx.errors++;
                     }
-                    sim_log_line("INFO", "ALL TESTS PASSED - tlm_bind_remap_test");
+                    if (harc_rt::log::harc_log_enabled("INFO")) {
+                        sim_log_line("INFO", "ALL TESTS PASSED - tlm_bind_remap_test");
+                    }
                     __done = true;
                     break;
                 }

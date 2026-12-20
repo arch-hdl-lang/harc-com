@@ -328,7 +328,9 @@ int run_AnalysisSinkConnectTest(int argc, char** argv) {
                         sim_log_line("FAIL", "coverage sum=%lld", harc_rt::harc_printf_ll(env.cov.sum));
                         ctx.errors++;
                     }
-                    sim_log_line("INFO", "PASS: analysis event connected to scoreboard and coverage-style sinks");
+                    if (harc_rt::log::harc_log_enabled("INFO")) {
+                        sim_log_line("INFO", "PASS: analysis event connected to scoreboard and coverage-style sinks");
+                    }
                     __done = true;
                     break;
                 }

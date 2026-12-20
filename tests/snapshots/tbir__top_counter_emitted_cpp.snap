@@ -230,7 +230,9 @@ int run_TopCounterTest(int argc, char** argv) {
                         sim_log_line("FAIL", "after reset: count_out=%lld, expected 0", harc_rt::harc_printf_ll(harc_rt::harc_read(dut->count_out)));
                         ctx.errors++;
                     }
-                    sim_log_line("INFO", "PASS: count=0 after reset");
+                    if (harc_rt::log::harc_log_enabled("INFO")) {
+                        sim_log_line("INFO", "PASS: count=0 after reset");
+                    }
                     harc_rt::harc_assign(dut->rst, 0);
                     harc_rt::harc_assign(dut->en, 1);
                     i = 1;
@@ -251,7 +253,9 @@ int run_TopCounterTest(int argc, char** argv) {
                     break;
                 }
                 case 5: {
-                    sim_log_line("INFO", "PASS: counter incremented 1..10 correctly");
+                    if (harc_rt::log::harc_log_enabled("INFO")) {
+                        sim_log_line("INFO", "PASS: counter incremented 1..10 correctly");
+                    }
                     harc_rt::harc_assign(dut->en, 0);
                     held = harc_rt::harc_read(dut->count_out);
                     _anon = 0;
@@ -285,7 +289,9 @@ int run_TopCounterTest(int argc, char** argv) {
                     break;
                 }
                 case 11: {
-                    sim_log_line("INFO", "PASS: counter holds at %lld when en=0", harc_rt::harc_printf_ll(held));
+                    if (harc_rt::log::harc_log_enabled("INFO")) {
+                        sim_log_line("INFO", "PASS: counter holds at %lld when en=0", harc_rt::harc_printf_ll(held));
+                    }
                     harc_rt::harc_assign(dut->en, 1);
                     i_2 = 1;
                     __bb = 14;
@@ -318,7 +324,9 @@ int run_TopCounterTest(int argc, char** argv) {
                     break;
                 }
                 case 17: {
-                    sim_log_line("INFO", "PASS: counter resumes correctly after re-enable");
+                    if (harc_rt::log::harc_log_enabled("INFO")) {
+                        sim_log_line("INFO", "PASS: counter resumes correctly after re-enable");
+                    }
                     harc_rt::harc_assign(dut->rst, 1);
                     co_await harc_rt::wait_cycles(_slot, (uint32_t)(1));
                     __bb = 20;
@@ -343,7 +351,9 @@ int run_TopCounterTest(int argc, char** argv) {
                         sim_log_line("FAIL", "mid-count reset: count_out=%lld, expected 0", harc_rt::harc_printf_ll(harc_rt::harc_read(dut->count_out)));
                         ctx.errors++;
                     }
-                    sim_log_line("INFO", "PASS: mid-count reset works");
+                    if (harc_rt::log::harc_log_enabled("INFO")) {
+                        sim_log_line("INFO", "PASS: mid-count reset works");
+                    }
                     __done = true;
                     break;
                 }

@@ -279,7 +279,9 @@ int run_WatchdogQuiesceTest(int argc, char** argv) {
         while (true) {
             switch (__bb) {
             case 0: {
-                sim_log_line("INFO", "[wdog %llu] producer seen=%lld", harc_rt::harc_printf_ull((uint64_t)cycle_count), harc_rt::harc_printf_ll(self.seen));
+                if (harc_rt::log::harc_log_enabled("INFO")) {
+                    sim_log_line("INFO", "[wdog %llu] producer seen=%lld", harc_rt::harc_printf_ull((uint64_t)cycle_count), harc_rt::harc_printf_ll(self.seen));
+                }
                 return;
                 break;
             }
@@ -364,7 +366,9 @@ int run_WatchdogQuiesceTest(int argc, char** argv) {
                     break;
                 }
                 case 9: {
-                    sim_log_line("INFO", "PASS: watchdog watched %lld emits without tripping", harc_rt::harc_printf_ll(prod.seen));
+                    if (harc_rt::log::harc_log_enabled("INFO")) {
+                        sim_log_line("INFO", "PASS: watchdog watched %lld emits without tripping", harc_rt::harc_printf_ll(prod.seen));
+                    }
                     __done = true;
                     break;
                 }
