@@ -537,6 +537,9 @@ fn emit_selected_tests(
         scaffold.has_probes,
         opts.cosim.as_ref(),
     );
+    if prog.components.iter().any(|c| c.fields.iter().any(|f| f.is_ref)) {
+        runtime::component_ref_helper(&mut out);
+    }
 
     // Transaction value-record structs, in declaration order. Mirrors
     // v1's `emit_record_struct` shape (field defaults as member
@@ -2450,6 +2453,7 @@ fn emit_on_handler_regs(
     }
     // Recurse into by-value sub-components (an env holding an agent).
     for f in &comp.fields {
+        if f.is_ref { continue; }
         if let ir::ComponentFieldKind::Sub { component: sub, .. } = &f.kind {
             let sub_path = format!("{inst_path}.{}", f.name);
             emit_on_handler_regs(
@@ -2714,6 +2718,7 @@ fn emit_nested_connects(
 ) {
     let comp = &prog.components[component.index()];
     for f in &comp.fields {
+        if f.is_ref { continue; }
         if let ir::ComponentFieldKind::Sub { component: sub, .. } = &f.kind {
             let sub_path = format!("{inst_path}.{}", f.name);
             let sub_comp = &prog.components[sub.index()];
@@ -3058,6 +3063,7 @@ pub(in crate::codegen::tbir) fn emit_lifecycle_checkers(
     // Recurse into by-value sub-components (an env holding an agent that
     // carries a watchdog / periodic handler).
     for f in &comp.fields {
+        if f.is_ref { continue; }
         if let ir::ComponentFieldKind::Sub { component: sub, .. } = &f.kind {
             let sub_path = format!("{inst_path}.{}", f.name);
             emit_lifecycle_checkers(

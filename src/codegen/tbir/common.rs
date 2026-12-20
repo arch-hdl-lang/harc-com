@@ -5609,6 +5609,9 @@ fn render_common_interface_template(plan: &CommonCppPlan) -> Result<String, Emit
     writeln!(out, "#include \"harc_trace_rt.h\"").ok();
     writeln!(out, "#include \"harc_log_rt.h\"").ok();
     writeln!(out).ok();
+    if prog.components.iter().any(|c| c.fields.iter().any(|f| f.is_ref)) {
+        super::runtime::component_ref_helper(&mut out);
+    }
     writeln!(out, "// === iface-begin ===").ok();
     if !plan.extern_declarations.is_empty() {
         writeln!(

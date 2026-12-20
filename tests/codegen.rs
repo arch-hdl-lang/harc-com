@@ -4321,7 +4321,7 @@ end test SeededSolverTest"#,
     );
     assert!(
         cpp.contains("uint64_t _pref_")
-            && cpp.contains("_s.add(_z_val == harc_z3_bv_value(_ctx, _pref_")
+            && cpp.contains("_harc_preferences.push_back(_z_val == harc_z3_bv_value(_ctx, _pref_")
             && cpp.contains("harc_rt::random::HarcSolverRetryPolicy _harc_rt_retry_policy;")
             && cpp.contains("harc_rt::random::harc_retry_without_preferences(")
             && cpp.contains("harc_rt::random::harc_retry_without_unique_history(")
@@ -4605,7 +4605,7 @@ end test SignedWideMixedSolverTest"#,
             && cpp.contains("_z_delta >= harc_z3_bv_signed_value(_ctx, ")
             && cpp.contains(", 128, 256)")
             && cpp.contains("_z_delta <= harc_z3_bv_signed_value(_ctx, ")
-            && cpp.contains("_s.add(_z_delta == harc_z3_bv_signed_value(_ctx, _pref")
+            && cpp.contains("_harc_preferences.push_back(_z_delta == harc_z3_bv_signed_value(_ctx, _pref")
             && cpp.contains(", 128, 256));"),
         "signed wide fields in a wider solver block should sign-extend domain bounds and preferences; got:\n{cpp}",
     );
@@ -6319,7 +6319,18 @@ fn all_fixtures_emit_cleanly() {
             Ok(m) => m,
             Err(_) => parsed.clone(),
         };
-        match cpp_tb::emit(&to_emit) {
+        let result = cpp_tb::emit(&to_emit);
+        // These fixtures exercise explicit handles in TB-IR. The retiring
+        // v1 backend must reject them rather than silently emit value copies.
+        if matches!(name, "component_ref_handles_test.harc" | "component_ref_mt_test.harc") {
+            match result {
+                Err(e) if e.0.contains("component refs require --codegen tbir") => {}
+                Err(e) => failures.push(format!("[emit] {name}: unexpected rejection: {}", e.0)),
+                Ok(_) => failures.push(format!("[emit] {name}: v1 unexpectedly accepted refs")),
+            }
+            continue;
+        }
+        match result {
             Ok(_) => emitted += 1,
             // Fixtures that legitimately error (no test / no sim impl /
             // missing DUT) are skipped silently — those error paths
@@ -13273,34 +13284,34 @@ end test StableB"#,
     let expected = vec![
         (
             "stable__suite_api.hpp".to_string(),
-            "45c18510cea27ba4".to_string(),
+            "99c99d89e005aa3b".to_string(),
         ),
         (
             "stable__runtime.cpp".to_string(),
-            "092dfd142fcc8b51".to_string(),
+            "59f0aba72d69ff70".to_string(),
         ),
         (
             "stable__test_StableA.cpp".to_string(),
-            "de3b45f81c4fdcc7".to_string(),
+            "15fea417e4556517".to_string(),
         ),
         (
             "stable__test_StableB.cpp".to_string(),
-            "2be13dea22bb8005".to_string(),
+            "2dce9cb55fdd7979".to_string(),
         ),
         (
             "stable__registry.cpp".to_string(),
-            "fabdb15bb8e5960c".to_string(),
+            "4ce0917cd773e4bc".to_string(),
         ),
     ];
     assert_eq!(actual, expected);
-    assert_eq!(output.interface_abi, "2fbe8554a597e4a9");
+    assert_eq!(output.interface_abi, "89f50de3cb667d76");
     assert_eq!(output.build_profile, "f11cada50936fa42");
     assert_eq!(
         output
             .artifact_plan
             .render_manifest(&output.interface_abi, &output.build_profile)
             .expect("render stable manifest"),
-        "{\"schema_version\":1,\"interface_abi\":\"2fbe8554a597e4a9\",\"build_profile\":\"f11cada50936fa42\",\"tests\":[\"StableA\",\"StableB\"],\"artifacts\":[\"stable__suite_api.hpp\",\"stable__runtime.cpp\",\"stable__test_StableA.cpp\",\"stable__test_StableB.cpp\",\"stable__registry.cpp\",\"harc_thread_rt.h\",\"harc_random_rt.h\",\"harc_queue_rt.h\",\"harc_trace_rt.h\",\"harc_log_rt.h\",\"harc_z3_rt.h\"]}\n"
+        "{\"schema_version\":1,\"interface_abi\":\"89f50de3cb667d76\",\"build_profile\":\"f11cada50936fa42\",\"tests\":[\"StableA\",\"StableB\"],\"artifacts\":[\"stable__suite_api.hpp\",\"stable__runtime.cpp\",\"stable__test_StableA.cpp\",\"stable__test_StableB.cpp\",\"stable__registry.cpp\",\"harc_thread_rt.h\",\"harc_random_rt.h\",\"harc_queue_rt.h\",\"harc_trace_rt.h\",\"harc_log_rt.h\",\"harc_z3_rt.h\"]}\n"
     );
 }
 

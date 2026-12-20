@@ -270,6 +270,7 @@ fn lowers_self_parameter_self_path_test_scope_and_local_destination_copies() {
             dst: ir::ComponentBase::SelfField,
             field,
             src: ir::ComponentBase::Local(source),
+            is_ref: false,
         } if field == "snapshot" && *source == input_state
     )));
 
@@ -280,6 +281,7 @@ fn lowers_self_parameter_self_path_test_scope_and_local_destination_copies() {
             dst: ir::ComponentBase::SelfField,
             field,
             src: ir::ComponentBase::Path(path),
+            is_ref: false,
         } if field == "snapshot" && path == &["self", "primary"]
     )));
 
@@ -302,6 +304,7 @@ fn lowers_self_parameter_self_path_test_scope_and_local_destination_copies() {
             dst: ir::ComponentBase::Local(target),
             field,
             src: ir::ComponentBase::Local(source),
+            is_ref: false,
         } if *target == dst && field == "snapshot" && *source == input_state
     )));
 
@@ -312,6 +315,7 @@ fn lowers_self_parameter_self_path_test_scope_and_local_destination_copies() {
             dst: ir::ComponentBase::Path(dst),
             field,
             src: ir::ComponentBase::Path(src),
+            is_ref: false,
         } if dst == &["owner"] && field == "primary" && src == &["source"]
     )));
     assert!(statements(run).any(|stmt| matches!(
@@ -401,6 +405,7 @@ fn lowers_typed_component_locals_as_value_copies() {
             dst: ir::ComponentBase::SelfField,
             field,
             src: ir::ComponentBase::Local(source),
+            is_ref: false,
         } if field == "snapshot" && *source == local_state
     )));
 
@@ -623,6 +628,7 @@ fn explicit_tb_component_paths_are_not_hijacked_by_shadowing_locals() {
             dst: ir::ComponentBase::Path(dst),
             field,
             src: ir::ComponentBase::Path(src),
+            is_ref: false,
         } if dst == &["holder"] && field == "slot" && src == &["source"]
     )));
     assert!(statements(run).any(|stmt| matches!(
@@ -819,7 +825,7 @@ fn verifier_rejects_corrupt_component_copy_bases_fields_and_types() {
                 .iter_mut()
                 .flat_map(|block| &mut block.stmts)
                 .find_map(|stmt| match stmt {
-                    ir::Stmt::ComponentSubAssign { dst, field, src } => Some((dst, field, src)),
+                    ir::Stmt::ComponentSubAssign { dst, field, src, .. } => Some((dst, field, src)),
                     _ => None,
                 })
                 .expect("component copy statement");

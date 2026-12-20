@@ -107,6 +107,10 @@ pub(crate) fn lower_scoreboard(
         match item {
             ComponentItem::Field(f) => {
                 let fname = &f.name.name;
+                if f.is_ref {
+                    diagnostics.record(source_id, f.span);
+                    return Err(LowerError::Invalid(format!("ref field `{sb}.{fname}` is not supported in a data-only scoreboard")));
+                }
                 if let Some(span) = super::helpers::nested_string_type_span(Some(&f.ty)) {
                     diagnostics.record(source_id, span);
                 }

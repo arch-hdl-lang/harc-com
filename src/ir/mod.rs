@@ -1507,6 +1507,7 @@ impl ComponentKindTag {
 pub struct ComponentFieldSchema {
     pub name: String,
     pub kind: ComponentFieldKind,
+    pub is_ref: bool,
     /// The source body that declared this field.
     pub activation: Activation,
 }
@@ -3027,6 +3028,7 @@ pub enum Stmt {
         dst: ComponentBase,
         field: String,
         src: ComponentBase,
+        is_ref: bool,
     },
     /// `<dst> = <src>` — a whole composite-component value copy where the
     /// destination is itself a testbench-owned component binding.

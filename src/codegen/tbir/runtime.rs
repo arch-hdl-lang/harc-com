@@ -199,6 +199,18 @@ pub(super) fn destroy_scheduler_threads(
 /// iterations live in each `HarcTestContext`. `uses_constraint_solver`
 /// independently gates the Z3 runtime include because component-scope
 /// randomize sites are not members of that table.
+pub(super) fn component_ref_helper(out: &mut String) {
+    out.push_str(r#"
+template<typename T> static T& harc_ref(T* p, const char* field) {
+    if (!p) {
+        std::fprintf(stderr, "HARC: unbound component ref: %s\n", field);
+        std::exit(EXIT_FAILURE);
+    }
+    return *p;
+}
+"#);
+}
+
 pub(super) fn preamble(
     out: &mut String,
     dut_type: &str,
@@ -965,6 +977,15 @@ pub(super) fn component_struct(
         name: c.name.clone(),
     };
     for (field_index, f) in c.fields.iter().enumerate() {
+        if f.is_ref {
+            let name = match &f.kind {
+                ComponentFieldKind::Sub { component, .. } => &components[component.index()].name,
+                ComponentFieldKind::ScoreboardSub { scoreboard } => &scoreboards[scoreboard.index()].name,
+                _ => unreachable!("validated component reference"),
+            };
+            writeln!(out, "{INDENT}{name}* {} = nullptr;", f.name).ok();
+            continue;
+        }
         match &f.kind {
             ComponentFieldKind::Scalar { ty, default } => {
                 let (cty, init) = scalar_field_decl(ty, default);
@@ -1175,6 +1196,10 @@ pub(super) fn component_struct(
     )
     .ok();
     for field in &c.fields {
+        if field.is_ref {
+            writeln!(out, "{INDENT}{INDENT}this->{} = source.{};", field.name, field.name).ok();
+            continue;
+        }
         match &field.kind {
             ComponentFieldKind::Event { .. } | ComponentFieldKind::Dut { .. } => {}
             ComponentFieldKind::Sub { component, .. } => {
