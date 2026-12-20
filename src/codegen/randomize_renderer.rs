@@ -2020,7 +2020,10 @@ impl TbirRandomizeEmitter {
             );
         }
         self.record_bindings.extend(site.record_bindings.iter().cloned());
-        let cell_start = self.per_run_cells.len();
+        // Lowering can clone one source site into several lifecycle bodies.
+        // Each rendered site has its own state struct and needs every cell,
+        // even when a prior site used the same stable source identity.
+        self.per_run_cells.clear();
         self.emit_randomize_for_site(site, depth);
         if let Some(error) = self.errors.first() {
             return Err(EmitError(format!(
@@ -2032,11 +2035,7 @@ impl TbirRandomizeEmitter {
             "harc_rng_next()",
             &format!("{}.rng.next()", TBIR_RANDOMIZE_CONTEXT_SENTINEL),
         );
-        Ok((snippet, self.per_run_cells[cell_start..].to_vec()))
-    }
-
-    pub(crate) fn all_cells(&self) -> &[PerRunCell] {
-        &self.per_run_cells
+        Ok((snippet, self.per_run_cells.clone()))
     }
 
     pub(crate) fn begin_record_helpers(&mut self) {

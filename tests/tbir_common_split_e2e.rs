@@ -8973,3 +8973,23 @@ fn solver_context_cache_runs_in_mt_layouts() {
     std::fs::remove_dir_all(self_out).unwrap();
     std::fs::remove_dir_all(common_out).unwrap();
 }
+
+#[test]
+fn cloned_lifecycle_solver_contexts_compile_in_all_layouts() {
+    if !verilator_present() {
+        return;
+    }
+    let sv = Path::new("tests/dut/top_counter.sv");
+    let tb = Path::new("tests/fixtures/tb_lifecycle_rand_suspend_test.harc");
+    for (label, build) in [
+        ("self", build_self_contained as fn(&Path, &Path, &str, &Path) -> String),
+        ("common", build_common_suite),
+        ("self_mt", build_self_contained_mt),
+        ("common_mt", build_common_suite_mt),
+    ] {
+        let out = fresh_dir(&format!("cloned_lifecycle_context_{label}"));
+        let log = build(sv, tb, "Top", &out);
+        assert!(log.contains("ALL TESTS PASSED"), "{label}: {log}");
+        std::fs::remove_dir_all(out).unwrap();
+    }
+}
