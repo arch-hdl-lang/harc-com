@@ -14,6 +14,7 @@ pub mod probe_catalog;
 pub mod randomize;
 pub(crate) mod randomize_renderer;
 pub(crate) mod render_support;
+pub(crate) mod solver_preferences;
 pub(crate) mod lifecycle_transform;
 pub mod runtime_support;
 pub(crate) mod source_transform;
