@@ -1512,6 +1512,9 @@ struct ThreadScheduler;
 // handle is owned by the scheduler via a ThreadSlot.
 struct HarcThread {
     struct promise_type {
+        // Do not aggregate-initialize the promise from coroutine arguments:
+        // a ThreadSlot* argument can otherwise initialize this bool to true.
+        promise_type() = default;
         bool fatal_aborted = false;
         HarcThread get_return_object() {
             return HarcThread{ std::coroutine_handle<promise_type>::from_promise(*this) };

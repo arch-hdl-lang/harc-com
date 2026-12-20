@@ -1,6 +1,8 @@
 #include "harc_thread_rt.h"
 #include <cassert>
 
+static_assert(!std::is_aggregate_v<harc_rt::HarcThread::promise_type>);
+
 // Both workers enter their coroutine before cancellation is published. One
 // cancels inside nested synchronous calls, the other polls a cancellation point.
 // Neither may bypass the end barrier, even when its coroutine unwinds.
@@ -27,7 +29,23 @@ static harc_rt::HarcThread bootstrap_failure(harc_rt::FatalFlag& fatal) {
     assert(false && "continued bootstrap");
     co_return;
 }
+static harc_rt::HarcThread completes_normally(harc_rt::ThreadSlot* slot) {
+    (void)slot;
+    co_return;
+}
 int main() {
+    {
+        harc_rt::FatalFlag fatal;
+        harc_rt::FatalScope scope(fatal);
+        harc_rt::ThreadSlot slot;
+        slot.thread = completes_normally(&slot);
+        assert(!slot.thread.fatal_aborted());
+        harc_rt::ThreadScheduler scheduler;
+        scheduler.slots.push_back(&slot);
+        scheduler.bootstrap();
+        assert(slot.thread.done() && slot.kind == harc_rt::WaitKind::Done);
+        assert(!slot.thread.fatal_aborted() && !fatal);
+    }
     {
         harc_rt::FatalFlag fatal;
         harc_rt::FatalScope scope(fatal);
