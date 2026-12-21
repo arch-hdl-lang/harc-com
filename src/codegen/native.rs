@@ -1724,19 +1724,17 @@ fn stable_component_randomize_site_id(
 fn component_randomize_site_owners(
     file: &SourceFile,
 ) -> std::collections::HashMap<SourceSite, (String, u64)> {
-    crate::solver::problem_table::build_component_scope_problem_table(file)
+    // Lists and other compatibility-rendered shapes may fail typed lowering.
+    // Their semantic IDs still exist and must not fall back to source spans.
+    crate::solver::problem_table::build_typed_solver_problem_table(file)
         .entries
         .into_iter()
-        .filter_map(|entry| {
-            let crate::solver::problem_table::TypedSolverProblemBuild::Z3 { typed, .. } = entry.build else {
-                return None;
-            };
-            match entry.source {
-                crate::solver::problem_table::TypedSolverProblemSource::RandomizeSite {
-                    context, source_id, span, ..
-                } => Some((SourceSite::new(source_id, span), (context, typed.problem_id.0))),
-                _ => None,
-            }
+        .chain(crate::solver::problem_table::build_component_scope_problem_table(file).entries)
+        .filter_map(|entry| match entry.source {
+            crate::solver::problem_table::TypedSolverProblemSource::RandomizeSite {
+                context, source_id, span, ..
+            } => Some((SourceSite::new(source_id, span), (context, entry.problem_id.0))),
+            _ => None,
         })
         .collect()
 }

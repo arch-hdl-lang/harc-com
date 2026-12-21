@@ -95,6 +95,7 @@ void persistent() {
     try {
         HarcZ3ContextLease lease(cache);
         lease.solver().add(lease.context().bool_val(false));
+        lease.guarded_assertions().push_back(lease.context().bool_val(false));
         throw std::runtime_error("partial initialization");
     } catch (const std::runtime_error&) {}
     z3::solver* original = nullptr;
@@ -109,6 +110,7 @@ void persistent() {
             assert(Z3_solver_get_num_scopes(c, s) == 0);
             auto x = c.int_const("x");
             if (lease.initializing()) {
+                assert(lease.guarded_assertions().empty());
                 ++initializations;
                 s.add(x >= 0 && x < 200);
             }
@@ -136,12 +138,41 @@ void persistent() {
     assert(s.assertions().size() == 1); // only the permanent domain remains
     assert(Z3_solver_get_num_scopes(lease.context(), s) == 0);
 }
+void guarded_cache() {
+    HarcZ3ContextCache cache;
+    z3::expr_vector* original = nullptr;
+    for (int i = 0; i < 20; ++i) {
+        HarcZ3ContextLease lease(cache);
+        auto& c = lease.context();
+        auto& s = lease.solver();
+        auto mode = c.int_const("mode"), value = c.int_const("value");
+        auto& guarded = lease.guarded_assertions();
+        if (!original) original = &guarded;
+        assert(original == &guarded);
+        if (lease.initializing()) {
+            s.add(mode >= 0 && mode <= 1 && value >= 0 && value <= 3);
+            guarded.push_back(z3::implies(mode == 0, value == 2));
+            guarded.push_back(z3::implies(mode == 1, value == 9));
+        }
+        assert(guarded.size() == 2);
+        HarcZ3SolverCall call(lease);
+        s.add(mode == i % 2);
+        assert(s.check() == z3::sat); // branches must not restrict discriminator selection
+        s.add(guarded);
+        assert(s.check() == (i % 2 ? z3::unsat : z3::sat));
+        HarcZ3ContextLease nested(cache);
+        assert(nested.guarded_assertions().empty());
+        nested.guarded_assertions().push_back(nested.context().bool_val(false));
+        assert(guarded.size() == 2);
+    }
+}
 int main() {
     auto first = run(false);
     assert(first == run(false));
     assert(first == run(true));
     exercise();
     persistent();
+    guarded_cache();
     std::barrier sync(3);
     z3::context* addresses[2] = {};
     std::thread workers[2];
