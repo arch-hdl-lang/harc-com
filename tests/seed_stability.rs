@@ -164,3 +164,74 @@ end test Stable
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn scoped_component_aspect_variants_preserve_component_seed_ids() {
+    let source = r#"
+transaction Sample
+    value : uint<16>
+end transaction Sample
+package P
+    agent Draws
+        hookable draw()
+            let s : Sample
+            randomize(s)
+            log(info, "SAMPLE value=${s.value}")
+        end draw
+    end agent Draws
+end package P
+package First
+    extend P.Draws
+        function marker()
+        end function marker
+    end extend P.Draws
+end package First
+test Stable
+    apply First
+    let dut : Top
+    let draws : P.Draws
+    run
+        draws.marker()
+        draws.draw()
+    end run
+end test Stable
+"#;
+    let other = r#"
+package Other
+    extend P.Draws
+        function other_marker()
+        end function other_marker
+    end extend P.Draws
+end package Other
+test Aardvark
+    apply Other
+    let dut : Top
+    let draws : P.Draws
+    run
+        draws.other_marker()
+    end run
+end test Aardvark
+"#;
+    let site_ids = |inputs: &[&str], pick: Option<&str>| {
+        let files = inputs
+            .iter()
+            .enumerate()
+            .map(|(i, input)| {
+                harc::parser::parse_source_named(format!("seed-{i}.harc"), input).unwrap()
+            })
+            .collect();
+        let mut merged = harc::codegen::merge::merge_for_sim(files, pick).unwrap();
+        if let Some(name) = pick {
+            merged = harc::codegen::merge::filter_tests_for_codegen(&merged, name).unwrap();
+        }
+        let cpp = harc::codegen::cpp_tb::emit(&merged).unwrap();
+        cpp.lines()
+            .filter(|line| line.contains("HarcRuntimeCallSite ") && line.contains("_call_site = "))
+            .map(|line| line.split_once(" = ").unwrap().1.to_owned())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let original = site_ids(&[source], None);
+    assert_eq!(original.len(), 1);
+    assert_eq!(original, site_ids(&[source, other], None));
+    assert_eq!(original, site_ids(&[source, other], Some("Stable")));
+}

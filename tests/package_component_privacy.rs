@@ -503,6 +503,12 @@ package Second
         end function change
     end extend P.Vault
 end package Second
+package Group
+    apply First
+end package Group
+package Group
+    apply First
+end package Group
 package BenchPkg
     testbench Bench
         dut : Top
@@ -510,6 +516,7 @@ package BenchPkg
     end testbench Bench
 end package BenchPkg
 impl Alpha for BenchPkg.Bench
+    apply Group
     apply First
     run
         p.change()

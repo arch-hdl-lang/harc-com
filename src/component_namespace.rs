@@ -33,6 +33,16 @@ fn encode(name: &str) -> String {
     }
     out
 }
+
+/// Recover the declaring component name for an aspect specialization.
+/// Backend-only variants should not change the identity of source sites.
+pub(crate) fn source_component_name(name: &str) -> String {
+    let decoded = display_name(name);
+    decoded
+        .strip_prefix("$aspect:")
+        .and_then(|variant| variant.split_once(':'))
+        .map_or_else(|| name.to_owned(), |(_, original)| original.to_owned())
+}
 #[derive(Debug, Clone)]
 pub struct NamespaceError {
     pub source: SourceId,
@@ -1509,13 +1519,6 @@ pub fn specialize_component_aspects(file: &mut SourceFile) -> Result<(), Namespa
             );
         }
     }
-    let originals = file
-        .items
-        .iter()
-        .zip(&file.item_sources)
-        .filter(|(i, _)| component_name(i).is_some())
-        .map(|(i, s)| (i.clone(), *s))
-        .collect::<Vec<_>>();
     // Component-local activation cannot be represented by a test-wide
     // specialized type. Keep the diagnostic for these scopes.
     for (i, item) in file.items.iter().enumerate() {
@@ -1572,6 +1575,18 @@ pub fn specialize_component_aspects(file: &mut SourceFile) -> Result<(), Namespa
             }
         }
     }
+    if !file.items.iter().any(|item| {
+        matches!(item, Item::Test(test) if test.items.iter().any(|i| matches!(i, TestItem::Apply(_))))
+    }) {
+        return Ok(());
+    }
+    let originals = file
+        .items
+        .iter()
+        .zip(&file.item_sources)
+        .filter(|(i, _)| component_name(i).is_some())
+        .map(|(i, s)| (i.clone(), *s))
+        .collect::<Vec<_>>();
     let mut variants: HashMap<Vec<String>, Vec<(Item, SourceId)>> = HashMap::new();
     let mut additions = Vec::new();
     for (item, source) in file.items.iter_mut().zip(&file.item_sources) {
