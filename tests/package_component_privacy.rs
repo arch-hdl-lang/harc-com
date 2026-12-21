@@ -126,7 +126,7 @@ end test Example
 }
 
 #[test]
-fn backend_rejects_scoped_component_aspects_instead_of_dropping_them() {
+fn scoped_component_aspects_lower_without_granting_private_access() {
     let aspect = r#"
 package A
     extend P.Vault
@@ -137,7 +137,11 @@ package A
 end package A
 test Example
     apply A
+    let dut : Top
     let p : P.Vault
+    run
+        let x : uint<8> = p.expose()
+    end run
 end test Example
 "#;
     let merged = harc::codegen::merge::merge_for_sim(
@@ -145,17 +149,8 @@ end test Example
         None,
     )
     .unwrap();
-    let e = harc::ir::lower::lower_program(&merged).unwrap_err();
-    assert!(
-        format!("{e:?}").contains("applying package component extensions"),
-        "{e:?}"
-    );
-    let e = harc::codegen::cpp_tb::emit(&merged).unwrap_err();
-    assert!(
-        e.to_string()
-            .contains("applying package component extensions"),
-        "{e}"
-    );
+    harc::ir::lower::lower_program(&merged).unwrap();
+    harc::codegen::cpp_tb::emit(&merged).unwrap();
 }
 
 #[test]
@@ -475,4 +470,177 @@ end impl Example
         "{stdout}\n{stderr}"
     );
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn scoped_aspects_are_isolated_in_shared_testbench_runtimes() {
+    let available = std::process::Command::new("verilator")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    assert!(available || std::env::var_os("HARC_REQUIRE_VERILATOR").is_none());
+    if !available {
+        return;
+    }
+    let source = r#"
+domain SysDomain
+    freq_mhz: 100
+end domain SysDomain
+agent Counter
+    unused : uint<8>
+end agent Counter
+agent Pulse
+    unused : uint<8>
+end agent Pulse
+agent Expected
+    unused : uint<8>
+end agent Expected
+const Expected : uint<8> = 11
+package First
+    extend P.Vault
+        function change()
+            set(11)
+        end function change
+        on inbox(v)
+            value = v
+        end on
+    end extend P.Vault
+end package First
+package Second
+    extend P.Vault
+        function change()
+            set(22)
+        end function change
+    end extend P.Vault
+end package Second
+package Group
+    apply First
+end package Group
+package Group
+    apply First
+end package Group
+package BenchPkg
+    testbench Bench
+        dut : Top
+        Counter : P.Vault
+    end testbench Bench
+end package BenchPkg
+impl Alpha for BenchPkg.Bench
+    apply Group
+    apply First
+    run
+        on Counter.fire post
+            assert Pulse == 7 else fail("hook payload shadow")
+        end on
+        Counter.fire(7)
+        Counter.change()
+        assert Counter.read_value() == Expected else fail("alpha")
+        emit Counter.inbox(13)
+        wait 1 cycle
+        assert Counter.read_value() == 13 else fail("alpha event")
+        log(info, "ALPHA PASSED")
+    end run
+end impl Alpha
+impl Beta for BenchPkg.Bench
+    apply Second
+    run
+        Counter.change()
+        assert Counter.read_value() == 22 else fail("beta")
+        log(info, "BETA PASSED")
+    end run
+end impl Beta
+impl Plain for BenchPkg.Bench
+    run
+        assert Counter.read_value() == 1 else fail("plain")
+        log(info, "PLAIN PASSED")
+    end run
+end impl Plain
+"#;
+    let dir = std::env::temp_dir().join(format!("harc-scoped-aspects-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let t = dir.join("types.harc");
+    let u = dir.join("use.harc");
+    let types = TYPES.replace(
+        "private value : uint<8> default 1",
+        "inbox : event<uint<8>>\n        private value : uint<8> default 1\n        hookable fire(Pulse: uint<8>)\n        end fire",
+    );
+    std::fs::write(&t, types).unwrap();
+    std::fs::write(&u, source).unwrap();
+    for (backend, layout) in [
+        ("v1", "self-contained"),
+        ("v1", "common"),
+        ("tbir", "self-contained"),
+        ("tbir", "common"),
+    ] {
+        for (test, expected) in [
+            ("Alpha", "ALPHA PASSED"),
+            ("Beta", "BETA PASSED"),
+            ("Plain", "PLAIN PASSED"),
+        ] {
+            let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_harc"));
+            command
+                .arg("sim")
+                .arg("--codegen")
+                .arg(backend)
+                .arg("--cpp-split")
+                .arg("tests")
+                .arg("--cpp-split-layout")
+                .arg(layout)
+                .arg("--sv")
+                .arg(
+                    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("tests/dut/top_counter.sv"),
+                )
+                .arg("--top")
+                .arg("Top")
+                .arg("--outdir")
+                .arg(dir.join(format!("{backend}-{layout}")))
+                .arg("--test")
+                .arg(test)
+                .arg(&t)
+                .arg(&u);
+            let out = command.output().unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{backend} {test}: {stdout}\n{stderr}");
+            assert!(
+                stdout.contains(expected) || stderr.contains(expected),
+                "{backend} {test}: {stdout}\n{stderr}"
+            );
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn scoped_type_hook_registration_reports_unsupported() {
+    let source = r#"
+package Aspect
+    extend P.Vault
+        on P.Vault.set post
+            value = 4
+        end on
+    end extend P.Vault
+end package Aspect
+test Example
+    apply Aspect
+    let dut : Top
+    let p : P.Vault
+end test Example
+"#;
+    let merged = harc::codegen::merge::merge_for_sim(
+        vec![parse("types.harc", TYPES), parse("aspect.harc", source)],
+        None,
+    )
+    .unwrap();
+    let err = harc::ir::lower::lower_program(&merged).unwrap_err();
+    assert!(
+        format!("{err:?}").contains("scoped hook registration"),
+        "{err:?}"
+    );
+    let err = harc::codegen::cpp_tb::emit(&merged).unwrap_err();
+    assert!(
+        err.to_string().contains("scoped hook registration"),
+        "{err}"
+    );
 }

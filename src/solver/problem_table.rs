@@ -295,7 +295,8 @@ fn collect_component_randomize_sites(file: &SourceFile) -> Vec<RandomizeSite> {
         match item {
             Item::Agent(c) | Item::Env(c) | Item::Scoreboard(c) | Item::Sequencer(c) => {
                 let scope = component_field_scope([&c.items[..]]);
-                collect_component_items(&c.items, &scope, &c.name.name, source_id, &mut out);
+                let owner = crate::component_namespace::source_component_name(&c.name.name);
+                collect_component_items(&c.items, &scope, &owner, source_id, &mut out);
             }
             Item::Transactor(t) => {
                 // ONE scope across both halves, not one per half.
@@ -308,8 +309,9 @@ fn collect_component_randomize_sites(file: &SourceFile) -> Vec<RandomizeSite> {
                 // to close.
                 let active = t.when_active.as_deref().unwrap_or(&[]);
                 let scope = component_field_scope([&t.items[..], active]);
-                collect_component_items(&t.items, &scope, &t.name.name, source_id, &mut out);
-                collect_component_items(active, &scope, &t.name.name, source_id, &mut out);
+                let owner = crate::component_namespace::source_component_name(&t.name.name);
+                collect_component_items(&t.items, &scope, &owner, source_id, &mut out);
+                collect_component_items(active, &scope, &owner, source_id, &mut out);
             }
             Item::Function(f) => {
                 let mut env = BTreeMap::new();
@@ -325,6 +327,20 @@ fn collect_component_randomize_sites(file: &SourceFile) -> Vec<RandomizeSite> {
             _ => {}
         }
     }
+    // A scoped aspect can clone the same method into multiple variants. A
+    // randomize statement keeps its source site and must consume one occurrence
+    // in the identity table, regardless of which other tests apply aspects.
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|site| {
+        seen.insert((
+            site.source_id,
+            site.span.start,
+            site.span.end,
+            site.context.clone(),
+            site.target.clone(),
+            site.txn_name.clone(),
+        ))
+    });
     out
 }
 

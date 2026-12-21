@@ -2220,10 +2220,10 @@ fn lower_program_impl(
     if let Err(error) = crate::component_privacy::validate(std::slice::from_ref(&prepared)) {
         return Err(LowerError::Invalid(error.render(std::slice::from_ref(&prepared))));
     }
-    if let Err(error) = crate::component_namespace::check_component_aspects(&prepared) {
+    crate::component_namespace::fold_associated(&mut prepared);
+    if let Err(error) = crate::component_namespace::specialize_component_aspects(&mut prepared) {
         return Err(LowerError::Invalid(error.render(std::slice::from_ref(&prepared))));
     }
-    crate::component_namespace::fold_associated(&mut prepared);
     let file = &prepared;
     // Testbench desugaring turns fields into test-owned storage and does not
     // retain handle qualifiers. Reject unsupported qualifiers before that
