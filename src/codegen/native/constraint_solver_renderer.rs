@@ -336,7 +336,8 @@ impl Emitter {
                     .map(|x| self.expand_relation_subtree(budget, active, depth, x))
                     .collect(),
             ),
-            ExprKind::RangeLit { lo, hi } => ExprKind::RangeLit {
+            ExprKind::RangeLit { lo, hi, end } => ExprKind::RangeLit {
+                end: *end,
                 lo: lo
                     .as_ref()
                     .map(|x| self.expand_relation_subtree(budget, active, depth, x)),
@@ -428,7 +429,8 @@ impl Emitter {
                     .map(|item| self.enum_variants_as_ints(item))
                     .collect(),
             ),
-            ExprKind::RangeLit { lo, hi } => ExprKind::RangeLit {
+            ExprKind::RangeLit { lo, hi, end } => ExprKind::RangeLit {
+                end: *end,
                 lo: lo.as_ref().map(|e| self.enum_variants_as_ints(e)),
                 hi: hi.as_ref().map(|e| self.enum_variants_as_ints(e)),
             },
@@ -2611,7 +2613,7 @@ impl Emitter {
                     return false;
                 };
                 match &*index.kind {
-                    ExprKind::RangeLit { lo, hi } => (field, lo.as_ref(), hi.as_ref()),
+                    ExprKind::RangeLit { lo, hi, .. } => (field, lo.as_ref(), hi.as_ref()),
                     _ => {
                         self.errors.push(
                             "`sum(list[index])` constraints require a range slice like `sum(items[0..items.len()])`".into(),
@@ -3653,7 +3655,7 @@ impl Emitter {
         list_unroll_bounds: &std::collections::HashMap<String, usize>,
     ) {
         match &*rhs.kind {
-            ExprKind::RangeLit { lo, hi } => {
+            ExprKind::RangeLit { lo, hi, .. } => {
                 write!(self.out, "(").ok();
                 let mut has_any = false;
                 let signed = self.constraint_expr_signedness(lhs, field_info, target_root)

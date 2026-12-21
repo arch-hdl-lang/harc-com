@@ -121,6 +121,7 @@ impl Emitter {
                 if let ExprKind::RangeLit {
                     lo: Some(lo),
                     hi: Some(hi),
+                    ..
                 } = &*f.iter.kind
                 {
                     self.emit_numeric_for_header(f, lo, hi);

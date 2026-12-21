@@ -1351,7 +1351,7 @@ pub fn verify_program(prog: &TbProgram) -> Result<(), Vec<VerifyError>> {
                     };
                     match value {
                         CovBinValue::Eq(bound) => check_bound(bound),
-                        CovBinValue::Range { lo, hi } => {
+                        CovBinValue::Range { lo, hi, .. } => {
                             if let Some(bound) = lo {
                                 check_bound(bound);
                             }

@@ -749,6 +749,7 @@ impl Emitter {
                 ExprKind::RangeLit {
                     lo: Some(lo),
                     hi: Some(hi),
+                    ..
                 } => {
                     write!(self.out, "{{(int64_t)(").ok();
                     self.emit_expr(lo);

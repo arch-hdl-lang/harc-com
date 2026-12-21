@@ -1570,7 +1570,7 @@ fn substitute_cover_helper_params(
             visit(then_branch);
             visit(else_branch);
         }
-        ExprKind::RangeLit { lo, hi } => {
+        ExprKind::RangeLit { lo, hi, .. } => {
             if let Some(lo) = lo {
                 visit(lo);
             }
@@ -1994,7 +1994,7 @@ fn reject_ambiguous_variant_use(
                 walk(then_branch, ambiguous_variants, hook_params, found);
                 walk(else_branch, ambiguous_variants, hook_params, found);
             }
-            ExprKind::RangeLit { lo, hi } => {
+            ExprKind::RangeLit { lo, hi, .. } => {
                 if let Some(e) = lo {
                     walk(e, ambiguous_variants, hook_params, found);
                 }
@@ -2374,13 +2374,21 @@ pub(crate) fn lower_bin_values(
         ExprKind::Paren(inner) => {
             lower_bin_values(group, bin, inner, consts, hook_params, helpers, extern_fns)
         }
-        ExprKind::RangeLit { lo, hi } => {
+        ExprKind::RangeLit {
+            lo,
+            hi,
+            end: range_end,
+        } => {
             let end = |e: &AstExpr| {
                 lower_bin_bound(group, bin, e, consts, hook_params, helpers, extern_fns)
             };
             let lo = lo.as_ref().map(&end).transpose()?;
             let hi = hi.as_ref().map(end).transpose()?;
-            Ok(vec![CovBinValue::Range { lo, hi }])
+            Ok(vec![CovBinValue::Range {
+                lo,
+                hi,
+                upper_exclusive: *range_end == Some(crate::ast::RangeEnd::Exclusive),
+            }])
         }
         // Every other element is an exact value, and takes the SAME
         // path a range bound does. A literal or a file-scope const name

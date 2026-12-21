@@ -298,6 +298,7 @@ impl Emitter {
                 if let ExprKind::RangeLit {
                     lo: Some(lo),
                     hi: Some(hi),
+                    ..
                 } = &*f.iter.kind
                 {
                     // `for i in lo .. hi` — emit as an indexed C++ for loop.
