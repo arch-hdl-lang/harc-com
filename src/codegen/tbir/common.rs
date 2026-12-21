@@ -7428,7 +7428,6 @@ fn render_common_capsule_template(
                     outofline_lifecycle: Some(&outofline_lifecycle),
                     durable_capture: true,
                     async_scheduler: "ctx.scheduler",
-                    async_slots: "ctx.actor_slots",
                 },
             )?;
         }
