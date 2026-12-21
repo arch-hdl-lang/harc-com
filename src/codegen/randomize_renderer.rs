@@ -1669,120 +1669,33 @@ fn guarded_constraint_guard(expr: &Expr) -> Option<&Expr> {
     }
 }
 
-/// Combine a list of constraint expressions into one
-/// `Binary(AndAnd, …)` chain. Used by `expand_relation_subtree` when a
-/// block-form relation appears in a position that expects a single
-/// expression (e.g. nested inside another `Binary &&`). Empty input
-/// returns a literal `true`. Single-element input returns the element
-/// unchanged.
-/// Walk `expr` and replace each `ExprKind::Ident(name)` whose name is
-/// in `subst` with the corresponding substitute expression (cloned in
-/// place). Used by `expand_relation_calls` to bind each relation's
-/// formal parameter to the actual call argument before the body is
-/// added to the Z3 solver block.
-///
-/// The substitute can be any expression — a bare ident (the common
-/// case: `R(pkt)` → `pkt`), a field access (`R(env.agent.txn)`), or
-/// a deeper subtree. Field-access names (`Field { name, .. }`) are
-/// attribute references, not bindings, so they're never substituted.
-fn substitute_idents(expr: &Expr, subst: &std::collections::HashMap<String, Expr>) -> Expr {
-    let span = expr.span;
-    let new_kind: ExprKind = match &*expr.kind {
-        ExprKind::Ident(id) => {
-            if let Some(replacement) = subst.get(&id.name) {
-                // Splice the replacement's *kind* in at the current
-                // span. Keeping the original ident's span preserves
-                // source attribution in any future diagnostic.
-                return Expr::new((*replacement.kind).clone(), span);
-            }
-            ExprKind::Ident(id.clone())
+// A branch-local foreach is represented as a foreach of guarded clauses.
+fn is_guarded_branch(expr: &Expr) -> bool {
+    match &*expr.kind {
+        ExprKind::ForEachConstraint { var, body, .. } => {
+            var.name.starts_with(GUARDED_FOREACH_PREFIX)
+                && !body.is_empty()
+                && body.iter().all(is_guarded_branch)
         }
-        ExprKind::Field { target, name } => ExprKind::Field {
-            target: substitute_idents(target, subst),
-            name: name.clone(),
-        },
-        ExprKind::Index { target, index } => ExprKind::Index {
-            target: substitute_idents(target, subst),
-            index: substitute_idents(index, subst),
-        },
-        ExprKind::BitSlice { target, hi, lo } => ExprKind::BitSlice {
-            target: substitute_idents(target, subst),
-            hi: substitute_idents(hi, subst),
-            lo: substitute_idents(lo, subst),
-        },
-        ExprKind::Call { callee, args } => ExprKind::Call {
-            callee: substitute_idents(callee, subst),
-            args: args
-                .iter()
-                .map(|a| match a {
-                    CallArg::Expr(e) => CallArg::Expr(substitute_idents(e, subst)),
-                    CallArg::Named { name, value } => CallArg::Named {
-                        name: name.clone(),
-                        value: substitute_idents(value, subst),
-                    },
-                })
-                .collect(),
-        },
-        ExprKind::ForEachConstraint { var, iter, body } => {
-            let mut scoped = subst.clone();
-            scoped.remove(&var.name);
-            ExprKind::ForEachConstraint {
-                var: var.clone(),
-                iter: substitute_idents(iter, subst),
-                body: body.iter().map(|e| substitute_idents(e, &scoped)).collect(),
-            }
+        _ => guarded_constraint_guard(expr).is_some(),
+    }
+}
+
+fn visit_branch_guards<'a>(expr: &'a Expr, visit: &mut impl FnMut(&'a Expr)) {
+    if let ExprKind::ForEachConstraint { body, .. } = &*expr.kind {
+        for clause in body {
+            visit_branch_guards(clause, visit);
         }
-        ExprKind::Cast { expr, ty } => ExprKind::Cast {
-            expr: substitute_idents(expr, subst),
-            ty: ty.clone(),
-        },
-        ExprKind::Unary { op, expr } => ExprKind::Unary {
-            op: *op,
-            expr: substitute_idents(expr, subst),
-        },
-        ExprKind::Binary { op, lhs, rhs } => ExprKind::Binary {
-            op: *op,
-            lhs: substitute_idents(lhs, subst),
-            rhs: substitute_idents(rhs, subst),
-        },
-        ExprKind::Ternary {
-            cond,
-            then_branch,
-            else_branch,
-        } => ExprKind::Ternary {
-            cond: substitute_idents(cond, subst),
-            then_branch: substitute_idents(then_branch, subst),
-            else_branch: substitute_idents(else_branch, subst),
-        },
-        ExprKind::Paren(inner) => ExprKind::Paren(substitute_idents(inner, subst)),
-        ExprKind::Membership { expr, set } => ExprKind::Membership {
-            expr: substitute_idents(expr, subst),
-            set: substitute_idents(set, subst),
-        },
-        ExprKind::SetLit(items) => {
-            ExprKind::SetLit(items.iter().map(|x| substitute_idents(x, subst)).collect())
-        }
-        ExprKind::RangeLit { lo, hi, end } => ExprKind::RangeLit {
-            end: *end,
-            lo: lo.as_ref().map(|x| substitute_idents(x, subst)),
-            hi: hi.as_ref().map(|x| substitute_idents(x, subst)),
-        },
-        // Literals, ImplicitSelf, and the spec-§5 / §6 / §8 forms
-        // (HashHash, SeqRepeat, DistLit, etc.) don't bind names and
-        // aren't expected inside constraint bodies; pass through
-        // verbatim. If a relation body happens to contain one of these
-        // shapes, the downstream constraint translator will reject it
-        // with a clear "not supported" error, same as it would for an
-        // un-inlined body.
-        other => other.clone(),
-    };
-    Expr::new(new_kind, span)
+    } else if let Some(guard) = guarded_constraint_guard(expr) {
+        visit(guard);
+    }
 }
 
 pub(crate) struct TbirRandomizeEmitter {
     out: String,
     errors: Vec<String>,
     txn_fields: std::collections::HashMap<String, Vec<TxnFieldInfo>>,
+    guarded_transactions: std::collections::HashSet<String>,
     runtime_randomize_problem_ids: std::collections::HashMap<SourceSite, u64>,
     source_identities: std::collections::HashMap<SourceId, StableSourceIdentity>,
     randomize_site_owners: std::collections::HashMap<SourceSite, (String, u64)>,
@@ -1921,9 +1834,13 @@ fn build_randomize_emitter(file: &SourceFile, _opts: &EmitOpts) -> TbirRandomize
     }
     let mut txn_fields: std::collections::HashMap<String, Vec<TxnFieldInfo>> =
         std::collections::HashMap::new();
+    let mut guarded_transactions = std::collections::HashSet::new();
     for item in &file.items {
         match item {
             Item::Transaction(record) => {
+                if record.body.iter().any(|item| matches!(item, TxnBodyItem::When(_))) {
+                    guarded_transactions.insert(record.name.name.clone());
+                }
                 txn_fields.insert(
                     record.name.name.clone(),
                     flatten_txn_body_field_infos(
@@ -1953,6 +1870,7 @@ fn build_randomize_emitter(file: &SourceFile, _opts: &EmitOpts) -> TbirRandomize
         out: String::new(),
         errors: Vec::new(),
         txn_fields,
+        guarded_transactions,
         runtime_randomize_problem_ids,
         source_identities: stable_source_identities(file),
         randomize_site_owners: component_randomize_site_owners(file),
@@ -2264,7 +2182,7 @@ impl TbirRandomizeEmitter {
         let has_solver_policy_fields = self.txn_fields.get(&ty).is_some_and(|fields| {
             fields
                 .iter()
-                .any(|field| field_attr_unique(field) || !auto_coverage_values(field).is_empty())
+                .any(|field| field.when_guard.is_some() || field_attr_unique(field) || !auto_coverage_values(field).is_empty())
         });
         if combined.is_empty() && !has_solver_policy_fields {
             if !self.emit_runtime_unconstrained_randomize_call(&ty, target, depth) {
@@ -3486,95 +3404,6 @@ impl TbirRandomizeEmitter {
         Expr::new(new_kind, span)
     }
 
-    fn enum_variants_as_ints(&self, expr: &Expr) -> Expr {
-        let span = expr.span;
-        if let ExprKind::Ident(id) = &*expr.kind {
-            if let Some(constant) = self.consts.get(&id.name) {
-                if !constant.is_bool {
-                    return Expr::new(ExprKind::Int(constant.literal.clone()), span);
-                }
-            }
-            if let Some(idx) = self.enum_variants.get(&id.name).copied() {
-                return Expr::new(ExprKind::Int(idx.to_string()), span);
-            }
-        }
-        let kind = match &*expr.kind {
-            ExprKind::Field { target, name } => ExprKind::Field {
-                target: self.enum_variants_as_ints(target),
-                name: name.clone(),
-            },
-            ExprKind::Index { target, index } => ExprKind::Index {
-                target: self.enum_variants_as_ints(target),
-                index: self.enum_variants_as_ints(index),
-            },
-            ExprKind::BitSlice { target, hi, lo } => ExprKind::BitSlice {
-                target: self.enum_variants_as_ints(target),
-                hi: self.enum_variants_as_ints(hi),
-                lo: self.enum_variants_as_ints(lo),
-            },
-            ExprKind::Call { callee, args } => ExprKind::Call {
-                callee: self.enum_variants_as_ints(callee),
-                args: args
-                    .iter()
-                    .map(|arg| match arg {
-                        CallArg::Expr(e) => CallArg::Expr(self.enum_variants_as_ints(e)),
-                        CallArg::Named { name, value } => CallArg::Named {
-                            name: name.clone(),
-                            value: self.enum_variants_as_ints(value),
-                        },
-                    })
-                    .collect(),
-            },
-            ExprKind::Cast { expr, ty } => ExprKind::Cast {
-                expr: self.enum_variants_as_ints(expr),
-                ty: ty.clone(),
-            },
-            ExprKind::Unary { op, expr } => ExprKind::Unary {
-                op: *op,
-                expr: self.enum_variants_as_ints(expr),
-            },
-            ExprKind::Binary { op, lhs, rhs } => ExprKind::Binary {
-                op: *op,
-                lhs: self.enum_variants_as_ints(lhs),
-                rhs: self.enum_variants_as_ints(rhs),
-            },
-            ExprKind::Ternary {
-                cond,
-                then_branch,
-                else_branch,
-            } => ExprKind::Ternary {
-                cond: self.enum_variants_as_ints(cond),
-                then_branch: self.enum_variants_as_ints(then_branch),
-                else_branch: self.enum_variants_as_ints(else_branch),
-            },
-            ExprKind::Paren(inner) => ExprKind::Paren(self.enum_variants_as_ints(inner)),
-            ExprKind::Membership { expr, set } => ExprKind::Membership {
-                expr: self.enum_variants_as_ints(expr),
-                set: self.enum_variants_as_ints(set),
-            },
-            ExprKind::SoftConstraint(sc) => ExprKind::SoftConstraint(SoftConstraint {
-                expr: self.enum_variants_as_ints(&sc.expr),
-                weight: sc
-                    .weight
-                    .as_ref()
-                    .map(|weight| self.enum_variants_as_ints(weight)),
-            }),
-            ExprKind::SetLit(items) => ExprKind::SetLit(
-                items
-                    .iter()
-                    .map(|item| self.enum_variants_as_ints(item))
-                    .collect(),
-            ),
-            ExprKind::RangeLit { lo, hi, end } => ExprKind::RangeLit {
-                end: *end,
-                lo: lo.as_ref().map(|e| self.enum_variants_as_ints(e)),
-                hi: hi.as_ref().map(|e| self.enum_variants_as_ints(e)),
-            },
-            other => other.clone(),
-        };
-        Expr::new(kind, span)
-    }
-
     /// Emit an inline Z3 solver block for `randomize(t) with { ... }`.
     /// Each call builds a fresh Z3 context, declares one bitvector variable
     /// per field at its declared width, translates the constraint
@@ -3657,6 +3486,12 @@ impl TbirRandomizeEmitter {
                         randomize_target_field_name(target, &field_info, target_root)
                     {
                         if let Some(info) = field_info.get(&field) {
+                            if info.when_guard.is_some() {
+                                self.errors.push(format!(
+                                    "randomize({ty}) with `dist`: guarded field `{field}` cannot use a distribution directive"
+                                ));
+                                continue;
+                            }
                             if info.non_random || info.list.is_some() || info.width == 0 {
                                 self.errors.push(format!(
                                     "randomize({ty}) with `dist`: target `{field}` must be a random scalar field of transaction `{ty}`"
@@ -3702,6 +3537,13 @@ impl TbirRandomizeEmitter {
                             randomize_target_field_name(arg, &field_info, target_root)
                         {
                             if let Some(info) = field_info.get(&field) {
+                                if info.when_guard.is_some() {
+                                    self.errors.push(format!(
+                                        "randomize({ty}) with `solve_order`: guarded field `{field}` cannot be ordered"
+                                    ));
+                                    valid = false;
+                                    continue;
+                                }
                                 if info.non_random {
                                     self.errors.push(format!(
                                         "randomize({ty}) with `solve_order`: field `{field}` is non-random and cannot be ordered"
@@ -3854,7 +3696,12 @@ impl TbirRandomizeEmitter {
         let static_hard: Vec<bool> = hard_constraints
             .iter()
             .map(|c| {
-                reusable_base && crate::codegen::solver_preferences::solver_static_expr(c, &static_leaf)
+                reusable_base
+                    // Foreach emits a sequence of assertions. Stage guarded ones
+                    // after discriminator selection rather than caching them as
+                    // a single expression.
+                    && !(matches!(&*c.kind, ExprKind::ForEachConstraint { .. }) && is_guarded_branch(c))
+                    && crate::codegen::solver_preferences::solver_static_expr(c, &static_leaf)
             })
             .collect();
         let static_guarded_ranges: std::collections::HashSet<String> = fields
@@ -4116,40 +3963,22 @@ impl TbirRandomizeEmitter {
             let pin_start = self.out.len();
             if f.non_random {
                 self.pad(depth + 1);
-                if f.width <= 64 {
-                    if f.signed {
-                        write!(
-                            self.out,
-                            "_s.add(_z_{} == harc_z3_bv_signed_value(_ctx, ",
-                            c_name
-                        )
-                        .ok();
-                    } else {
-                        write!(self.out, "_s.add(_z_{} == harc_z3_bv_value(_ctx, ", c_name).ok();
-                    }
-                    self.emit_target_field_access(target, f);
-                    if f.signed {
-                        writeln!(self.out, ", {}, {}));", f.width, solver_width).ok();
-                    } else {
-                        writeln!(self.out, ", {}));", solver_width).ok();
-                    }
+                if f.signed {
+                    write!(self.out, "_s.add(_z_{c_name} == harc_z3_bv_signed_value(_ctx, ").ok();
                 } else {
-                    if f.signed {
-                        write!(
-                            self.out,
-                            "_s.add(_z_{} == harc_z3_bv_signed_value(_ctx, ",
-                            c_name
-                        )
-                        .ok();
-                    } else {
-                        write!(self.out, "_s.add(_z_{} == harc_z3_bv_value(_ctx, ", c_name).ok();
+                    write!(self.out, "_s.add(_z_{c_name} == harc_z3_bv_value(_ctx, ").ok();
+                    if f.width == 1 {
+                        write!(self.out, "static_cast<uint64_t>(").ok();
                     }
-                    self.emit_target_field_access(target, f);
-                    if f.signed {
-                        writeln!(self.out, ", {}, {}));", f.width, solver_width).ok();
-                    } else {
-                        writeln!(self.out, ", {}));", solver_width).ok();
+                }
+                self.emit_target_field_access(target, f);
+                if f.signed {
+                    writeln!(self.out, ", {}, {solver_width}));", f.width).ok();
+                } else {
+                    if f.width == 1 {
+                        write!(self.out, ")").ok();
                     }
+                    writeln!(self.out, ", {solver_width}));").ok();
                 }
             }
             if reusable_base {
@@ -4181,7 +4010,7 @@ impl TbirRandomizeEmitter {
             hard_constraints
                 .iter()
                 .copied()
-                .partition(|c| guarded_constraint_guard(c).is_some());
+                .partition(|c| is_guarded_branch(c));
 
         let mut dynamic_base = Vec::new();
         for c in &base_hard_constraints {
@@ -4328,25 +4157,22 @@ impl TbirRandomizeEmitter {
             );
             writeln!(self.out, ");").ok();
         }
-        if !guarded_branch_constraints.is_empty() || !guarded_field_ranges.is_empty() {
+        if !guarded_branch_constraints.is_empty() || fields.iter().any(|f| f.when_guard.is_some()) {
             let mut discriminator_fields = std::collections::HashSet::new();
             for c in &guarded_branch_constraints {
-                if let Some(guard) = guarded_constraint_guard(c) {
+                visit_branch_guards(c, &mut |guard| {
                     collect_randomize_target_field_refs(
                         guard,
                         &field_info,
                         target_root,
                         &mut discriminator_fields,
                     );
-                }
+                });
             }
-            for (f, _, _) in &guarded_field_ranges {
+            for f in &fields {
                 if let Some(guard) = &f.when_guard {
                     collect_randomize_target_field_refs(
-                        guard,
-                        &field_info,
-                        target_root,
-                        &mut discriminator_fields,
+                        guard, &field_info, target_root, &mut discriminator_fields,
                     );
                 }
             }
@@ -4369,6 +4195,16 @@ impl TbirRandomizeEmitter {
                     let Some(info) = field_info.get(&field) else {
                         continue;
                     };
+                    // Phase one cannot fix a discriminator whose own
+                    // constraints are deferred to phase two.
+                    if self.guarded_transactions.contains(ty)
+                        && (info.list.is_some() || (info.when_guard.is_some() && !info.non_random))
+                    {
+                        self.errors.push(format!(
+                            "randomize({ty}): `when` discriminator `{field}` must be a scalar fixed before branch-local solving"
+                        ));
+                        continue;
+                    }
                     if info.list.is_some() || info.width == 0 {
                         continue;
                     }
@@ -5160,10 +4996,8 @@ impl TbirRandomizeEmitter {
         writeln!(self.out, "if (_r == z3::sat) {{").ok();
         self.pad(depth + 2);
         writeln!(self.out, "z3::model _m = _s.get_model();").ok();
-        let field_root_names: std::collections::HashSet<String> = field_info
-            .keys()
-            .filter_map(|name| name.split('.').next().map(str::to_string))
-            .collect();
+        // Evaluate guards against the solved model, independently of the order
+        // in which fields are written back to the record.
         for f in &fields {
             let c_name = c_ident(&f.name);
             if f.non_random {
@@ -5171,23 +5005,19 @@ impl TbirRandomizeEmitter {
             }
             if let Some(list) = &f.list {
                 let max_len = list_unroll_bounds.get(&f.name).copied().unwrap_or(0);
-                let guard_expr = f.when_guard.as_ref().map(|guard| {
-                    self.enum_variants_as_ints(&prefix_record_keep_expr(
-                        guard,
-                        target,
-                        &field_root_names,
-                    ))
-                });
+                let guard_expr = f.when_guard.as_ref();
                 let list_depth = if guard_expr.is_some() {
                     depth + 3
                 } else {
                     depth + 2
                 };
-                if let Some(guard) = &guard_expr {
+                if let Some(guard) = guard_expr {
                     self.pad(depth + 2);
-                    write!(self.out, "if (").ok();
-                    self.emit_expr(guard);
-                    writeln!(self.out, ") {{   // active when-subtype field {}", f.name).ok();
+                    write!(self.out, "if (_m.eval(").ok();
+                    self.emit_constraint_bool_expr_w(
+                        guard, &field_info, solver_width, target_root, blocking, &list_unroll_bounds,
+                    );
+                    writeln!(self.out, ", true).is_true()) {{   // active when-subtype field {}", f.name).ok();
                 }
                 self.pad(list_depth);
                 writeln!(
@@ -5291,23 +5121,19 @@ impl TbirRandomizeEmitter {
             if f.width == 0 {
                 continue;
             }
-            let guard_expr = f.when_guard.as_ref().map(|guard| {
-                self.enum_variants_as_ints(&prefix_record_keep_expr(
-                    guard,
-                    target,
-                    &field_root_names,
-                ))
-            });
+            let guard_expr = f.when_guard.as_ref();
             let scalar_depth = if guard_expr.is_some() {
                 depth + 3
             } else {
                 depth + 2
             };
-            if let Some(guard) = &guard_expr {
+            if let Some(guard) = guard_expr {
                 self.pad(depth + 2);
-                write!(self.out, "if (").ok();
-                self.emit_expr(guard);
-                writeln!(self.out, ") {{   // active when-subtype field {}", f.name).ok();
+                write!(self.out, "if (_m.eval(").ok();
+                self.emit_constraint_bool_expr_w(
+                    guard, &field_info, solver_width, target_root, blocking, &list_unroll_bounds,
+                );
+                writeln!(self.out, ", true).is_true()) {{   // active when-subtype field {}", f.name).ok();
             }
             // Every declared field is assigned from the model — equality-
             // pinned fields take their constrained value; free fields take
