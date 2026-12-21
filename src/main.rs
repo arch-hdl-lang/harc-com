@@ -93,6 +93,9 @@ enum Cmd {
         /// Print the parsed AST in debug form.
         #[arg(long)]
         ast: bool,
+        /// Run experimental SV integral sizing diagnostics on supported expressions.
+        #[arg(long, value_enum, default_value_t = IntegerSemantics::Legacy)]
+        integer_semantics: IntegerSemantics,
     },
     /// Pretty-print one HARC source file (round-trip-safe).
     Fmt {
@@ -408,7 +411,7 @@ enum Cmd {
         /// `lower-coroutine` (CFG → tagged-FSM metadata),
         /// `placement` (per-block tier + timing class, capability-
         /// checked against `--profile`), `sv-integer-sizing` (read-only
-        /// preview of SV sizing for local assignments; runtime unchanged).
+        /// preview of effective SV widths and conversions).
         #[arg(long)]
         pass: Option<String>,
         /// Target profile for `--pass placement`. Built-ins:
@@ -623,7 +626,9 @@ enum GraphCmd {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
-        Cmd::Check { files, ast } => learn_wrap(&files, || cmd_check(files.clone(), ast)),
+        Cmd::Check { files, ast, integer_semantics } => learn_wrap(&files, || {
+            cmd_check(files.clone(), ast, integer_semantics == IntegerSemantics::Sv)
+        }),
         Cmd::Fmt { file, write } => cmd_fmt(file, write),
         Cmd::ManifestSources {
             manifest,
@@ -1504,10 +1509,6 @@ fn parse_file_source(path: &PathBuf, src: &str) -> Result<harc::ast::SourceFile>
     })
 }
 
-fn validate_semantics(file: &harc::ast::SourceFile) -> Result<()> {
-    validate_semantics_mode(file, false)
-}
-
 fn validate_semantics_mode(file: &harc::ast::SourceFile, sv_integer_locals: bool) -> Result<()> {
     let diagnostics = if sv_integer_locals {
         harc::semantic::check_sv_integer_locals(std::slice::from_ref(file))
@@ -1555,6 +1556,13 @@ fn lower_tbir_mode(file: &harc::ast::SourceFile, sv: bool) -> Result<harc::ir::T
     } else {
         harc::ir::lower::lower_program_diagnostic(file)
     };
+    report_lowering(file, result)
+}
+
+fn report_lowering(
+    file: &harc::ast::SourceFile,
+    result: std::result::Result<harc::ir::TbProgram, harc::ir::lower::LowerDiagnostic>,
+) -> Result<harc::ir::TbProgram> {
     result.map_err(|error| {
         let source_id = error.source_id();
         let report = Report::new(error);
@@ -1675,7 +1683,7 @@ fn report_component_copy_warnings(files: &[harc::ast::SourceFile]) {
     }
 }
 
-fn cmd_check(files: Vec<PathBuf>, ast: bool) -> Result<()> {
+fn cmd_check(files: Vec<PathBuf>, ast: bool, sv_sizing: bool) -> Result<()> {
     let mut total_items = 0;
     let mut parsed_files = Vec::with_capacity(files.len());
     for file in &files {
@@ -1707,7 +1715,27 @@ fn cmd_check(files: Vec<PathBuf>, ast: bool) -> Result<()> {
     report_component_copy_warnings(&parsed_files);
     let merged =
         harc::codegen::merge::merge_for_check(parsed_files).map_err(|e| miette::miette!("{e}"))?;
-    validate_semantics(&merged)?;
+    validate_semantics_mode(&merged, sv_sizing)?;
+    if sv_sizing {
+        let program = report_lowering(&merged, harc::ir::lower::lower_program_sv_preview(&merged))?;
+        let report = harc::ir::passes::sv_integer_sizing::run(&program);
+        for warning in report.warnings {
+            let location = merged.source_for_id(warning.source_id)
+                .map(|source| {
+                    let offset = warning.span.start_usize().min(source.text.len());
+                    let prefix = &source.text.as_bytes()[..offset];
+                    let line = prefix.iter().filter(|&&b| b == b'\n').count() + 1;
+                    let col = prefix.iter().rposition(|&b| b == b'\n').map_or(offset + 1, |i| offset - i);
+                    format!("{}:{line}:{col}", source.name)
+                }).unwrap_or_else(|| "<unknown source>".into());
+            eprintln!("{location}: warning [{}]: {}", warning.code, warning.message);
+        }
+        let unresolved = report.assignments.iter().filter(|row| row.result.is_err()).count()
+            + report.expressions.iter().filter(|row| row.result.is_err()).count();
+        if unresolved != 0 {
+            eprintln!("note: SV sizing could not resolve {unresolved} IR site(s); use dump-ir --pass sv-integer-sizing to inspect them");
+        }
+    }
     if !ast {
         println!(
             "ok: {} file(s), {} top-level item(s)",
@@ -1762,10 +1790,18 @@ fn cmd_dump_ir(files: Vec<PathBuf>, pass: Option<String>, profile: Option<String
     let mut all_files = parsed_files;
     all_files.extend(extra_files);
     report_component_copy_warnings(&all_files);
-    let merged = harc::codegen::merge::merge_for_sim(all_files, None)
-        .map_err(|e| miette::miette!("{}", e))?;
-    validate_semantics(&merged)?;
-    let prog = lower_tbir(&merged)?;
+    let sv_sizing = matches!(dump_pass, DumpPass::SvIntegerSizing);
+    let merged = if sv_sizing {
+        harc::codegen::merge::merge_for_check(all_files)
+    } else {
+        harc::codegen::merge::merge_for_sim(all_files, None)
+    }.map_err(|e| miette::miette!("{e}"))?;
+    validate_semantics_mode(&merged, sv_sizing)?;
+    let prog = if sv_sizing {
+        report_lowering(&merged, harc::ir::lower::lower_program_sv_preview(&merged))?
+    } else {
+        lower_tbir(&merged)?
+    };
     harc::ir::verify::verify_program(&prog).map_err(|errs| {
         let lines: Vec<String> = errs.iter().map(|e| format!("  - {e}")).collect();
         miette::miette!(

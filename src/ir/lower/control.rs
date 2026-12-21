@@ -41,6 +41,7 @@ impl FuncBuilder<'_> {
         let then_b = self.new_block();
         let else_b = self.new_block();
         self.condition_sources.push(crate::ir::ConditionSource {
+            source_id: self.current_source_id,
             ports,
             block: BlockId(self.current as u32),
             statement: None,
@@ -732,6 +733,7 @@ impl FuncBuilder<'_> {
         let cond_ir = self.lower_expr_no_ports(cond)?;
         self.validate_truth_expr(&cond_ir, "while condition")?;
         self.condition_sources.push(crate::ir::ConditionSource {
+            source_id: self.current_source_id,
             ports,
             block: BlockId(self.current as u32),
             statement: None,

@@ -2198,7 +2198,7 @@ fn native_lifecycle_enabled() -> bool {
 /// shape `TbProgram`. Callers should run `verify::verify_program` on
 /// the result before emission.
 pub fn lower_program(file: &SourceFile) -> Result<TbProgram, LowerError> {
-    lower_program_impl(file, LowerDiagnosticRecorder::default(), false)
+    lower_program_impl(file, LowerDiagnosticRecorder::default(), false, true)
 }
 
 /// Lower a merged source file while retaining the narrowest source location
@@ -2206,7 +2206,7 @@ pub fn lower_program(file: &SourceFile) -> Result<TbProgram, LowerError> {
 /// existing `LowerError` classification is rendered against the right input.
 pub fn lower_program_diagnostic(file: &SourceFile) -> Result<TbProgram, LowerDiagnostic> {
     let diagnostics = LowerDiagnosticRecorder::default();
-    lower_program_impl(file, diagnostics.clone(), false).map_err(|error| diagnostics.finish(error))
+    lower_program_impl(file, diagnostics.clone(), false, true).map_err(|error| diagnostics.finish(error))
 }
 
 /// Lower for experimental SV preparation, deferring scalar local storage
@@ -2215,20 +2215,28 @@ pub fn lower_program_diagnostic(file: &SourceFile) -> Result<TbProgram, LowerDia
 /// performs mandatory fail-closed source sizing and conversion preparation.
 /// The result must never be emitted using legacy integer semantics.
 pub fn lower_program_sv(file: &SourceFile) -> Result<TbProgram, LowerError> {
-    lower_program_impl(file, LowerDiagnosticRecorder::default(), true)
+    lower_program_impl(file, LowerDiagnosticRecorder::default(), true, true)
 }
 
 /// Diagnostic-preserving form of `lower_program_sv`, with the same mandatory
 /// SV preparation contract.
 pub fn lower_program_sv_diagnostic(file: &SourceFile) -> Result<TbProgram, LowerDiagnostic> {
     let diagnostics = LowerDiagnosticRecorder::default();
-    lower_program_impl(file, diagnostics.clone(), true).map_err(|error| diagnostics.finish(error))
+    lower_program_impl(file, diagnostics.clone(), true, true).map_err(|error| diagnostics.finish(error))
+}
+
+/// Lower for read-only sizing inspection, including helper-only input.
+pub fn lower_program_sv_preview(file: &SourceFile) -> Result<TbProgram, LowerDiagnostic> {
+    let diagnostics = LowerDiagnosticRecorder::default();
+    lower_program_impl(file, diagnostics.clone(), true, false)
+        .map_err(|error| diagnostics.finish(error))
 }
 
 fn lower_program_impl(
     file: &SourceFile,
     diagnostics: LowerDiagnosticRecorder,
     sv_semantics: bool,
+    require_test: bool,
 ) -> Result<TbProgram, LowerError> {
     // Testbench desugaring turns fields into test-owned storage and does not
     // retain handle qualifiers. Reject unsupported qualifiers before that
@@ -4342,7 +4350,7 @@ fn lower_program_impl(
         )?;
     }
 
-    if prog.tests.is_empty() {
+    if require_test && prog.tests.is_empty() {
         return Err(LowerError::Invalid(
             "no `test` declaration found".to_string(),
         ));

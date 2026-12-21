@@ -6356,6 +6356,7 @@ impl FuncBuilder<'_> {
             let value = self.lower_expr_no_ports(index)?;
             let local = self.fresh_temp();
             self.assignment_sources.push(crate::ir::AssignmentSource {
+                source_id: self.current_source_id,
                 block: crate::ir::BlockId(self.current as u32),
                 statement: self.blocks[self.current].stmts.len(), destination: local,
                 expression: Some(index.clone()), bindings, ports, declaration: Some(false),

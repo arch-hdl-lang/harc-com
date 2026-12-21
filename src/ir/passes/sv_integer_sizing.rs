@@ -1,9 +1,8 @@
 //! Read-only, assignment-scoped preview of the #941 SV integer contract.
 //!
-//! This pass does not rewrite executable TB-IR. Every local assignment is
-//! reported, including unresolved expressions; other statement kinds and
-//! terminators are outside this first integration stage.
+//! Resolves captured source without rewriting executable TB-IR.
 
+use crate::ast::{Expr as AstExpr, ExprKind, SourceId};
 use crate::ir::integer_semantics::{resolve, SizingError, TypedExpr};
 use crate::ir::{BlockId, Expr, FunctionId, IrType, LocalId, Stmt, TbProgram};
 use std::fmt::{self, Display, Formatter};
@@ -20,7 +19,29 @@ pub struct AssignmentSizing {
 #[derive(Debug, Default)]
 pub struct SizingReport {
     pub assignments: Vec<AssignmentSizing>,
+    pub expressions: Vec<ExpressionSizing>,
+    pub warnings: Vec<SizingWarning>,
 }
+
+#[derive(Debug)]
+pub struct ExpressionSizing {
+    pub function: FunctionId,
+    pub block: BlockId,
+    pub statement: Option<usize>,
+    pub context: &'static str,
+    pub result: Result<TypedExpr, SizingError>,
+}
+
+#[derive(Debug)]
+pub struct SizingWarning {
+    pub source_id: SourceId,
+    pub span: crate::lexer::Span,
+    pub code: &'static str,
+    pub message: String,
+}
+
+mod warnings;
+use warnings::inspect;
 
 fn scalar_type(expr: &TypedExpr) -> IrType {
     if expr.ty.signed {
@@ -42,6 +63,28 @@ fn source_expression(
         &|key| source.ports.get(key).cloned(),
         leaf,
     )
+}
+
+fn inspect_source(
+    source: &AstExpr,
+    typed: &TypedExpr,
+    source_id: SourceId,
+    bindings: &std::collections::BTreeMap<String, LocalId>,
+    ports: &std::collections::BTreeMap<String, crate::ir::PortRef>,
+    leaf: &impl Fn(&Expr) -> Option<IrType>,
+    warnings: &mut Vec<SizingWarning>,
+) {
+    let natural_width = |expr: &AstExpr| {
+        let expr = crate::ir::integer_source::lower_typed(
+            expr,
+            &|name| bindings.get(name).copied(),
+            &|key| ports.get(key).cloned(),
+            leaf,
+        )
+        .ok()?;
+        Some(resolve(&expr, leaf, None).ok()?.ty.width)
+    };
+    inspect(source, typed, source_id, &natural_width, warnings);
 }
 
 /// Inspect freshly lowered IR. A caller that mutates statement/layout/type
@@ -152,6 +195,19 @@ pub fn run(program: &TbProgram) -> SizingReport {
                             "missing or ambiguous assignment source provenance",
                         ))
                     };
+                    if let (Ok(typed), [source]) = (&result, sources.as_slice()) {
+                        if let Some(expr) = &source.expression {
+                            inspect_source(
+                                expr,
+                                typed,
+                                source.source_id,
+                                &source.bindings,
+                                &source.ports,
+                                &leaf,
+                                &mut report.warnings,
+                            );
+                        }
+                    }
                     report.assignments.push(AssignmentSizing {
                         function: function.id,
                         block: BlockId(block_index as u32),
@@ -162,7 +218,68 @@ pub fn run(program: &TbProgram) -> SizingReport {
                 }
             }
         }
+        for (context, sources) in [
+            ("condition", &function.condition_sources),
+            ("DUT write", &function.write_sources),
+        ] {
+            for source in sources {
+                let result = (|| {
+                    let destination = if context == "DUT write" {
+                        let statement = source
+                            .statement
+                            .ok_or(SizingError("missing DUT write site"))?;
+                        let Stmt::DutWrite(port, _) =
+                            &function.blocks[source.block.index()].stmts[statement]
+                        else {
+                            return Err(SizingError("missing DUT write site"));
+                        };
+                        Some(port.value_type.clone().ok_or(SizingError(
+                            "DUT write destination requires a resolved interface type",
+                        ))?)
+                    } else {
+                        None
+                    };
+                    let expr = crate::ir::integer_source::lower_typed(
+                        &source.expression,
+                        &|name| source.bindings.get(name).copied(),
+                        &|key| source.ports.get(key).cloned(),
+                        &leaf,
+                    )?;
+                    resolve(&expr, &leaf, destination)
+                })();
+                if let Ok(typed) = &result {
+                    inspect_source(
+                        &source.expression,
+                        typed,
+                        source.source_id,
+                        &source.bindings,
+                        &source.ports,
+                        &leaf,
+                        &mut report.warnings,
+                    );
+                }
+                report.expressions.push(ExpressionSizing {
+                    function: function.id,
+                    block: source.block,
+                    statement: source.statement,
+                    context,
+                    result,
+                });
+            }
+        }
     }
+    report.warnings.sort_by(|a, b| {
+        (a.source_id.0, a.span.start, a.span.end, a.code, &a.message).cmp(&(
+            b.source_id.0,
+            b.span.start,
+            b.span.end,
+            b.code,
+            &b.message,
+        ))
+    });
+    report.warnings.dedup_by(|a, b| {
+        a.source_id == b.source_id && a.span == b.span && a.code == b.code && a.message == b.message
+    });
     report
 }
 
@@ -170,7 +287,7 @@ impl Display for SizingReport {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         writeln!(
             f,
-            "sv-integer-sizing (preview; source local assignments; runtime unchanged)"
+            "sv-integer-sizing (preview; source expressions; runtime unchanged)"
         )?;
         let mut unresolved = 0;
         for row in &self.assignments {
@@ -185,6 +302,18 @@ impl Display for SizingReport {
                     unresolved += 1;
                     writeln!(f, "UNRESOLVED: {error}")?;
                 }
+            }
+        }
+        for row in &self.expressions {
+            write!(f, "  fn{} bb{} ", row.function.0, row.block.0)?;
+            match row.statement {
+                Some(statement) => write!(f, "stmt{statement} ")?,
+                None => write!(f, "terminator ")?,
+            }
+            write!(f, "{} = ", row.context)?;
+            match &row.result {
+                Ok(expr) => writeln!(f, "{expr}")?,
+                Err(error) => writeln!(f, "UNRESOLVED: {error}")?,
             }
         }
         writeln!(
