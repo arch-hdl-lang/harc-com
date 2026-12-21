@@ -5713,16 +5713,16 @@ impl TbirRandomizeEmitter {
             return false;
         };
 
-        let (field, lo, hi) = match &*arg.kind {
+        let (field, lo, hi, end) = match &*arg.kind {
             ExprKind::Index { target, index } => {
                 let Some(field) = list_field_name_from_expr(target, field_info, target_root) else {
                     return false;
                 };
                 match &*index.kind {
-                    ExprKind::RangeLit { lo, hi, .. } => (field, lo.as_ref(), hi.as_ref()),
+                    ExprKind::RangeLit { lo, hi, end } => (field, lo.as_ref(), hi.as_ref(), *end),
                     _ => {
                         self.errors.push(
-                            "`sum(list[index])` constraints require a range slice like `sum(items[0..items.len()])`".into(),
+                            "`sum(list[index])` constraints require a range slice like `sum(items[0..<items.len()])`".into(),
                         );
                         write!(self.out, "_ctx.bool_val(true)").ok();
                         return true;
@@ -5733,13 +5733,14 @@ impl TbirRandomizeEmitter {
                 let Some(field) = list_field_name_from_expr(arg, field_info, target_root) else {
                     return false;
                 };
-                (field, None, None)
+                (field, None, None, None)
             }
         };
         self.emit_constraint_list_sum(
             &field,
             lo,
             hi,
+            end,
             field_info,
             width,
             target_root,
@@ -5753,6 +5754,7 @@ impl TbirRandomizeEmitter {
         field: &str,
         lo: Option<&Expr>,
         hi: Option<&Expr>,
+        end: Option<RangeEnd>,
         field_info: &std::collections::HashMap<String, TxnFieldInfo>,
         width: u32,
         target_root: Option<&str>,
@@ -5764,27 +5766,32 @@ impl TbirRandomizeEmitter {
         };
         let max_len = list_unroll_bounds.get(field).copied().unwrap_or(0);
         let c_field = c_ident(field);
-        let lo_const = lo.and_then(const_usize_expr).unwrap_or(0);
+        let lo_const = lo.and_then(const_usize_expr);
         let hi_const = hi.and_then(const_usize_expr);
         let hi_is_len = hi
             .and_then(|h| list_len_call_field_name(h, field_info, target_root))
             .as_deref()
             == Some(field);
+        if end.is_some() && ((lo.is_some() && lo_const.is_none())
+            || (hi.is_some() && hi_const.is_none() && !hi_is_len)) {
+            self.errors.push("explicit constraint sum bounds require nonnegative integer literals or the list length as the upper endpoint".into());
+            return;
+        }
         write!(self.out, "(").ok();
         let mut emitted = false;
         for i in 0..max_len {
-            if i < lo_const {
+            if i < lo_const.unwrap_or(0) {
                 continue;
             }
             if let Some(hi) = hi_const {
-                if i >= hi {
+                if i > hi || (i == hi && end != Some(RangeEnd::Inclusive)) {
                     continue;
                 }
             }
             if emitted {
                 write!(self.out, " + ").ok();
             }
-            if hi_is_len || hi.is_none() {
+            if hi_is_len || hi.is_none() || end == Some(RangeEnd::Inclusive) {
                 write!(
                     self.out,
                     "z3::ite(z3::ugt(_z_{}_len, _ctx.bv_val((uint64_t){i}, {})), _z_{}_{i}, _ctx.bv_val((uint64_t)0, {}))",
@@ -6364,7 +6371,7 @@ impl TbirRandomizeEmitter {
                     if let Some(info) = field_info.get(&field) {
                         if info.list.is_some() {
                             self.errors.push(format!(
-                                "constraint references list field `{}` as a scalar; use `{}.len()`, `{}[index]`, or `sum({}[0..{}.len()])`",
+                                "constraint references list field `{}` as a scalar; use `{}.len()`, `{}[index]`, or `sum({}[0..<{}.len()])`",
                                 field, field, field, field, field
                             ));
                             write!(self.out, "_ctx.bool_val(true)").ok();
@@ -6449,7 +6456,7 @@ impl TbirRandomizeEmitter {
                         .is_some()
                     {
                         self.errors.push(format!(
-                            "constraint references list field `{}` as a scalar; use `{}.len()`, `{}[index]`, or `sum({}[0..{}.len()])`",
+                            "constraint references list field `{}` as a scalar; use `{}.len()`, `{}[index]`, or `sum({}[0..<{}.len()])`",
                             id.name, id.name, id.name, id.name, id.name
                         ));
                         write!(self.out, "_ctx.bool_val(true)").ok();
