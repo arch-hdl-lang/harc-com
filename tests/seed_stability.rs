@@ -26,6 +26,20 @@ transaction Packet
     b : uint<8> with [range(0, 15)]
     keep a + b == 15
 end transaction Packet
+transaction Complex
+    !mode : uint<8>
+    value : uint<8> with [range(0, 3)]
+    items : list<uint<8>>
+    first : uint<8>
+    keep items.len() >= 1
+    keep items.len() <= 3
+    keep first == items[0]
+    keep for item in items
+        item <= 3
+    end for
+    keep !(mode == 0) || value == 2
+    keep !(mode == 1) || value == 3
+end transaction Complex
 agent Draws
     hookable draw()
         let p : Packet
@@ -47,6 +61,11 @@ test Stable
             randomize(p)
             log(info, "SAMPLE test a=${p.a} b=${p.b}")
             draws.draw()
+            let c : Complex
+            c.mode = (i % 2).trunc<8>()
+            let n : uint<8> = (i % 3 + 1).trunc<8>()
+            randomize(c) with c.items.len() == n end randomize
+            log(info, "SAMPLE complex mode=${c.mode} value=${c.value} first=${c.first}")
         end for
         wait 1 cycle
     end run
@@ -101,7 +120,7 @@ end test Stable
                     .map(|(_, sample)| sample.to_owned())
             })
             .collect();
-        assert_eq!(draws.len(), 80, "{log}");
+        assert_eq!(draws.len(), 100, "{log}");
         if let Some(expected) = &baseline {
             assert_eq!(&draws, expected, "edit {i} changed draws");
         } else {

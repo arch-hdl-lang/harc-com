@@ -22,6 +22,7 @@ class HarcZ3ContextCache {
     std::recursive_mutex mutex_;
     std::unique_ptr<z3::context> context_;
     std::unique_ptr<z3::solver> solver_;
+    std::unique_ptr<z3::expr_vector> guarded_;
     bool initialized_ = false;
     bool busy_ = false;
 };
@@ -31,6 +32,7 @@ class HarcZ3ContextLease {
     std::unique_lock<std::recursive_mutex> lock_;
     std::unique_ptr<z3::context> nested_;
     std::unique_ptr<z3::solver> nested_solver_;
+    std::unique_ptr<z3::expr_vector> nested_guarded_;
     bool nested_initialized_ = false;
     bool used_solver_ = false;
 public:
@@ -45,7 +47,7 @@ public:
     ~HarcZ3ContextLease() {
         if (!nested_) {
             // A failed static initializer must not leave a partial base behind.
-            if (used_solver_ && !cache_.initialized_) cache_.solver_.reset();
+            if (used_solver_ && !cache_.initialized_) discard_solver();
             cache_.busy_ = false;
         }
     }
@@ -60,6 +62,13 @@ public:
         used_solver_ = true;
         return *slot;
     }
+    // Branch formulas are built once but applied only after discriminator
+    // selection. Keeping them out of the permanent base preserves that phase.
+    z3::expr_vector& guarded_assertions() {
+        auto& slot = nested_ ? nested_guarded_ : cache_.guarded_;
+        if (!slot) slot = std::make_unique<z3::expr_vector>(context());
+        return *slot;
+    }
     bool initializing() const {
         return !(nested_ ? nested_initialized_ : cache_.initialized_);
     }
@@ -67,6 +76,7 @@ public:
         (nested_ ? nested_initialized_ : cache_.initialized_) = true;
     }
     void discard_solver() noexcept {
+        (nested_ ? nested_guarded_ : cache_.guarded_).reset();
         (nested_ ? nested_solver_ : cache_.solver_).reset();
         (nested_ ? nested_initialized_ : cache_.initialized_) = false;
     }

@@ -31,8 +31,9 @@ Each site/run cache lazily owns its context and solver. Scalar random-field
 domains, static ranges, and conservatively classified constraints over solver
 variables/literals/constants are asserted once. Captures and unsupported
 expression forms stay call-local. Sites with lists, non-random fields, or guarded
-fields currently rebuild all assertions inside the call scope; they still reuse
-the solver. Dynamic captures, soft constraints, preferences, discriminator pins,
+fields at this baseline rebuild all assertions inside the call scope; they still
+reuse the solver. The [extended reuse follow-up](../extended_static_reuse/README.md)
+adds static reuse for those shapes. Dynamic captures, soft constraints, preferences, discriminator pins,
 and unique-history exclusions never enter the permanent base.
 
 A call guard removes every scope opened by the call, including accepted soft
