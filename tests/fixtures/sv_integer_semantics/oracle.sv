@@ -1,5 +1,12 @@
 // Oracle for future HARC semantics; does not exercise the HARC compiler.
 module sv_integer_semantics;
+  logic [127:0] range_wide [5:2];
+  logic signed [64:0] range_signed [-2:1];
+  logic [4:7][7:0] range_ascending;
+  logic [-1:-4][7:0] range_negative;
+  logic signed [127:0] range_extended;
+  integer range_hi = 5, range_lo = -2;
+
   logic [7:0] one = 1, m = 15, s = 128, max8 = 255;
   logic signed [7:0] neg = -128, negative_count = -1;
   logic [8:0] nine256 = 256;
@@ -173,6 +180,27 @@ module sv_integer_semantics;
     $display("CASE indexed_oob_constant 8 %h", indexed_oob_constant);
     $display("CASE indexed_write_guard_packed 8 %h", indexed_packed[0]);
     $display("CASE indexed_write_guard_array 8 %h", indexed_array[0]);
+    range_wide[range_hi] = 128'h80000000000000000000000000000005;
+    range_wide[2] = 128'h40000000000000000000000000000002;
+    range_signed[range_lo] = -65'sd1;
+    range_signed[-1] = -65'sd2;
+    range_extended = range_signed[-1];
+    range_ascending = 32'h11223344;
+    range_negative = 32'h55667788;
+    $display("CASE range_wide_hi 128 %h", range_wide[range_hi]);
+    $display("CASE range_wide_lo 128 %h", range_wide[2]);
+    $display("CASE range_signed 65 %h", range_signed[range_lo]);
+    $display("CASE range_extended 128 %h", range_extended);
+    $display("CASE range_ascending_hi 8 %h", range_ascending[4]);
+    $display("CASE range_ascending_lo 8 %h", range_ascending[7]);
+    $display("CASE range_negative_hi 8 %h", range_negative[-1]);
+    $display("CASE range_negative_lo 8 %h", range_negative[-4]);
+    range_ascending[4] = 8'haa;
+    range_ascending[7] = 8'hbb;
+    range_negative[-1] = 8'hcc;
+    range_negative[-4] = 8'hdd;
+    $display("CASE range_ascending_write 32 %h", range_ascending);
+    $display("CASE range_negative_write 32 %h", range_negative);
     $finish;
   end
 endmodule

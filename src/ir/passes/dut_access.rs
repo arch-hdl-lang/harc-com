@@ -141,6 +141,7 @@ pub struct DutInterfacePort {
     packed_lane_type: Option<IrType>,
     unpacked_elements: Option<u32>,
     index_is_zero_based: bool,
+    sv_index_range: Option<(i64, i64)>,
     sv_packed_lane_type: Option<IrType>,
 }
 
@@ -184,6 +185,7 @@ impl DutInterfacePort {
             packed_lane_type,
             unpacked_elements,
             index_is_zero_based: true,
+            sv_index_range: None,
             sv_packed_lane_type: None,
         }
     }
@@ -208,6 +210,7 @@ impl DutInterfacePort {
             packed_lane_type,
             unpacked_elements,
             index_is_zero_based: true,
+            sv_index_range: None,
             sv_packed_lane_type: None,
         }
     }
@@ -253,6 +256,12 @@ impl DutInterfacePort {
     pub fn sv_packed_lane_type(&self) -> Option<&IrType> { self.sv_packed_lane_type.as_ref() }
 
     pub fn index_is_zero_based(&self) -> bool { self.index_is_zero_based }
+
+    pub(crate) fn with_sv_index_range(mut self, range: Option<(i64, i64)>) -> Self {
+        self.sv_index_range = range;
+        self
+    }
+    pub fn sv_index_range(&self) -> Option<(i64, i64)> { self.sv_index_range }
 
     pub fn unpacked_elements(&self) -> Option<u32> {
         self.unpacked_elements
@@ -330,6 +339,18 @@ impl DutInterfaceCatalog {
                     "DUT interface port `{}` has an invalid zero-sized lane shape",
                     port.name
                 )));
+            }
+            if let Some((left, right)) = port.sv_index_range {
+                let declared = (i128::from(left) - i128::from(right)).abs() + 1;
+                let elements = port.unpacked_elements.or_else(|| {
+                    port.packed_lane_width.and_then(|lane| port.width.map(|w| w / lane))
+                });
+                if elements.map(i128::from) != Some(declared) {
+                    return Err(DutAccessPlanError(format!(
+                        "DUT interface port `{}` range [{left}:{right}] disagrees with its indexed shape",
+                        port.name
+                    )));
+                }
             }
             if let Some(lane_type) = &port.packed_lane_type {
                 let lane_width = match lane_type {
@@ -643,7 +664,7 @@ impl DutAccessPlan {
         let mut lines = vec![format!("dut={}", self.dut_type)];
         for port in self.interface.ports() {
             lines.push(format!(
-                "port:name={}:direction={:?}:width={:?}:type={:?}:packed_lane={:?}:packed_lane_type={:?}:unpacked_elements={:?}:zero_based_index={}:sv_packed_lane_type={:?}",
+                "port:name={}:direction={:?}:width={:?}:type={:?}:packed_lane={:?}:packed_lane_type={:?}:unpacked_elements={:?}:zero_based_index={}:sv_packed_lane_type={:?}:sv_index_range={:?}",
                 port.name(),
                 port.direction(),
                 port.resolved_width(),
@@ -653,6 +674,7 @@ impl DutAccessPlan {
                 port.unpacked_elements(),
                 port.index_is_zero_based(),
                 port.sv_packed_lane_type(),
+                port.sv_index_range(),
             ));
         }
         for probe in &self.probes {

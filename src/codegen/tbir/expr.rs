@@ -2474,27 +2474,81 @@ fn truthy_cpp(cx: &ECx<'_>, expr: &Expr, rendered: String) -> String {
 
 /// Typed SV trees consume raw port bit patterns; signed interpretation belongs
 /// to their explicit conversions, not the backend host carrier.
-pub(super) fn sv_index_cpp(cx: &ECx<'_>, port: &PortRef) -> Result<Option<(String, String, Option<u32>)>, EmitError> {
-    let Some(lane) = &port.lane else { return Ok(None); };
+pub(super) fn sv_index_cpp(
+    cx: &ECx<'_>,
+    port: &PortRef,
+) -> Result<Option<(String, String, Option<u32>)>, EmitError> {
+    let Some(lane) = &port.lane else {
+        return Ok(None);
+    };
     let expr = match lane {
-        crate::ir::LaneIndex::Const(n) => Expr::Literal { value:*n, ty:crate::ir::IrType::UInt(Some(64)) },
+        crate::ir::LaneIndex::Const(n) => Expr::Literal {
+            value: *n,
+            ty: crate::ir::IrType::UInt(Some(64)),
+        },
         crate::ir::LaneIndex::Var(e) => *e.clone(),
     };
-    let typed = crate::ir::integer_semantics::resolve(&expr, &|e| match e {
-        Expr::Local(id) => local_ir_type(cx,*id).cloned(),
-        Expr::Port(p) => p.value_type.clone(), _ => None,
-    }, None).map_err(|e| EmitError(e.to_string()))?;
-    let mut index = super::sv_integer::render(&typed, &|leaf| sv_leaf_cpp(cx,leaf))?;
-    if typed.ty.signed {
-        index = format!("([](_harc_u128 n) -> _harc_u128 {{ return (n & (static_cast<_harc_u128>(1) << {})) ? ~static_cast<_harc_u128>(0) : n; }}({index}))", typed.ty.width - 1);
-    }
-    let packed = lane_width(cx,port);
-    let bound = if let Some(width) = packed {
-        let plan = cx.dut_access.ok_or_else(|| EmitError("SV indexed access requires a DUT access plan".into()))?;
-        let entry = plan.resolve(port).map_err(|e| EmitError(e.to_string()))?;
-        format!("{}ULL", entry.width() / width)
-    } else { format!("std::size({})", port_signal(cx,port)?) };
-    Ok(Some((index,bound,packed)))
+    let typed = crate::ir::integer_semantics::resolve(
+        &expr,
+        &|e| match e {
+            Expr::Local(id) => local_ir_type(cx, *id).cloned(),
+            Expr::Port(p) => p.value_type.clone(),
+            _ => None,
+        },
+        None,
+    )
+    .map_err(|e| EmitError(e.to_string()))?;
+    let mut index = super::sv_integer::render(&typed, &|leaf| sv_leaf_cpp(cx, leaf))?;
+    let packed = lane_width(cx, port);
+    let plan = cx
+        .dut_access
+        .ok_or_else(|| EmitError("SV indexed access requires a DUT access plan".into()))?;
+    let entry = plan.resolve(port).map_err(|e| EmitError(e.to_string()))?;
+    let metadata = plan
+        .interface()
+        .port(&port.port_path[0])
+        .ok_or_else(|| EmitError("SV indexed port requires interface metadata".into()))?;
+    let count = if let Some(width) = packed {
+        entry.width() / width
+    } else {
+        metadata
+            .unpacked_elements()
+            .ok_or_else(|| EmitError("SV indexed port has no element count".into()))?
+    };
+    let (left, right) = metadata
+        .sv_index_range()
+        .unwrap_or((i64::from(count) - 1, 0));
+    // Work entirely in unsigned 128-bit arithmetic. Sign extension preserves
+    // negative source indices; subtracting the declared minimum maps valid
+    // signed bounds into [0,count). Reject huge unsigned values before this
+    // subtraction so they cannot alias negative declared indices.
+    let sign_extend = if typed.ty.signed && typed.ty.width < 128 {
+        format!(
+            "n = (n ^ (static_cast<_harc_u128>(1) << {b})) - (static_cast<_harc_u128>(1) << {b});",
+            b = typed.ty.width - 1
+        )
+    } else {
+        String::new()
+    };
+    let unsigned_guard = if typed.ty.signed {
+        ""
+    } else {
+        "if (n > 9223372036854775807ULL) return ~static_cast<_harc_u128>(0);"
+    };
+    let low = left.min(right) as i128 as u128;
+    let low_cpp = format!(
+        "((static_cast<_harc_u128>({}ULL) << 64) | {}ULL)",
+        low >> 64,
+        low as u64
+    );
+    let offset = if packed.is_some() && left < right {
+        format!("{}ULL - delta", count - 1)
+    } else {
+        "delta".into()
+    };
+    index = format!("([](_harc_u128 n) -> _harc_u128 {{ {sign_extend} {unsigned_guard} auto delta = n - {low_cpp}; return delta < {count}ULL ? {offset} : ~static_cast<_harc_u128>(0); }}({index}))");
+    let bound = format!("{count}ULL");
+    Ok(Some((index, bound, packed)))
 }
 
 pub(super) fn sv_leaf_cpp(cx: &ECx<'_>, expr: &Expr) -> Result<String, EmitError> {
