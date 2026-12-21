@@ -512,6 +512,15 @@ fn desugar_impl_for_test_in_file_inner<'a>(
             _ => None,
         })
         .collect();
+    // Resolve hook payload names for every component kind, including nested
+    // receivers. These names shadow testbench fields only inside the callback.
+    let mut hook_components: std::collections::HashMap<String, Vec<ComponentItem>> =
+        components.iter().map(|(name, c)| (name.clone(), c.items.clone())).collect();
+    for (name, t) in &transactors {
+        let mut items = t.items.clone();
+        items.extend(t.when_active.iter().flatten().cloned());
+        hook_components.insert(name.clone(), items);
+    }
     let scoreboards: std::collections::HashSet<String> = file
         .items
         .iter()
@@ -728,6 +737,11 @@ fn desugar_impl_for_test_in_file_inner<'a>(
         for ti in &t.items {
             if let TestItem::Let(l) = ti {
                 shadow.insert(l.name.name.clone());
+                if let Some(TypeExpr::Named { name, .. }) = &l.ty {
+                    if let Some(ty) = name.segments.last() {
+                        field_types.insert(l.name.name.clone(), ty.name.clone());
+                    }
+                }
                 if l.bind {
                     if let Some(TypeExpr::Named { name, .. }) = l.ty.as_ref() {
                         if let Some(simple) = name.segments.last().map(|s| s.name.as_str()) {
@@ -756,7 +770,7 @@ fn desugar_impl_for_test_in_file_inner<'a>(
                     &field_is_pointer,
                     &shadow,
                     &field_types,
-                    &transactors,
+                    &hook_components,
                     &regblock_bindings,
                 ),
                 TestItem::Scope(sc) => {
@@ -768,7 +782,7 @@ fn desugar_impl_for_test_in_file_inner<'a>(
                             &field_is_pointer,
                             &shadow,
                             &field_types,
-                            &transactors,
+                            &hook_components,
                             &regblock_bindings,
                         );
                     }
@@ -780,7 +794,7 @@ fn desugar_impl_for_test_in_file_inner<'a>(
                             &field_is_pointer,
                             &shadow,
                             &field_types,
-                            &transactors,
+                            &hook_components,
                             &regblock_bindings,
                         );
                     }
@@ -792,7 +806,7 @@ fn desugar_impl_for_test_in_file_inner<'a>(
                             &field_is_pointer,
                             &shadow,
                             &field_types,
-                            &transactors,
+                            &hook_components,
                             &regblock_bindings,
                         );
                     }
@@ -804,7 +818,7 @@ fn desugar_impl_for_test_in_file_inner<'a>(
                             &field_is_pointer,
                             &shadow,
                             &field_types,
-                            &transactors,
+                            &hook_components,
                             &regblock_bindings,
                         );
                     }
@@ -817,7 +831,7 @@ fn desugar_impl_for_test_in_file_inner<'a>(
                         &field_is_pointer,
                         &shadow,
                         &field_types,
-                        &transactors,
+                        &hook_components,
                         &regblock_bindings,
                     );
                 }
@@ -832,7 +846,7 @@ fn desugar_impl_for_test_in_file_inner<'a>(
                 &field_is_pointer,
                 &shadow,
                 &field_types,
-                &transactors,
+                &hook_components,
                 &regblock_bindings,
             );
         }
@@ -844,7 +858,7 @@ fn desugar_impl_for_test_in_file_inner<'a>(
                 &field_is_pointer,
                 &shadow,
                 &field_types,
-                &transactors,
+                &hook_components,
                 &regblock_bindings,
             );
         }
@@ -856,7 +870,7 @@ fn desugar_impl_for_test_in_file_inner<'a>(
                 &field_is_pointer,
                 &shadow,
                 &field_types,
-                &transactors,
+                &hook_components,
                 &regblock_bindings,
             );
         }
@@ -1213,7 +1227,7 @@ fn rewrite_block_for_impl(
     pointers: &std::collections::HashSet<String>,
     shadow: &std::collections::HashSet<String>,
     field_types: &std::collections::HashMap<String, String>,
-    transactors: &std::collections::HashMap<String, TransactorDecl>,
+    hook_components: &std::collections::HashMap<String, Vec<ComponentItem>>,
     regblock_bindings: &std::collections::HashSet<String>,
 ) {
     rewrite_stmts_for_impl(
@@ -1223,7 +1237,7 @@ fn rewrite_block_for_impl(
         pointers,
         shadow,
         field_types,
-        transactors,
+        hook_components,
         regblock_bindings,
     );
 }
@@ -1262,7 +1276,7 @@ pub(crate) fn rewrite_testbench_scope_body(
     // expr rewriter no longer consults; pass an empty set.
     let pointers = std::collections::HashSet::new();
     let field_types = std::collections::HashMap::new();
-    let transactors = std::collections::HashMap::new();
+    let hook_components = std::collections::HashMap::new();
     let regblock_bindings = std::collections::HashSet::new();
     rewrite_block_for_impl(
         body,
@@ -1271,7 +1285,7 @@ pub(crate) fn rewrite_testbench_scope_body(
         &pointers,
         &shadow,
         &field_types,
-        &transactors,
+        &hook_components,
         &regblock_bindings,
     );
 }
@@ -1289,13 +1303,14 @@ fn rewrite_stmts_for_impl(
     pointers: &std::collections::HashSet<String>,
     shadow: &std::collections::HashSet<String>,
     field_types: &std::collections::HashMap<String, String>,
-    transactors: &std::collections::HashMap<String, TransactorDecl>,
+    hook_components: &std::collections::HashMap<String, Vec<ComponentItem>>,
     regblock_bindings: &std::collections::HashSet<String>,
 ) {
     // Bindings declared in this statement list shadow testbench fields from
     // the following statements onward. Keep the scope local to this list so
     // nested blocks cannot leak their locals into siblings or the parent.
     let mut visible_shadow = shadow.clone();
+    let mut visible_types = field_types.clone();
     for s in stmts.iter_mut() {
         rewrite_stmt_for_impl(
             s,
@@ -1303,12 +1318,19 @@ fn rewrite_stmts_for_impl(
             methods,
             pointers,
             &visible_shadow,
-            field_types,
-            transactors,
+            &visible_types,
+            hook_components,
             regblock_bindings,
         );
         if let StmtKind::Let(l) = &s.kind {
             visible_shadow.insert(l.name.name.clone());
+            if let Some(TypeExpr::Named { name, .. }) = &l.ty {
+                if let Some(ty) = name.segments.last() {
+                    visible_types.insert(l.name.name.clone(), ty.name.clone());
+                }
+            } else {
+                visible_types.remove(&l.name.name);
+            }
         }
     }
 }
@@ -1320,7 +1342,7 @@ fn rewrite_stmt_for_impl(
     pointers: &std::collections::HashSet<String>,
     shadow: &std::collections::HashSet<String>,
     field_types: &std::collections::HashMap<String, String>,
-    transactors: &std::collections::HashMap<String, TransactorDecl>,
+    hook_components: &std::collections::HashMap<String, Vec<ComponentItem>>,
     regblock_bindings: &std::collections::HashSet<String>,
 ) {
     match &mut s.kind {
@@ -1336,14 +1358,16 @@ fn rewrite_stmt_for_impl(
         StmtKind::Expr(e) => rewrite_expr_for_impl(e, fields, methods, pointers, shadow),
         StmtKind::For(f) => {
             rewrite_expr_for_impl(&mut f.iter, fields, methods, pointers, shadow);
+            let mut body_shadow = shadow.clone();
+            body_shadow.insert(f.var.name.clone());
             rewrite_block_for_impl(
                 &mut f.body,
                 fields,
                 methods,
                 pointers,
-                shadow,
+                &body_shadow,
                 field_types,
-                transactors,
+                hook_components,
                 regblock_bindings,
             );
         }
@@ -1356,7 +1380,7 @@ fn rewrite_stmt_for_impl(
                 pointers,
                 shadow,
                 field_types,
-                transactors,
+                hook_components,
                 regblock_bindings,
             );
         }
@@ -1367,7 +1391,7 @@ fn rewrite_stmt_for_impl(
             pointers,
             shadow,
             field_types,
-            transactors,
+            hook_components,
             regblock_bindings,
         ),
         StmtKind::While { cond, body, .. } => {
@@ -1379,7 +1403,7 @@ fn rewrite_stmt_for_impl(
                 pointers,
                 shadow,
                 field_types,
-                transactors,
+                hook_components,
                 regblock_bindings,
             );
         }
@@ -1392,7 +1416,7 @@ fn rewrite_stmt_for_impl(
                 pointers,
                 shadow,
                 field_types,
-                transactors,
+                hook_components,
                 regblock_bindings,
             );
             for (c, b) in ifs.elsifs.iter_mut() {
@@ -1404,7 +1428,7 @@ fn rewrite_stmt_for_impl(
                     pointers,
                     shadow,
                     field_types,
-                    transactors,
+                    hook_components,
                     regblock_bindings,
                 );
             }
@@ -1416,7 +1440,7 @@ fn rewrite_stmt_for_impl(
                     pointers,
                     shadow,
                     field_types,
-                    transactors,
+                    hook_components,
                     regblock_bindings,
                 );
             }
@@ -1430,7 +1454,7 @@ fn rewrite_stmt_for_impl(
                     pointers,
                     shadow,
                     field_types,
-                    transactors,
+                    hook_components,
                     regblock_bindings,
                 );
             }
@@ -1444,7 +1468,7 @@ fn rewrite_stmt_for_impl(
                     pointers,
                     shadow,
                     field_types,
-                    transactors,
+                    hook_components,
                     regblock_bindings,
                 );
             }
@@ -1459,7 +1483,7 @@ fn rewrite_stmt_for_impl(
                     pointers,
                     shadow,
                     field_types,
-                    transactors,
+                    hook_components,
                     regblock_bindings,
                 );
             }
@@ -1467,11 +1491,23 @@ fn rewrite_stmt_for_impl(
         StmtKind::On(h) => {
             let mut body_shadow = shadow.clone();
             if let Some(params) =
-                impl_on_handler_param_names(h, field_types, transactors, regblock_bindings)
+                impl_on_handler_param_names(h, field_types, hook_components, regblock_bindings)
             {
                 body_shadow.extend(params);
             }
-            rewrite_expr_for_impl(&mut h.event, fields, methods, pointers, shadow);
+            // In an event subscription the call arguments are bindings,
+            // not reads of testbench fields. Rewrite only the channel path.
+            if h.hook.is_none() && !h.periodic {
+                if let ExprKind::Call { callee, .. } = h.event.kind.as_mut() {
+                    if !matches!(callee.kind.as_ref(), ExprKind::Ident(_)) {
+                        rewrite_expr_for_impl(callee, fields, methods, pointers, shadow);
+                    }
+                } else {
+                    rewrite_expr_for_impl(&mut h.event, fields, methods, pointers, shadow);
+                }
+            } else {
+                rewrite_expr_for_impl(&mut h.event, fields, methods, pointers, shadow);
+            }
             rewrite_block_for_impl(
                 &mut h.body,
                 fields,
@@ -1479,7 +1515,7 @@ fn rewrite_stmt_for_impl(
                 pointers,
                 &body_shadow,
                 field_types,
-                transactors,
+                hook_components,
                 regblock_bindings,
             );
         }
@@ -1492,7 +1528,7 @@ fn rewrite_stmt_for_impl(
                 pointers,
                 shadow,
                 field_types,
-                transactors,
+                hook_components,
                 regblock_bindings,
             );
         }
@@ -1587,62 +1623,65 @@ fn rewrite_stmt_for_impl(
 fn impl_on_handler_param_names(
     h: &OnHandler,
     field_types: &std::collections::HashMap<String, String>,
-    transactors: &std::collections::HashMap<String, TransactorDecl>,
+    components: &std::collections::HashMap<String, Vec<ComponentItem>>,
     regblock_bindings: &std::collections::HashSet<String>,
 ) -> Option<Vec<String>> {
-    if h.hook.is_some() {
-        let ExprKind::Field {
-            target,
-            name: method,
-        } = &*h.event.kind
-        else {
-            return None;
-        };
-        let field = match &*target.kind {
-            ExprKind::Ident(id) => id.name.as_str(),
+    fn path(e: &Expr) -> Option<Vec<String>> {
+        match e.kind.as_ref() {
+            ExprKind::Ident(i) => Some(vec![i.name.clone()]),
             ExprKind::Field { target, name } => {
-                let ExprKind::Ident(root) = &*target.kind else {
-                    return None;
-                };
-                if root.name != "_tb" {
-                    return None;
-                }
-                name.name.as_str()
+                let mut p = path(target)?;
+                p.push(name.name.clone());
+                Some(p)
             }
-            _ => return None,
-        };
-        let transactor_ty = field_types.get(field)?;
-        let transactor = transactors.get(transactor_ty)?;
-        let method_decl = transactor
-            .items
-            .iter()
-            .chain(transactor.when_active.iter().flatten())
-            .find_map(|item| match item {
-                ComponentItem::Hookable(m) if m.name.name == method.name => Some(m),
+            _ => None,
+        }
+    }
+    if h.hook.is_some() {
+        let mut parts = path(&h.event)?;
+        if parts.first().map(String::as_str) == Some("_tb") {
+            parts.remove(0);
+        }
+        let (method, receiver) = parts.split_last()?;
+        let (root, nested) = receiver.split_first()?;
+        let mut ty = field_types.get(root)?.as_str();
+        for field in nested {
+            let members = components.get(ty)?;
+            let f = members.iter().find_map(|i| match i {
+                ComponentItem::Field(f) if f.name.name == *field => Some(f),
                 _ => None,
             })?;
-        return Some(
-            method_decl
-                .params
-                .iter()
-                .map(|p| p.name.name.clone())
-                .collect(),
-        );
+            let TypeExpr::Named { name, .. } = &f.ty else {
+                return None;
+            };
+            ty = name.segments.last()?.name.as_str();
+        }
+        let m = components.get(ty)?.iter().find_map(|i| match i {
+            ComponentItem::Hookable(m) if m.is_hookable && m.name.name == *method => Some(m),
+            _ => None,
+        })?;
+        return Some(m.params.iter().map(|p| p.name.name.clone()).collect());
     }
-
-    // Per-register RAL callbacks (`on regs.REG`) see an implicit scalar
-    // parameter named `data`. Match the lowering collector's resolved
-    // subset by requiring the root ident to be a known test-scope
-    // regblock binding; ordinary cycle triggers like `on dut.ready`
-    // must not suppress testbench-field rewriting for a field named
-    // `data`.
     if !h.periodic {
-        if let ExprKind::Field { target, .. } = &*h.event.kind {
-            if let ExprKind::Ident(binding) = &*target.kind {
-                if !regblock_bindings.contains(&binding.name) {
-                    return None;
+        if let ExprKind::Call { args, .. } = h.event.kind.as_ref() {
+            return Some(
+                args.iter()
+                    .filter_map(|a| match a {
+                        CallArg::Expr(e) => match e.kind.as_ref() {
+                            ExprKind::Ident(i) => Some(i.name.clone()),
+                            _ => None,
+                        },
+                        _ => None,
+                    })
+                    .collect(),
+            );
+        }
+        // Per-register callbacks bind the implicit `data` parameter.
+        if let ExprKind::Field { target, .. } = h.event.kind.as_ref() {
+            if let ExprKind::Ident(binding) = target.kind.as_ref() {
+                if regblock_bindings.contains(&binding.name) {
+                    return Some(vec!["data".to_string()]);
                 }
-                return Some(vec!["data".to_string()]);
             }
         }
     }

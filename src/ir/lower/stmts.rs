@@ -20,17 +20,19 @@ fn resolve_statement_method_hook_target(
     let Some(raw) = super::strict_method_hook_path(&h.event) else {
         return Ok(None);
     };
-    let segs: &[String] = if raw.len() >= 2
+    let explicit_tb = raw.len() >= 2
         && Some(raw[0].as_str()) == b.ctx.tb_field.as_deref()
         && (b.ctx.transactor_fields.contains_key(&raw[1])
-            || b.ctx.component_fields.contains_key(&raw[1]))
-    {
-        &raw[1..]
-    } else {
-        &raw
-    };
+            || b.ctx.component_fields.contains_key(&raw[1]));
+    let segs = if explicit_tb { &raw[1..] } else { &raw };
     if segs.len() < 2 {
         return Ok(None);
+    }
+    if !explicit_tb && b.lookup(&segs[0]).is_some() {
+        return Err(LowerError::Invalid(format!(
+            "method-hook registration through local `{}` is not supported; the receiver must be test-owned",
+            segs[0]
+        )));
     }
     let receiver = &segs[..segs.len() - 1];
     let method = segs.last().expect("hook path has method").clone();
@@ -4712,6 +4714,9 @@ impl FuncBuilder<'_> {
                 }
             }
             ExprKind::Ident(root) => {
+                if self.lookup(&root.name).is_some() {
+                    return None;
+                }
                 if let Some(&sb) = self.ctx.scoreboard_fields.get(&root.name) {
                     return Some((sb, root.name.clone(), None));
                 }
@@ -4745,7 +4750,12 @@ impl FuncBuilder<'_> {
         // (`_tb.top.sb`) — strip it so both bindings resolve through
         // `component_fields` by the bare head name.
         let raw = super::components::dotted_path(e)?;
+        let explicit_tb = raw.len() >= 2 && Some(raw[0].as_str()) == self.ctx.tb_field.as_deref()
+            && self.ctx.component_fields.contains_key(&raw[1]);
         let path = self.strip_tb_prefix(&raw).to_vec();
+        if !explicit_tb && self.lookup(&path[0]).is_some() {
+            return None;
+        }
         if path.len() < 2 {
             return None;
         }
@@ -6330,6 +6340,14 @@ impl FuncBuilder<'_> {
                 )));
             }
             let head = path[0].clone();
+            let explicit_tb = raw.len() >= 2
+                && Some(raw[0].as_str()) == self.ctx.tb_field.as_deref()
+                && self.ctx.component_fields.contains_key(&raw[1]);
+            if !explicit_tb && self.lookup(&head).is_some() {
+                return Err(LowerError::Invalid(format!(
+                    "event subscription through local `{head}` is not supported; the receiver must be test-owned"
+                )));
+            }
             let Some(&head_cid) = self.ctx.component_fields.get(&head) else {
                 return Err(LowerError::Invalid(format!(
                     "`on {}(...)`: `{head}` is not a component binding",
