@@ -1741,6 +1741,7 @@ fn scan_expr(e: &AstExpr, s: &mut Scan) {
         ExprKind::RangeLit {
             lo: Some(lo),
             hi: Some(hi),
+            ..
         } => {
             scan_expr(lo, s);
             scan_expr(hi, s);

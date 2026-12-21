@@ -45,7 +45,9 @@ seed 7. Five samples are collected per case; compilation is excluded. Process
 startup, assertions and final logging are included. All 50 processes per case
 must pass and produce identical checksums within one version. JSON files retain
 all sample times, compiler versions, host and Z3 versions. The changed compiler
-was built before committing, so its version includes `+dirty`.
+was built before committing the seed correction `bb2535d8`, so its version
+includes `+dirty`. These samples predate the subsequent merge of main's scheduler
+and coverage-range changes.
 
 - `lists`: bounded list domains and a capture-free foreach constraint, with
   changing call-local length constraints.

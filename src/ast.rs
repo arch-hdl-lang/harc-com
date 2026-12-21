@@ -1264,6 +1264,8 @@ pub enum ExprKind {
     },
     /// `[a..b]` range expression — used in `[range(a,b)]`, `bins`, etc.
     RangeLit {
+        /// Explicit coverage-bin endpoint spelling; None denotes legacy `..`.
+        end: Option<RangeEnd>,
         lo: Option<Expr>,
         hi: Option<Expr>,
     },
@@ -2137,7 +2139,7 @@ pub(crate) fn expr_node_count(e: &Expr) -> u32 {
             ExprKind::Membership { expr, set } => n(expr).saturating_add(n(set)),
             ExprKind::Cast { expr, .. } => n(expr),
             ExprKind::SetLit(items) => items.iter().fold(0, |a, x| a.saturating_add(n(x))),
-            ExprKind::RangeLit { lo, hi } => lo
+            ExprKind::RangeLit { lo, hi, .. } => lo
                 .as_ref()
                 .map_or(0, n)
                 .saturating_add(hi.as_ref().map_or(0, n)),

@@ -381,7 +381,7 @@ impl<'a> ShareScan<'a> {
             }
             ExprKind::HashHash { expr, .. } => self.expr(expr),
             ExprKind::SeqRepeat { expr, .. } => self.expr(expr),
-            ExprKind::RangeLit { lo, hi } => {
+            ExprKind::RangeLit { lo, hi, .. } => {
                 if let Some(lo) = lo.as_ref() {
                     self.expr(lo);
                 }
@@ -1756,7 +1756,7 @@ fn rewrite_expr_for_impl(
         ExprKind::SeqRepeat { expr, .. } => {
             rewrite_expr_for_impl(expr, fields, methods, _pointers, shadow)
         }
-        ExprKind::RangeLit { lo, hi } => {
+        ExprKind::RangeLit { lo, hi, .. } => {
             if let Some(lo) = lo.as_mut() {
                 rewrite_expr_for_impl(lo, fields, methods, _pointers, shadow);
             }

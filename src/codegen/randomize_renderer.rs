@@ -1220,7 +1220,7 @@ fn collect_randomize_target_field_refs(
             collect_randomize_target_field_refs(then_branch, field_info, target_root, out);
             collect_randomize_target_field_refs(else_branch, field_info, target_root, out);
         }
-        ExprKind::RangeLit { lo, hi } => {
+        ExprKind::RangeLit { lo, hi, .. } => {
             if let Some(lo) = lo {
                 collect_randomize_target_field_refs(lo, field_info, target_root, out);
             }
@@ -1762,7 +1762,8 @@ fn substitute_idents(expr: &Expr, subst: &std::collections::HashMap<String, Expr
         ExprKind::SetLit(items) => {
             ExprKind::SetLit(items.iter().map(|x| substitute_idents(x, subst)).collect())
         }
-        ExprKind::RangeLit { lo, hi } => ExprKind::RangeLit {
+        ExprKind::RangeLit { lo, hi, end } => ExprKind::RangeLit {
+            end: *end,
             lo: lo.as_ref().map(|x| substitute_idents(x, subst)),
             hi: hi.as_ref().map(|x| substitute_idents(x, subst)),
         },
@@ -2680,6 +2681,7 @@ impl TbirRandomizeEmitter {
                 ExprKind::RangeLit {
                     lo: Some(lo),
                     hi: Some(hi),
+                    ..
                 } => {
                     write!(self.out, "{{(int64_t)(").ok();
                     self.emit_expr(lo);
@@ -2844,7 +2846,7 @@ impl TbirRandomizeEmitter {
                     self.validate_field_attr_static_expr(ty, field, attr, e);
                 }
             }
-            ExprKind::RangeLit { lo, hi } => {
+            ExprKind::RangeLit { lo, hi, .. } => {
                 for e in lo.iter().chain(hi.iter()) {
                     self.validate_field_attr_static_expr(ty, field, attr, e);
                 }
@@ -3046,7 +3048,7 @@ impl TbirRandomizeEmitter {
                     );
                 }
             }
-            ExprKind::RangeLit { lo, hi } => {
+            ExprKind::RangeLit { lo, hi, .. } => {
                 for e in lo.iter().chain(hi.iter()) {
                     self.validate_randomize_constraint_dependencies(
                         ty,
@@ -3470,7 +3472,8 @@ impl TbirRandomizeEmitter {
                     .map(|x| self.expand_relation_subtree(budget, active, depth, x))
                     .collect(),
             ),
-            ExprKind::RangeLit { lo, hi } => ExprKind::RangeLit {
+            ExprKind::RangeLit { lo, hi, end } => ExprKind::RangeLit {
+                end: *end,
                 lo: lo
                     .as_ref()
                     .map(|x| self.expand_relation_subtree(budget, active, depth, x)),
@@ -3562,7 +3565,8 @@ impl TbirRandomizeEmitter {
                     .map(|item| self.enum_variants_as_ints(item))
                     .collect(),
             ),
-            ExprKind::RangeLit { lo, hi } => ExprKind::RangeLit {
+            ExprKind::RangeLit { lo, hi, end } => ExprKind::RangeLit {
+                end: *end,
                 lo: lo.as_ref().map(|e| self.enum_variants_as_ints(e)),
                 hi: hi.as_ref().map(|e| self.enum_variants_as_ints(e)),
             },
@@ -5889,7 +5893,7 @@ impl TbirRandomizeEmitter {
                     return false;
                 };
                 match &*index.kind {
-                    ExprKind::RangeLit { lo, hi } => (field, lo.as_ref(), hi.as_ref()),
+                    ExprKind::RangeLit { lo, hi, .. } => (field, lo.as_ref(), hi.as_ref()),
                     _ => {
                         self.errors.push(
                             "`sum(list[index])` constraints require a range slice like `sum(items[0..items.len()])`".into(),
@@ -7033,7 +7037,7 @@ impl TbirRandomizeEmitter {
         list_unroll_bounds: &std::collections::HashMap<String, usize>,
     ) {
         match &*rhs.kind {
-            ExprKind::RangeLit { lo, hi } => {
+            ExprKind::RangeLit { lo, hi, .. } => {
                 write!(self.out, "(").ok();
                 let mut has_any = false;
                 let signed = self.constraint_expr_signedness(lhs, field_info, target_root)

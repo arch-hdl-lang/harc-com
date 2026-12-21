@@ -1199,9 +1199,14 @@ fn bin_value_str(v: &CovBinValue) -> String {
     }
     match v {
         CovBinValue::Eq(x) => bound_str(x),
-        CovBinValue::Range { lo, hi } => format!(
-            "[{}..{}]",
+        CovBinValue::Range {
+            lo,
+            hi,
+            upper_exclusive,
+        } => format!(
+            "[{}{}{}]",
             lo.as_ref().map(bound_str).unwrap_or_default(),
+            if *upper_exclusive { "..<" } else { ".." },
             hi.as_ref().map(bound_str).unwrap_or_default()
         ),
     }
