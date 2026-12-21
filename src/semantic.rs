@@ -120,6 +120,7 @@ type Scope = BTreeMap<String, Ty>;
 #[derive(Default)]
 struct Checker {
     sv_local_stores: bool,
+    sv_constraint: bool,
     local_store_names: std::collections::HashSet<String>,
     globals: Scope,
     calls: BTreeMap<String, Signature>,
@@ -140,9 +141,9 @@ pub fn check(files: &[SourceFile]) -> Vec<Diagnostic> {
     check_with_local_store_mode(files, false)
 }
 
-/// Experimental SV simulation precheck. Only integral local storage checks are
-/// deferred to the mandatory source-aware SV sizing pass; all other checks stay
-/// active. Callers must run SV preparation before emitting executable code.
+/// Experimental SV precheck. Fold SV constants and defer integral local
+/// stores and constraint operator typing to source-aware SV sizing.
+/// Callers must run SV preparation before emitting executable code.
 pub fn check_sv_integer_locals(files: &[SourceFile]) -> Vec<Diagnostic> {
     check_with_local_store_mode(files, true)
 }
@@ -245,6 +246,15 @@ impl Checker {
                 Item::Const(decl) => {
                     if let Some(t) = &decl.ty {
                         self.validate_type(t);
+                    }
+                    if self.sv_local_stores {
+                        match crate::ir::lower::sv_constants::fold(decl, &self.constants) {
+                            Ok(value) => { self.constants.insert(decl.name.name.clone(), value); }
+                            Err(ConstFoldErr::Invalid(message) | ConstFoldErr::Unsupported(message)) => {
+                                self.error("E_CONST", message, decl.value.span, None);
+                            }
+                        }
+                        continue;
                     }
                     match fold_source_const(
                         &decl.value,
@@ -593,9 +603,17 @@ impl Checker {
             }
         }
         for e in body {
-            self.expr(e, &local);
+            self.constraint_expr(e, &local);
         }
     }
+
+    fn constraint_expr(&mut self, expr: &Expr, scope: &Scope) {
+        let previous = self.sv_constraint;
+        self.sv_constraint = self.sv_local_stores;
+        self.expr(expr, scope);
+        self.sv_constraint = previous;
+    }
+
     fn record_body(&mut self, items: &[TxnBodyItem], scope: &Scope) {
         for item in items {
             match item {
@@ -606,7 +624,7 @@ impl Checker {
                     }
                 }
                 TxnBodyItem::Keep(k) => {
-                    self.expr(&k.expr, scope);
+                    self.constraint_expr(&k.expr, scope);
                 }
                 TxnBodyItem::When(w) => {
                     self.expr(&w.discriminant, scope);
@@ -1418,6 +1436,11 @@ impl Checker {
             ExprKind::Binary { op, lhs, rhs } => {
                 let a = self.expr(lhs, scope);
                 let b = self.expr(rhs, scope);
+                if self.sv_constraint {
+                    // The typed constraint resolver applies widths and sign
+                    // after this name/shape walk.
+                    return Ty::Unknown;
+                }
                 match numeric::binary(*op, a, b) {
                     Ok(t) => t,
                     Err(message) => {
@@ -1441,6 +1464,9 @@ impl Checker {
             }
             ExprKind::Unary { op, expr } => {
                 let t = self.expr(expr, scope);
+                if self.sv_constraint {
+                    return Ty::Unknown;
+                }
                 // A negated sized literal is a signed literal value, unlike
                 // negation of an unsigned variable (which keeps its type).
                 let mut operand = expr;
@@ -1513,6 +1539,8 @@ impl Checker {
                 let b = self.expr(else_branch, scope);
                 if a == Ty::Error || b == Ty::Error {
                     Ty::Error
+                } else if self.sv_constraint {
+                    Ty::Unknown
                 } else if let Err(message) = numeric::binary(BinaryOp::Eq, a.clone(), b.clone()) {
                     self.error(
                         "E_SCALAR",

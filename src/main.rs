@@ -1826,6 +1826,15 @@ fn cmd_dump_ir(files: Vec<PathBuf>, pass: Option<String>, profile: Option<String
         DumpPass::SvIntegerSizing => {
             println!();
             print!("{}", harc::ir::passes::sv_integer_sizing::run(&prog));
+            for (index, site) in prog.constraint_sites.iter().enumerate() {
+                if let Some(sv) = &site.sv_constraints {
+                    let fields = sv.fields.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>();
+                    println!("  constraint c{index} {} fields=[{}]", site.record, fields.join(", "));
+                    for clause in &sv.clauses {
+                        println!("    {clause}");
+                    }
+                }
+            }
         }
     }
     Ok(())
