@@ -25,6 +25,8 @@ pub struct TypedSolverProblemTable {
 
 #[derive(Debug, Clone)]
 pub struct TypedSolverProblemEntry {
+    /// Assigned before lowering so compatibility-rendered sites retain semantic identity.
+    pub problem_id: ConstraintProblemId,
     pub source: TypedSolverProblemSource,
     pub build: TypedSolverProblemBuild,
 }
@@ -130,7 +132,11 @@ pub fn build_typed_solver_problem_table(file: &SourceFile) -> TypedSolverProblem
             },
             Err(errors) => TypedSolverProblemBuild::LowerError(errors),
         };
-        entries.push(TypedSolverProblemEntry { source, build });
+        entries.push(TypedSolverProblemEntry {
+            problem_id: ConstraintProblemId(next_problem_id),
+            source,
+            build,
+        });
         next_problem_id += 1;
     }
 
@@ -184,12 +190,7 @@ fn push_site_entries(
     let mut occurrence_by_site = BTreeMap::<(String, String, String), u32>::new();
     let mut used_ids = entries
         .iter()
-        .filter_map(|entry| match &entry.build {
-            TypedSolverProblemBuild::Z3 { typed, .. } => Some(typed.problem_id.0),
-            TypedSolverProblemBuild::LowerError(_) | TypedSolverProblemBuild::BackendError(_) => {
-                None
-            }
-        })
+        .map(|entry| entry.problem_id.0)
         .collect::<std::collections::BTreeSet<_>>();
     for site in sites {
         let Some(txn) = elab
@@ -243,7 +244,11 @@ fn push_site_entries(
             },
             Err(errors) => TypedSolverProblemBuild::LowerError(errors),
         };
-        entries.push(TypedSolverProblemEntry { source, build });
+        entries.push(TypedSolverProblemEntry {
+            problem_id: ConstraintProblemId(problem_id),
+            source,
+            build,
+        });
     }
 }
 

@@ -84,8 +84,43 @@ end test Stable
     ];
     let mut edits = edits.to_vec();
     edits.push(original.replacen("agent Draws", "agent Draws\n    hookable unused()\n        let p : Packet\n        randomize(p)\n    end unused", 1));
+    // Check identities directly: a solver may coincidentally return the same
+    // model for different seeds, masking span-dependent fallback identities.
+    let mut baseline_ids: Option<Vec<std::collections::BTreeSet<String>>> = None;
     let mut baseline = None;
     for (i, text) in edits.iter().enumerate() {
+        // The compatibility emitter does not recover test-body scalar captures.
+        // Use a literal only for this cross-renderer identity assertion.
+        let identity_source = text.replace("c.items.len() == n", "c.items.len() == 3");
+        let parsed = harc::parser::parse_source(&identity_source).unwrap();
+        let program = harc::ir::lower::lower_program(&parsed).unwrap();
+        let outputs = [
+            harc::codegen::cpp_tb::emit(&parsed).unwrap(),
+            harc::codegen::tbir::emit(&program, &parsed, &Default::default()).unwrap(),
+        ];
+        let ids: Vec<std::collections::BTreeSet<String>> = outputs
+            .iter()
+            .map(|cpp| {
+                cpp.lines()
+                    .filter(|line| line.contains("HarcRuntimeCallSite "))
+                    .filter_map(|line| line.split_once(" = ").map(|(_, value)| value.to_string()))
+                    .collect()
+            })
+            .collect();
+        assert!(
+            ids.iter().all(|set| set.len() >= 4),
+            "missing fallback sites"
+        );
+        if let Some(expected) = &baseline_ids {
+            for (renderer, (before, after)) in std::iter::zip(expected, &ids).enumerate() {
+                assert!(
+                    before.is_subset(after),
+                    "edit {i}, renderer {renderer} changed seed IDs"
+                );
+            }
+        } else {
+            baseline_ids = Some(ids);
+        }
         fs::write(&source, text).unwrap();
         let result = Command::new(env!("CARGO_BIN_EXE_harc"))
             .env("HARC_NO_LEARN", "1")

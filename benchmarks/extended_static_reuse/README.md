@@ -59,10 +59,10 @@ On macOS arm64 with Z3 4.15.4, paired medians were:
 
 | Workload | Before ms/draw | After ms/draw | Speedup |
 | --- | ---: | ---: | ---: |
-| lists | 0.694544 | 0.266521 | 2.61x |
-| pinned | 0.553537 | 0.210679 | 2.63x |
-| guarded | 0.402703 | 0.236184 | 1.71x |
-| guarded_fields | 0.260794 | 0.162135 | 1.61x |
+| lists | 0.451463 | 0.169156 | 2.67x |
+| pinned | 0.473380 | 0.179399 | 2.64x |
+| guarded | 0.351650 | 0.240244 | 1.46x |
+| guarded_fields | 0.257728 | 0.157697 | 1.63x |
 
 These are local microbenchmarks, not cross-platform performance guarantees.
 Guard caching still requires per-call assertion after discriminator selection;
@@ -75,6 +75,10 @@ Captures, preferences, soft constraints, non-random pins and unique-history
 exclusions remain scoped to each call. Captured foreach clauses remain dynamic.
 A failed initializer resets both solver and guarded-expression cache. Nested
 calls use private state; the existing lock serializes access to a site's cache.
+
+Fallback sites retain their semantic seed IDs even when typed lowering rejects
+their shape. Direct identity comparisons complement replay checks, since different
+seeds can coincidentally produce identical models.
 
 Regression tests cover changing scalar and list pins, captured foreach values,
 all four generated solver layouts, actual guarded fields, staged SAT/UNSAT,
