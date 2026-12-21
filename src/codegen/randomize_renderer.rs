@@ -108,19 +108,17 @@ fn stable_component_randomize_site_id(
 fn component_randomize_site_owners(
     file: &SourceFile,
 ) -> std::collections::HashMap<SourceSite, (String, u64)> {
-    crate::solver::problem_table::build_component_scope_problem_table(file)
+    // Lists and other compatibility-rendered shapes may fail typed lowering.
+    // Their semantic IDs still exist and must not fall back to source spans.
+    crate::solver::problem_table::build_typed_solver_problem_table(file)
         .entries
         .into_iter()
-        .filter_map(|entry| {
-            let crate::solver::problem_table::TypedSolverProblemBuild::Z3 { typed, .. } = entry.build else {
-                return None;
-            };
-            match entry.source {
-                crate::solver::problem_table::TypedSolverProblemSource::RandomizeSite {
-                    context, source_id, span, ..
-                } => Some((SourceSite::new(source_id, span), (context, typed.problem_id.0))),
-                _ => None,
-            }
+        .chain(crate::solver::problem_table::build_component_scope_problem_table(file).entries)
+        .filter_map(|entry| match entry.source {
+            crate::solver::problem_table::TypedSolverProblemSource::RandomizeSite {
+                context, source_id, span, ..
+            } => Some((SourceSite::new(source_id, span), (context, entry.problem_id.0))),
+            _ => None,
         })
         .collect()
 }
@@ -1222,7 +1220,7 @@ fn collect_randomize_target_field_refs(
             collect_randomize_target_field_refs(then_branch, field_info, target_root, out);
             collect_randomize_target_field_refs(else_branch, field_info, target_root, out);
         }
-        ExprKind::RangeLit { lo, hi } => {
+        ExprKind::RangeLit { lo, hi, .. } => {
             if let Some(lo) = lo {
                 collect_randomize_target_field_refs(lo, field_info, target_root, out);
             }
@@ -1764,7 +1762,8 @@ fn substitute_idents(expr: &Expr, subst: &std::collections::HashMap<String, Expr
         ExprKind::SetLit(items) => {
             ExprKind::SetLit(items.iter().map(|x| substitute_idents(x, subst)).collect())
         }
-        ExprKind::RangeLit { lo, hi } => ExprKind::RangeLit {
+        ExprKind::RangeLit { lo, hi, end } => ExprKind::RangeLit {
+            end: *end,
             lo: lo.as_ref().map(|x| substitute_idents(x, subst)),
             hi: hi.as_ref().map(|x| substitute_idents(x, subst)),
         },
@@ -2682,6 +2681,7 @@ impl TbirRandomizeEmitter {
                 ExprKind::RangeLit {
                     lo: Some(lo),
                     hi: Some(hi),
+                    ..
                 } => {
                     write!(self.out, "{{(int64_t)(").ok();
                     self.emit_expr(lo);
@@ -2846,7 +2846,7 @@ impl TbirRandomizeEmitter {
                     self.validate_field_attr_static_expr(ty, field, attr, e);
                 }
             }
-            ExprKind::RangeLit { lo, hi } => {
+            ExprKind::RangeLit { lo, hi, .. } => {
                 for e in lo.iter().chain(hi.iter()) {
                     self.validate_field_attr_static_expr(ty, field, attr, e);
                 }
@@ -3048,7 +3048,7 @@ impl TbirRandomizeEmitter {
                     );
                 }
             }
-            ExprKind::RangeLit { lo, hi } => {
+            ExprKind::RangeLit { lo, hi, .. } => {
                 for e in lo.iter().chain(hi.iter()) {
                     self.validate_randomize_constraint_dependencies(
                         ty,
@@ -3472,7 +3472,8 @@ impl TbirRandomizeEmitter {
                     .map(|x| self.expand_relation_subtree(budget, active, depth, x))
                     .collect(),
             ),
-            ExprKind::RangeLit { lo, hi } => ExprKind::RangeLit {
+            ExprKind::RangeLit { lo, hi, end } => ExprKind::RangeLit {
+                end: *end,
                 lo: lo
                     .as_ref()
                     .map(|x| self.expand_relation_subtree(budget, active, depth, x)),
@@ -3564,7 +3565,8 @@ impl TbirRandomizeEmitter {
                     .map(|item| self.enum_variants_as_ints(item))
                     .collect(),
             ),
-            ExprKind::RangeLit { lo, hi } => ExprKind::RangeLit {
+            ExprKind::RangeLit { lo, hi, end } => ExprKind::RangeLit {
+                end: *end,
                 lo: lo.as_ref().map(|e| self.enum_variants_as_ints(e)),
                 hi: hi.as_ref().map(|e| self.enum_variants_as_ints(e)),
             },
@@ -3829,27 +3831,43 @@ impl TbirRandomizeEmitter {
         )
         .ok();
 
-        // Complex shapes keep all assertions call-local. Scalar field domains
-        // and proven capture-free constraints can become the persistent base.
+        // Static formulas use solver variables even for non-random fields;
+        // their current values are pinned separately inside the call scope.
         let static_leaf = |expr: &Expr| match &*expr.kind {
-            ExprKind::Ident(id) => field_info.contains_key(&id.name)
-                || self.consts.contains_key(&id.name)
-                || self.enum_variants.contains_key(&id.name),
-            ExprKind::Field { .. } => expr_field_path(expr, target_root)
-                .is_some_and(|field| field_info.contains_key(&field)),
+            ExprKind::Ident(id) => {
+                field_info.contains_key(&id.name)
+                    || self.consts.contains_key(&id.name)
+                    || self.enum_variants.contains_key(&id.name)
+            }
+            ExprKind::Field { .. } => {
+                expr_field_path(expr, target_root).is_some_and(|field| field_info.contains_key(&field))
+            }
+            ExprKind::Call { .. } => list_len_call_field_name(expr, &field_info, target_root).is_some(),
             _ => false,
         };
         let reusable_base = fields.iter().all(|f| {
-            !f.non_random && f.list.is_none() && f.when_guard.is_none() && f.width > 0
-                && field_attr_range(f).is_none_or(|(lo, hi)| {
-                    crate::codegen::solver_preferences::solver_static_expr(lo, &static_leaf)
-                        && crate::codegen::solver_preferences::solver_static_expr(hi, &static_leaf)
-                })
+            field_attr_range(f).is_none_or(|(lo, hi)| {
+                crate::codegen::solver_preferences::solver_static_expr(lo, &static_leaf)
+                    && crate::codegen::solver_preferences::solver_static_expr(hi, &static_leaf)
+            })
         });
-        let static_hard: Vec<bool> = hard_constraints.iter().map(|c| {
-            reusable_base && guarded_constraint_guard(c).is_none()
-                && crate::codegen::solver_preferences::solver_static_expr(c, &static_leaf)
-        }).collect();
+        let static_hard: Vec<bool> = hard_constraints
+            .iter()
+            .map(|c| {
+                reusable_base && crate::codegen::solver_preferences::solver_static_expr(c, &static_leaf)
+            })
+            .collect();
+        let static_guarded_ranges: std::collections::HashSet<String> = fields
+            .iter()
+            .filter(|f| {
+                reusable_base
+                    && field_attr_range(f).is_some()
+                    && f.when_guard.as_ref().is_some_and(|guard| {
+                        crate::codegen::solver_preferences::solver_static_expr(guard, &static_leaf)
+                    })
+            })
+            .map(|f| f.name.clone())
+            .collect();
 
         // Context + solver. We use `z3::solver` (not `optimize`) so UNSAT
         // is reported faithfully — `optimize` can return a "best partial"
@@ -3863,7 +3881,11 @@ impl TbirRandomizeEmitter {
             "HarcZ3ContextCache",
             None,
         );
-        writeln!(self.out, "HarcZ3ContextLease _harc_ctx_lease({context_cache});").ok();
+        writeln!(
+            self.out,
+            "HarcZ3ContextLease _harc_ctx_lease({context_cache});"
+        )
+        .ok();
         self.pad(depth + 1);
         writeln!(self.out, "auto& _ctx = _harc_ctx_lease.context();").ok();
         self.pad(depth + 1);
@@ -3881,7 +3903,11 @@ impl TbirRandomizeEmitter {
 
         if !reusable_base {
             self.pad(depth + 1);
-            writeln!(self.out, "HarcZ3SolverCall _harc_solver_call(_harc_ctx_lease);").ok();
+            writeln!(
+                self.out,
+                "HarcZ3SolverCall _harc_solver_call(_harc_ctx_lease);"
+            )
+            .ok();
         }
 
         // All Z3 vars in this solve use one common bit-vector width so
@@ -3890,6 +3916,7 @@ impl TbirRandomizeEmitter {
         // wide field participates; each narrower field then gets a range
         // constraint enforcing its declared width.
         let mut guarded_field_ranges = Vec::new();
+        let mut dynamic_pins = String::new();
         for f in &fields {
             let c_name = c_ident(&f.name);
             if let Some(list) = &f.list {
@@ -3901,6 +3928,10 @@ impl TbirRandomizeEmitter {
                     c_name, c_name, solver_width
                 )
                 .ok();
+                if reusable_base {
+                    self.pad(depth + 1);
+                    writeln!(self.out, "if (_harc_ctx_lease.initializing()) {{").ok();
+                }
                 self.pad(depth + 1);
                 writeln!(
                     self.out,
@@ -3908,6 +3939,11 @@ impl TbirRandomizeEmitter {
                     c_name, max_len, solver_width
                 )
                 .ok();
+                if reusable_base {
+                    self.pad(depth + 1);
+                    writeln!(self.out, "}}").ok();
+                }
+                let pin_start = self.out.len();
                 if f.non_random {
                     self.pad(depth + 1);
                     write!(
@@ -3919,6 +3955,9 @@ impl TbirRandomizeEmitter {
                     self.emit_target_field_access(target, f);
                     writeln!(self.out, ".size()), {}));", solver_width).ok();
                 }
+                if reusable_base {
+                    dynamic_pins.push_str(&self.out.split_off(pin_start));
+                }
                 for i in 0..max_len {
                     self.pad(depth + 1);
                     writeln!(
@@ -3927,6 +3966,10 @@ impl TbirRandomizeEmitter {
                         c_name, c_name, solver_width
                     )
                     .ok();
+                    if reusable_base {
+                        self.pad(depth + 1);
+                        writeln!(self.out, "if (_harc_ctx_lease.initializing()) {{").ok();
+                    }
                     if list.elem_signed && list.elem_width < solver_width {
                         let (lo_expr, hi_expr) = signed_domain_bound_exprs(list.elem_width);
                         self.pad(depth + 1);
@@ -3948,12 +3991,17 @@ impl TbirRandomizeEmitter {
                     } else if !list.elem_signed && list.elem_width < solver_width {
                         self.pad(depth + 1);
                         writeln!(
-                            self.out,
-                            "_s.add(z3::ult(_z_{}_{i}, z3::shl(_ctx.bv_val((uint64_t)1, {}), _ctx.bv_val((uint64_t){}, {}))));",
-                            c_name, solver_width, list.elem_width, solver_width
-                        )
-                        .ok();
+                        self.out,
+                        "_s.add(z3::ult(_z_{}_{i}, z3::shl(_ctx.bv_val((uint64_t)1, {}), _ctx.bv_val((uint64_t){}, {}))));",
+                        c_name, solver_width, list.elem_width, solver_width
+                    )
+                    .ok();
                     }
+                    if reusable_base {
+                        self.pad(depth + 1);
+                        writeln!(self.out, "}}").ok();
+                    }
+                    let pin_start = self.out.len();
                     if f.non_random {
                         self.pad(depth + 1);
                         write!(self.out, "if (").ok();
@@ -3967,12 +4015,8 @@ impl TbirRandomizeEmitter {
                             }
                             self.emit_target_field_access(target, f);
                             if list.elem_signed {
-                                writeln!(
-                                    self.out,
-                                    "[{i}], {}, {}));",
-                                    list.elem_width, solver_width
-                                )
-                                .ok();
+                                writeln!(self.out, "[{i}], {}, {}));", list.elem_width, solver_width)
+                                    .ok();
                             } else {
                                 writeln!(self.out, "[{i}], {}));", solver_width).ok();
                             }
@@ -3985,29 +4029,36 @@ impl TbirRandomizeEmitter {
                             }
                             self.emit_target_field_access(target, f);
                             if list.elem_signed {
-                                writeln!(
-                                    self.out,
-                                    "[{i}], {}, {}));",
-                                    list.elem_width, solver_width
-                                )
-                                .ok();
+                                writeln!(self.out, "[{i}], {}, {}));", list.elem_width, solver_width)
+                                    .ok();
                             } else {
                                 writeln!(self.out, "[{i}], {}));", solver_width).ok();
                             }
                         }
                     }
+                    if reusable_base {
+                        dynamic_pins.push_str(&self.out.split_off(pin_start));
+                    }
+                }
+                if reusable_base {
+                    self.pad(depth + 1);
+                    writeln!(self.out, "if (_harc_ctx_lease.initializing()) {{").ok();
                 }
                 if field_attr_unique(f) && field_attr_unique_scope(f).is_none() {
                     for i in 0..max_len {
                         for j in (i + 1)..max_len {
                             self.pad(depth + 1);
                             writeln!(
-                                self.out,
-                                "_s.add(z3::ule(_z_{c_name}_len, _ctx.bv_val((uint64_t){j}, {solver_width})) || (_z_{c_name}_{i} != _z_{c_name}_{j}));   // [unique] within this randomize call"
-                            )
-                            .ok();
+                            self.out,
+                            "_s.add(z3::ule(_z_{c_name}_len, _ctx.bv_val((uint64_t){j}, {solver_width})) || (_z_{c_name}_{i} != _z_{c_name}_{j}));   // [unique] within this randomize call"
+                        )
+                        .ok();
                         }
                     }
+                }
+                if reusable_base {
+                    self.pad(depth + 1);
+                    writeln!(self.out, "}}").ok();
                 }
                 continue;
             }
@@ -4056,12 +4107,13 @@ impl TbirRandomizeEmitter {
             } else if !f.signed && f.width < solver_width {
                 self.pad(depth + 1);
                 writeln!(
-                    self.out,
-                    "_s.add(z3::ult(_z_{}, z3::shl(_ctx.bv_val((uint64_t)1, {}), _ctx.bv_val((uint64_t){}, {}))));",
-                    c_name, solver_width, f.width, solver_width
-                )
-                .ok();
+                self.out,
+                "_s.add(z3::ult(_z_{}, z3::shl(_ctx.bv_val((uint64_t)1, {}), _ctx.bv_val((uint64_t){}, {}))));",
+                c_name, solver_width, f.width, solver_width
+            )
+            .ok();
             }
+            let pin_start = self.out.len();
             if f.non_random {
                 self.pad(depth + 1);
                 if f.width <= 64 {
@@ -4100,21 +4152,24 @@ impl TbirRandomizeEmitter {
                     }
                 }
             }
+            if reusable_base {
+                dynamic_pins.push_str(&self.out.split_off(pin_start));
+            }
             if let Some((lo, hi)) = field_attr_range(f) {
                 if f.when_guard.is_some() {
                     guarded_field_ranges.push((f, lo, hi));
-                    continue;
+                } else {
+                    self.emit_solver_range_constraint(
+                        f,
+                        lo,
+                        hi,
+                        &field_info,
+                        target_root,
+                        blocking,
+                        solver_width,
+                        depth + 1,
+                    );
                 }
-                self.emit_solver_range_constraint(
-                    f,
-                    lo,
-                    hi,
-                    &field_info,
-                    target_root,
-                    blocking,
-                    solver_width,
-                    depth + 1,
-                );
             }
             if reusable_base {
                 self.pad(depth + 1);
@@ -4130,7 +4185,9 @@ impl TbirRandomizeEmitter {
 
         let mut dynamic_base = Vec::new();
         for c in &base_hard_constraints {
-            let is_static = hard_constraints.iter().zip(&static_hard)
+            let is_static = hard_constraints
+                .iter()
+                .zip(&static_hard)
                 .any(|(candidate, is_static)| std::ptr::eq(*candidate, *c) && *is_static);
             if !is_static {
                 dynamic_base.push(*c);
@@ -4138,24 +4195,111 @@ impl TbirRandomizeEmitter {
             }
             self.pad(depth + 1);
             writeln!(self.out, "if (_harc_ctx_lease.initializing()) {{").ok();
+            if let ExprKind::ForEachConstraint { var, iter, body } = &*c.kind {
+                self.emit_foreach_constraint_clauses(
+                    ty,
+                    var,
+                    iter,
+                    body,
+                    &field_info,
+                    target_root,
+                    blocking,
+                    &list_unroll_bounds,
+                    solver_width,
+                    depth + 1,
+                );
+            } else {
+                self.pad(depth + 1);
+                write!(self.out, "_s.add(").ok();
+                self.emit_constraint_expr_with_list_bounds(
+                    c,
+                    &field_info,
+                    solver_width,
+                    target_root,
+                    blocking,
+                    &list_unroll_bounds,
+                );
+                writeln!(self.out, ");").ok();
+            }
             self.pad(depth + 1);
-            write!(self.out, "_s.add(").ok();
-            self.emit_constraint_expr_with_list_bounds(
-                c,
-                &field_info,
-                solver_width,
-                target_root,
-                blocking,
-                &list_unroll_bounds,
-            );
-            writeln!(self.out, ");").ok();
+            writeln!(self.out, "}}").ok();
+        }
+        let has_cached_guards = !static_guarded_ranges.is_empty()
+            || guarded_branch_constraints.iter().any(|c| {
+                hard_constraints
+                    .iter()
+                    .zip(&static_hard)
+                    .any(|(candidate, yes)| std::ptr::eq(*candidate, *c) && *yes)
+            });
+        if has_cached_guards {
+            self.pad(depth + 1);
+            writeln!(self.out, "if (_harc_ctx_lease.initializing()) {{").ok();
+            self.pad(depth + 1);
+            writeln!(
+                self.out,
+                "auto& _harc_guarded = _harc_ctx_lease.guarded_assertions();"
+            )
+            .ok();
+            for c in &guarded_branch_constraints {
+                if !hard_constraints
+                    .iter()
+                    .zip(&static_hard)
+                    .any(|(candidate, yes)| std::ptr::eq(*candidate, *c) && *yes)
+                {
+                    continue;
+                }
+                self.pad(depth + 1);
+                write!(self.out, "_harc_guarded.push_back(").ok();
+                self.emit_constraint_expr_with_list_bounds(
+                    c,
+                    &field_info,
+                    solver_width,
+                    target_root,
+                    blocking,
+                    &list_unroll_bounds,
+                );
+                writeln!(self.out, ");").ok();
+            }
+            for (f, lo, hi) in &guarded_field_ranges {
+                if !static_guarded_ranges.contains(&f.name) {
+                    continue;
+                }
+                let guard = f.when_guard.as_ref().unwrap();
+                self.pad(depth + 1);
+                write!(self.out, "_harc_guarded.push_back(!(").ok();
+                self.emit_constraint_bool_expr_w(
+                    guard,
+                    &field_info,
+                    solver_width,
+                    target_root,
+                    blocking,
+                    &list_unroll_bounds,
+                );
+                write!(self.out, ") || ").ok();
+                self.emit_solver_range_constraint_expr(
+                    f,
+                    lo,
+                    hi,
+                    &field_info,
+                    target_root,
+                    blocking,
+                    solver_width,
+                    &list_unroll_bounds,
+                );
+                writeln!(self.out, ");").ok();
+            }
             self.pad(depth + 1);
             writeln!(self.out, "}}").ok();
         }
         if reusable_base {
             self.pad(depth + 1);
-            writeln!(self.out, "HarcZ3SolverCall _harc_solver_call(_harc_ctx_lease);").ok();
+            writeln!(
+                self.out,
+                "HarcZ3SolverCall _harc_solver_call(_harc_ctx_lease);"
+            )
+            .ok();
         }
+        self.out.push_str(&dynamic_pins);
         for c in &dynamic_base {
             if let ExprKind::ForEachConstraint { var, iter, body } = &*c.kind {
                 self.emit_foreach_constraint_clauses(
@@ -4209,18 +4353,17 @@ impl TbirRandomizeEmitter {
             if !discriminator_fields.is_empty() {
                 self.pad(depth + 1);
                 writeln!(
-                    self.out,
-                    "// discriminator-first when-subtype solve: pick guard fields before branch-local constraints"
-                )
-                .ok();
+                self.out,
+                "// discriminator-first when-subtype solve: pick guard fields before branch-local constraints"
+            )
+            .ok();
                 self.pad(depth + 1);
                 writeln!(self.out, "auto _when_r = _s.check();").ok();
                 self.pad(depth + 1);
                 writeln!(self.out, "if (_when_r == z3::sat) {{").ok();
                 self.pad(depth + 2);
                 writeln!(self.out, "z3::model _when_m = _s.get_model();").ok();
-                let mut discriminator_fields: Vec<String> =
-                    discriminator_fields.into_iter().collect();
+                let mut discriminator_fields: Vec<String> = discriminator_fields.into_iter().collect();
                 discriminator_fields.sort();
                 for field in discriminator_fields {
                     let Some(info) = field_info.get(&field) else {
@@ -4241,7 +4384,18 @@ impl TbirRandomizeEmitter {
                 self.pad(depth + 1);
                 writeln!(self.out, "}}").ok();
             }
+            if has_cached_guards {
+                self.pad(depth + 1);
+                writeln!(self.out, "_s.add(_harc_ctx_lease.guarded_assertions());").ok();
+            }
             for c in &guarded_branch_constraints {
+                if hard_constraints
+                    .iter()
+                    .zip(&static_hard)
+                    .any(|(candidate, yes)| std::ptr::eq(*candidate, *c) && *yes)
+                {
+                    continue;
+                }
                 if let ExprKind::ForEachConstraint { var, iter, body } = &*c.kind {
                     self.emit_foreach_constraint_clauses(
                         ty,
@@ -4270,6 +4424,9 @@ impl TbirRandomizeEmitter {
                 writeln!(self.out, ");").ok();
             }
             for (f, lo, hi) in &guarded_field_ranges {
+                if static_guarded_ranges.contains(&f.name) {
+                    continue;
+                }
                 let Some(guard) = &f.when_guard else {
                     continue;
                 };
@@ -5736,7 +5893,7 @@ impl TbirRandomizeEmitter {
                     return false;
                 };
                 match &*index.kind {
-                    ExprKind::RangeLit { lo, hi } => (field, lo.as_ref(), hi.as_ref()),
+                    ExprKind::RangeLit { lo, hi, .. } => (field, lo.as_ref(), hi.as_ref()),
                     _ => {
                         self.errors.push(
                             "`sum(list[index])` constraints require a range slice like `sum(items[0..items.len()])`".into(),
@@ -6880,7 +7037,7 @@ impl TbirRandomizeEmitter {
         list_unroll_bounds: &std::collections::HashMap<String, usize>,
     ) {
         match &*rhs.kind {
-            ExprKind::RangeLit { lo, hi } => {
+            ExprKind::RangeLit { lo, hi, .. } => {
                 write!(self.out, "(").ok();
                 let mut has_any = false;
                 let signed = self.constraint_expr_signedness(lhs, field_info, target_root)

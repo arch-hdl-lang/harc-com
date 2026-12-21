@@ -43,6 +43,19 @@ transaction Items
         value == 2
     end for
 end transaction Items
+transaction DynamicItems
+    values : list<uint<8>>
+    first : uint<8>
+    keep values.len() >= 1
+    keep values.len() <= 3
+    keep first == values[0]
+end transaction DynamicItems
+transaction Guarded
+    !mode : uint<8>
+    value : uint<8>
+    keep !(mode == 0) || value == 3
+    keep !(mode == 1) || value == 9
+end transaction Guarded
 test Persistent
     let dut : Top
     run
@@ -68,6 +81,18 @@ test Persistent
             let items : Items
             randomize(items) with items.values.len() == n end randomize
             assert items.values.len() == n
+            let dynamic : DynamicItems
+            randomize(dynamic) with
+                dynamic.values.len() == n
+                for element in dynamic.values
+                    element == limit
+                end for
+            end randomize
+            assert dynamic.first == limit
+            let guarded : Guarded
+            guarded.mode = (i % 2).trunc<8>()
+            randomize(guarded)
+            assert (guarded.mode == 0 && guarded.value == 3) || (guarded.mode == 1 && guarded.value == 9)
             if i % 4 == 0
                 seen = 0
             end if

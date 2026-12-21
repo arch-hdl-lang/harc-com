@@ -71,13 +71,22 @@ pub(crate) fn emit_preference_setup<'a>(
 /// leaves must resolve to solver variables or compile-time constants, never captures.
 pub(crate) fn solver_static_expr(
     expr: &crate::ast::Expr,
-    leaf: &impl Fn(&crate::ast::Expr) -> bool,
+    leaf: &dyn Fn(&crate::ast::Expr) -> bool,
 ) -> bool {
     use crate::ast::ExprKind;
     let recur = |e| solver_static_expr(e, leaf);
     match &*expr.kind {
         ExprKind::Int(_) | ExprKind::Bool(_) => true,
-        ExprKind::Ident(_) | ExprKind::Field { .. } => leaf(expr),
+        ExprKind::Ident(_) | ExprKind::Field { .. } | ExprKind::Call { .. } => leaf(expr),
+        ExprKind::Index { target, index } => recur(target) && recur(index),
+        ExprKind::ForEachConstraint { var, iter, body } => {
+            recur(iter)
+                && body.iter().all(|clause| {
+                    solver_static_expr(clause, &|e| {
+                        matches!(&*e.kind, ExprKind::Ident(id) if id.name == var.name) || leaf(e)
+                    })
+                })
+        }
         ExprKind::Unary { expr, .. } | ExprKind::Paren(expr) => recur(expr),
         ExprKind::Binary { lhs, rhs, .. } => recur(lhs) && recur(rhs),
         ExprKind::Ternary {
@@ -86,7 +95,7 @@ pub(crate) fn solver_static_expr(
             else_branch,
         } => recur(cond) && recur(then_branch) && recur(else_branch),
         ExprKind::Membership { expr, set } => recur(expr) && recur(set),
-        ExprKind::RangeLit { lo, hi } => {
+        ExprKind::RangeLit { lo, hi, .. } => {
             lo.as_ref().is_none_or(recur) && hi.as_ref().is_none_or(recur)
         }
         ExprKind::SetLit(items) => items.iter().all(recur),

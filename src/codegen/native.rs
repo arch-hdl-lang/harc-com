@@ -1724,19 +1724,17 @@ fn stable_component_randomize_site_id(
 fn component_randomize_site_owners(
     file: &SourceFile,
 ) -> std::collections::HashMap<SourceSite, (String, u64)> {
-    crate::solver::problem_table::build_component_scope_problem_table(file)
+    // Lists and other compatibility-rendered shapes may fail typed lowering.
+    // Their semantic IDs still exist and must not fall back to source spans.
+    crate::solver::problem_table::build_typed_solver_problem_table(file)
         .entries
         .into_iter()
-        .filter_map(|entry| {
-            let crate::solver::problem_table::TypedSolverProblemBuild::Z3 { typed, .. } = entry.build else {
-                return None;
-            };
-            match entry.source {
-                crate::solver::problem_table::TypedSolverProblemSource::RandomizeSite {
-                    context, source_id, span, ..
-                } => Some((SourceSite::new(source_id, span), (context, typed.problem_id.0))),
-                _ => None,
-            }
+        .chain(crate::solver::problem_table::build_component_scope_problem_table(file).entries)
+        .filter_map(|entry| match entry.source {
+            crate::solver::problem_table::TypedSolverProblemSource::RandomizeSite {
+                context, source_id, span, ..
+            } => Some((SourceSite::new(source_id, span), (context, entry.problem_id.0))),
+            _ => None,
         })
         .collect()
 }
@@ -2796,7 +2794,7 @@ fn collect_called_method_names(block: &Block, out: &mut std::collections::HashSe
                 visit_expr(then_branch, out);
                 visit_expr(else_branch, out);
             }
-            ExprKind::RangeLit { lo, hi } => {
+            ExprKind::RangeLit { lo, hi, .. } => {
                 if let Some(e) = lo {
                     visit_expr(e, out);
                 }
@@ -4526,7 +4524,7 @@ fn collect_randomize_target_field_refs(
             collect_randomize_target_field_refs(then_branch, field_info, target_root, out);
             collect_randomize_target_field_refs(else_branch, field_info, target_root, out);
         }
-        ExprKind::RangeLit { lo, hi } => {
+        ExprKind::RangeLit { lo, hi, .. } => {
             if let Some(lo) = lo {
                 collect_randomize_target_field_refs(lo, field_info, target_root, out);
             }
@@ -6423,7 +6421,8 @@ fn substitute_idents(expr: &Expr, subst: &std::collections::HashMap<String, Expr
         ExprKind::SetLit(items) => {
             ExprKind::SetLit(items.iter().map(|x| substitute_idents(x, subst)).collect())
         }
-        ExprKind::RangeLit { lo, hi } => ExprKind::RangeLit {
+        ExprKind::RangeLit { lo, hi, end } => ExprKind::RangeLit {
+            end: *end,
             lo: lo.as_ref().map(|x| substitute_idents(x, subst)),
             hi: hi.as_ref().map(|x| substitute_idents(x, subst)),
         },
