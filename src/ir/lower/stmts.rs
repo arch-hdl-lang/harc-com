@@ -6208,11 +6208,21 @@ impl FuncBuilder<'_> {
     /// A registration statement installs something that outlives the
     /// statement — a `_checkers` closure, an event subscriber. That is
     /// only sound in a test's own `run`/`check` body, where the statement
-    /// runs exactly once. Anywhere else (a transactor method, a helper,
+    /// runs at most once (conditional registration is allowed). Loops
+    /// cannot register because each iteration would append a new closure.
+    /// Anywhere else (a transactor method, a helper,
     /// another handler's body) it would re-register on every call, and
     /// its `[&]` capture would outlive the parameters it captured.
     fn require_test_body(&self, what: &str) -> Result<(), LowerError> {
         if self.in_test_body {
+            if !self.loop_stack.is_empty() {
+                return Err(not_implemented(
+                    &format!("{what} inside a loop"),
+                    "a registration persists for the simulation and must execute at most once \
+                     per run/check invocation — move it outside the loop",
+                    V1Status::SilentlyMisLowers,
+                ));
+            }
             return Ok(());
         }
         // v1 is no escape hatch here: it emits the registration inline in
