@@ -378,7 +378,7 @@ impl Checker {
                     self.membership_bounds(expected, e, scope);
                 }
             }
-            ExprKind::RangeLit { lo, hi } => {
+            ExprKind::RangeLit { lo, hi, .. } => {
                 for e in [lo, hi].into_iter().flatten() {
                     self.membership_bounds(expected, e, scope);
                 }
@@ -1520,7 +1520,7 @@ impl Checker {
                 }
                 Ty::Unknown
             }
-            ExprKind::RangeLit { lo, hi } => {
+            ExprKind::RangeLit { lo, hi, .. } => {
                 for e in [lo, hi].into_iter().flatten() {
                     self.expr(e, scope);
                 }

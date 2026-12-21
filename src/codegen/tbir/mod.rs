@@ -1230,7 +1230,7 @@ fn program_has_probes(prog: &TbProgram) -> bool {
                 for value in &bin.values {
                     let has_probe = match value {
                         ir::CovBinValue::Eq(ir::CovBinBound::Runtime(expr)) => expr_has_probe(expr),
-                        ir::CovBinValue::Range { lo, hi } => {
+                        ir::CovBinValue::Range { lo, hi, .. } => {
                             [lo, hi].into_iter().flatten().any(|bound| match bound {
                                 ir::CovBinBound::Runtime(expr) => expr_has_probe(expr),
                                 ir::CovBinBound::Const(_) | ir::CovBinBound::ConstSigned(_) => false,

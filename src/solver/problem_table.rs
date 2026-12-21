@@ -767,7 +767,7 @@ fn collect_expr(
             collect_expr(then_branch, env, context, source_id, out);
             collect_expr(else_branch, env, context, source_id, out);
         }
-        ExprKind::RangeLit { lo, hi } => {
+        ExprKind::RangeLit { lo, hi, .. } => {
             if let Some(lo) = lo {
                 collect_expr(lo, env, context, source_id, out);
             }

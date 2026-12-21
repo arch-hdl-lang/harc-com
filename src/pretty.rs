@@ -1133,6 +1133,7 @@ fn print_stmt(out: &mut String, s: &Stmt, depth: usize) {
                 ExprKind::RangeLit {
                     lo: Some(lo),
                     hi: Some(hi),
+                    ..
                 },
             ) = (f.range_end, &*f.iter.kind)
             {
@@ -1634,12 +1635,21 @@ pub fn print_expr(out: &mut String, e: &Expr) {
             print_hash_count(out, count);
             write!(out, "]").ok();
         }
-        ExprKind::RangeLit { lo, hi } => {
+        ExprKind::RangeLit { lo, hi, end } => {
             write!(out, "[").ok();
             if let Some(l) = lo {
                 print_expr(out, l);
             }
-            write!(out, "..").ok();
+            write!(
+                out,
+                "{}",
+                match end {
+                    Some(RangeEnd::Exclusive) => "..<",
+                    Some(RangeEnd::Inclusive) => "..=",
+                    None => "..",
+                }
+            )
+            .ok();
             if let Some(h) = hi {
                 print_expr(out, h);
             }

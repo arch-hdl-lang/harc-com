@@ -1118,6 +1118,34 @@ covergroup AxiOps @(posedge dut.axi_s.aclk)
 end covergroup AxiOps
 ```
 
+
+Explicit bracketed bin ranges use `[lo ..< hi]` to exclude the upper endpoint
+and `[lo ..= hi]` to include it. Both include the lower endpoint: `[0 ..< 5]`
+and `[0 ..= 4]` match 0 through 4. Bare `[lo .. hi]` keeps its existing
+inclusive behavior and does not receive the numeric-loop bare-range warning.
+
+An omitted bound is unbounded: `[..< hi]` matches values below `hi`,
+`[..= hi]` includes `hi`, and `[lo ..<]` / `[lo ..=]` match values at least
+`lo`. `[..<]` and `[..=]` match every sampled value. Equal endpoints are empty
+for `..<` and a singleton for `..=`; reversed endpoints match nothing.
+These are predicates, not enumerated sequences, and never subtract from an
+endpoint. Ranges may appear in nested bin sets, for example
+`{[0 ..< 5], {[8 ..= 9], 12}}`. Parenthesize low-precedence bound expressions.
+
+Bounds retain the existing coverage scalar typing rules, including strict
+constant fit to a declared coverpoint type. Signed ranges compare signed
+values; unsigned ranges preserve the full unsigned domain. Constants fold
+at compilation. Runtime bounds are reevaluated at each sample event, using
+the existing left-to-right, short-circuit membership evaluation (an upper
+bound need not be evaluated when the lower comparison fails). They are not
+frozen on the first sample. Existing purity and supported-expression checks
+still apply.
+
+TB-IR supports explicit ranges on its supported scalar and wide coverpoints.
+The legacy v1 emitter supports scalar targets/bounds through 64 bits; wider
+explicit targets or bounds require `--codegen tbir`. Explicit range operators
+in slices, constraints, and general expressions remain outside this feature.
+
 The `@(...)` clause defines the semantic sample event for the covergroup.
 Clocked covergroups sample on the named edge:
 
@@ -1339,7 +1367,7 @@ Compiles to one coroutine per branch with explicit suspend points at each cycle 
 
 - Numeric loops support `for i in lo ..< hi` (upper endpoint excluded) and `for i in lo ..= hi` (upper endpoint included). Thus `0 ..< 5` and `0 ..= 4` both visit five indices. Equal endpoints give zero iterations for `..<` and one for `..=`; reversed endpoints give zero iterations. Explicit ranges use 64-bit counters (signed when either bound requires signed values) and evaluate both bounds once, in left-to-right order, before the loop. Inclusive loops stop at the endpoint without incrementing past it, including after `continue`. Use bounds representable in the selected counter type.
 - Bare `lo .. hi` retains its existing inclusive behavior. CLI compilation warns at the operator; `--allow-bare-ranges` suppresses this warning. Replace `..` with `..=` to make the current endpoint semantics explicit; use `..<` when exclusion is intended. For zero-based count loops prefer `0 ..< N`, which is empty when `N` is zero.
-- Explicit `..<` / `..=` operators are currently supported only in numeric `for` headers, not bins, slices, constraints, or general range expressions.
+- Explicit `..<` / `..=` operators are currently supported in numeric `for` headers and bracketed coverage-bin ranges (§6.2), not slices, constraints, or general range expressions.
 - `repeat <expr> ... end repeat` — fixed iteration count; no induction variable. A count that is a negative compile-time constant is a compile error; a count that is negative at run time runs the body zero times.
 - `while <cond> ... end while` — pre-tested loop; the body re-checks `cond` on each iteration.
 - `loop ... end loop` — infinite; exit via `break` (typically inside an `if`).

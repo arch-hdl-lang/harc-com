@@ -13,6 +13,7 @@ pub struct Parser {
     pos: usize,
     /// When true, `>` is not treated as a binary operator (inside type angle brackets).
     no_angle: bool,
+    in_bin_spec: bool,
     /// Source text — kept so that newline-aware disambiguation (e.g.
     /// `property foo\n(body)` vs `property foo(args) body`) can check for
     /// newlines between tokens.
@@ -145,6 +146,7 @@ impl Parser {
             tokens,
             pos: 0,
             no_angle: false,
+            in_bin_spec: false,
             source: Arc::from(source),
             bare_range_warnings: Vec::new(),
             source_id,
@@ -2091,6 +2093,61 @@ impl Parser {
         Ok(())
     }
 
+    fn bin_bracket_has_explicit_range(&self) -> bool {
+        let mut depth = 0usize;
+        for token in self.tokens.iter().skip(self.pos + 1) {
+            match token.kind {
+                TokenKind::LBracket | TokenKind::LParen | TokenKind::LBrace => depth += 1,
+                TokenKind::RBracket if depth == 0 => return false,
+                TokenKind::RBracket | TokenKind::RParen | TokenKind::RBrace => {
+                    depth = depth.saturating_sub(1)
+                }
+                TokenKind::DotDotLt | TokenKind::DotDotEq if depth == 0 => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn parse_bin_range(&mut self) -> Result<Expr, CompileError> {
+        let start = self.expect(TokenKind::LBracket)?.span;
+        self.in_bin_spec = false;
+        let parsed = (|| {
+            let lo = if matches!(
+                self.peek_kind(),
+                Some(TokenKind::DotDot | TokenKind::DotDotLt | TokenKind::DotDotEq)
+            ) {
+                None
+            } else {
+                Some(self.parse_expr_bp(9)?)
+            };
+            let end = match self.peek_kind() {
+                Some(TokenKind::DotDot) => None,
+                Some(TokenKind::DotDotLt) => Some(RangeEnd::Exclusive),
+                Some(TokenKind::DotDotEq) => Some(RangeEnd::Inclusive),
+                _ => {
+                    let close = self.expect(TokenKind::RBracket)?.span;
+                    let mut value = lo.expect("a non-range bracket has a value");
+                    value.span = start.merge(close);
+                    return Ok(value);
+                }
+            };
+            self.advance();
+            let hi = if self.check(TokenKind::RBracket) {
+                None
+            } else {
+                Some(self.parse_expr_bp(9)?)
+            };
+            let close = self.expect(TokenKind::RBracket)?.span;
+            Ok(Expr::new(
+                ExprKind::RangeLit { lo, hi, end },
+                start.merge(close),
+            ))
+        })();
+        self.in_bin_spec = true;
+        parsed
+    }
+
     fn parse_cover_item(&mut self) -> Result<CoverItem, CompileError> {
         if self.check(TokenKind::Cross) {
             let start = self.advance().unwrap().span;
@@ -2132,7 +2189,10 @@ impl Parser {
                         ));
                     }
                     self.expect(TokenKind::Eq)?;
-                    let spec = self.parse_expr()?;
+                    self.in_bin_spec = true;
+                    let spec = self.parse_expr();
+                    self.in_bin_spec = false;
+                    let spec = spec?;
                     let span = bn.span.merge(spec.span);
                     bins.push(CoverBin {
                         name: bn,
@@ -4082,6 +4142,7 @@ impl Parser {
             let span = iter.span.merge(hi.span);
             iter = Expr::new(
                 ExprKind::RangeLit {
+                    end: None,
                     lo: Some(iter),
                     hi: Some(hi),
                 },
@@ -4380,6 +4441,7 @@ impl Parser {
                 let span = lhs.span.merge(rhs.span);
                 lhs = Expr::new(
                     ExprKind::RangeLit {
+                        end: None,
                         lo: Some(lhs),
                         hi: Some(rhs),
                     },
@@ -4658,6 +4720,7 @@ impl Parser {
                         let range_span = first.span.merge(hi.span);
                         let range = Expr::new(
                             ExprKind::RangeLit {
+                                end: None,
                                 lo: Some(first),
                                 hi: Some(hi),
                             },
@@ -4754,6 +4817,11 @@ impl Parser {
                 let close = self.expect(TokenKind::RBrace)?.span;
                 Ok(Expr::new(ExprKind::SetLit(items), span0.merge(close)))
             }
+            Some(TokenKind::LBracket)
+                if self.in_bin_spec && self.bin_bracket_has_explicit_range() =>
+            {
+                self.parse_bin_range()
+            }
             Some(TokenKind::LBracket) => {
                 // Bracket-enclosed range literal: `[a..b]`, `[..b]`, `[a..]`,
                 // or `[..]`. The body is parsed via the normal expression path
@@ -4769,7 +4837,11 @@ impl Parser {
                     };
                     let close = self.expect(TokenKind::RBracket)?.span;
                     return Ok(Expr::new(
-                        ExprKind::RangeLit { lo: None, hi },
+                        ExprKind::RangeLit {
+                            end: None,
+                            lo: None,
+                            hi,
+                        },
                         span0.merge(close),
                     ));
                 }
