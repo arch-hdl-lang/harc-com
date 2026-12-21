@@ -1241,9 +1241,10 @@ zero for the half-open sum and the element at that index for the inclusive
 sum if present. Reversed ranges contribute zero. Explicit endpoints support
 nonnegative integer literals and the list's own length as the upper bound.
 Use `sum(items[0 ..< items.len()])` for the full list, including an empty list.
-Bare `sum(items[lo .. hi])` retains its existing half-open behavior. The
-compiler warns at `..` and suggests `..<` to preserve the sum for supported
-bounds. With literal endpoints, the half-open spelling preserves the legacy
+Bare `sum(items[lo .. hi])` now has the same inclusive semantics and bound
+requirements as `..=`. Earlier compilers excluded the upper endpoint. A warning
+at `..` suggests `..<` for the previous half-open sum and `..=` to make the
+new inclusive behavior explicit. With literal endpoints, the half-open spelling preserves the legacy
 sum over the solver's unrolled slots. Use the list length as the upper bound
 when only active elements should contribute to a half-open sum.
 `--allow-bare-ranges` suppresses this warning.
