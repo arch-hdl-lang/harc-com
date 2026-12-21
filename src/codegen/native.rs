@@ -272,10 +272,10 @@ pub fn emit_common_split(
     if let Err(error) = crate::component_privacy::validate(std::slice::from_ref(&prepared)) {
         return Err(EmitError(error.render(std::slice::from_ref(&prepared))));
     }
-    if let Err(error) = crate::component_namespace::check_component_aspects(&prepared) {
+    crate::component_namespace::fold_associated(&mut prepared);
+    if let Err(error) = crate::component_namespace::specialize_component_aspects(&mut prepared) {
         return Err(EmitError(error.render(std::slice::from_ref(&prepared))));
     }
-    crate::component_namespace::fold_associated(&mut prepared);
     let file = &prepared;
     let desugared = desugar_impl_for_test_in_file(file);
     let normalized = normalize_vec_record_elem_fields(&desugared);
@@ -1455,10 +1455,10 @@ pub fn emit_split_tests_with_file_prefix(
     if let Err(error) = crate::component_privacy::validate(std::slice::from_ref(&prepared)) {
         return Err(EmitError(error.render(std::slice::from_ref(&prepared))));
     }
-    if let Err(error) = crate::component_namespace::check_component_aspects(&prepared) {
+    crate::component_namespace::fold_associated(&mut prepared);
+    if let Err(error) = crate::component_namespace::specialize_component_aspects(&mut prepared) {
         return Err(EmitError(error.render(std::slice::from_ref(&prepared))));
     }
-    crate::component_namespace::fold_associated(&mut prepared);
     let file = &prepared;
     let group_size = group_size.max(1);
     let lowered = desugar_impl_for_test_in_file(file);
@@ -2593,10 +2593,10 @@ fn emit_with_opts_and_probe_catalog(
     if let Err(error) = crate::component_privacy::validate(std::slice::from_ref(&prepared)) {
         return Err(EmitError(error.render(std::slice::from_ref(&prepared))));
     }
-    if let Err(error) = crate::component_namespace::check_component_aspects(&prepared) {
+    crate::component_namespace::fold_associated(&mut prepared);
+    if let Err(error) = crate::component_namespace::specialize_component_aspects(&mut prepared) {
         return Err(EmitError(error.render(std::slice::from_ref(&prepared))));
     }
-    crate::component_namespace::fold_associated(&mut prepared);
     let file = &prepared;
     // Desugar `impl <name> for <TbType>` tests into the classic
     // `test <name>` form before any other emission work runs. The

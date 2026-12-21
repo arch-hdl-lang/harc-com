@@ -46,7 +46,12 @@ access.
 
 Package-contained extensions are scoped aspects, activated with `apply`.
 Source checking uses the extended component's rights within the extension
-body only. Code generation for activated aspects that extend package
-components is not supported and reports an error. Direct associated extensions
-are supported by both code generators. Existing restrictions on reference
-fields still apply (the v1 backend does not support them).
+body only. A test's `apply` activates the package's component extensions for
+that test. Other tests retain their own component implementations. Both code
+generators support test-scope activation. Component-local and file-scope
+activation of package component extensions remains unsupported and reports
+an error. Scoped type hook registrations using `on Type.method pre/post`
+are also rejected during code generation. Direct associated extensions are
+supported by both code generators.
+Existing restrictions on reference fields still apply (the v1 backend does
+not support them).
