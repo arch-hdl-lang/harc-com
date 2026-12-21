@@ -130,18 +130,28 @@ explicit extensions, truncations and signedness for each resolved operation.
 adapted to the same width. Comparisons supply context to their operands, so
 `result == one << 40` with a 64-bit field `result` evaluates the shift at 64 bits.
 
-The stage supports plain scalar records and direct field reads. It rejects
-runtime captures, relation calls, soft constraints, sets/ranges, solver
-directives, field attributes, and aggregate or conditional fields. The legacy
-constraint renderer and the legacy solver descriptor table serve legacy mode.
+Call-site clauses can capture scalar locals and direct scalar fields of a local
+record, through 128 bits, in either queued or blocking randomize. The compiler
+resolves inferred capture types before building the solver expression and
+snapshots each referenced value when the call executes. A subsequent call after
+a reassignment sees the new value. A DUT read can supply a capture through a
+local, for example `let sample = dut.count_out`. Without interface metadata,
+`check` and `dump-ir` can report that capture's type as unresolved. Record
+`keep` clauses retain their declaration scope.
+
+Direct live DUT references, relation calls, soft constraints, sets/ranges,
+solver directives, field attributes, and aggregate or conditional fields remain
+outside the supported subset. The legacy constraint renderer and the legacy solver descriptor table serve legacy mode.
 SV clauses go directly to the generated Z3 solver, and are visible under
 `dump-ir --pass sv-integer-sizing`.
 
-The paired runtime fixture runs with Verilator and Z3:
+The constants and runtime capture fixtures run with Verilator and Z3:
 
 ```sh
 harc sim --integer-semantics sv --sv tests/dut/top_counter.sv --top Top \
   tests/fixtures/sv_integer_constants_constraints_test.harc --outdir /tmp/harc-sv-solver
+harc sim --integer-semantics sv --sv tests/dut/top_counter.sv --top Top \
+  tests/fixtures/sv_integer_constraint_captures_test.harc --outdir /tmp/harc-sv-captures
 ```
 
 ### Implemented inspection stage

@@ -50,7 +50,7 @@ fn sv_constant_and_constraint_inspection() {
     ));
     let input = std::fs::read_to_string(file)
         .unwrap()
-        .replace("r.mask == ONES", "r.mask == shift");
+        .replace("r.mask == ONES", "r.mask == dut.count_out");
     std::fs::write(&path, input).unwrap();
     let rejected = harc()
         .args(["check", "--integer-semantics", "sv"])
@@ -60,7 +60,7 @@ fn sv_constant_and_constraint_inspection() {
     std::fs::remove_file(path).unwrap();
     assert!(
         !rejected.status.success(),
-        "accepted an unsupported runtime capture"
+        "accepted a live DUT expression as a runtime snapshot"
     );
     assert!(
         String::from_utf8_lossy(&rejected.stderr).contains("SV randomize constraint"),

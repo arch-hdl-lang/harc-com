@@ -21,6 +21,20 @@ pub struct SizingReport {
     pub assignments: Vec<AssignmentSizing>,
     pub expressions: Vec<ExpressionSizing>,
     pub warnings: Vec<SizingWarning>,
+    pub constraints: Vec<ConstraintSizing>,
+}
+
+#[derive(Debug)]
+pub struct ConstraintSizing {
+    pub site: crate::ir::ConstraintRef,
+    pub source_id: SourceId,
+    pub result: Result<crate::constraints::sv::SvConstraints, (crate::lexer::Span, SizingError)>,
+}
+
+impl ConstraintSizing {
+    pub fn capture_type_unresolved(&self) -> bool {
+        matches!(&self.result, Err((_, error)) if *error == crate::constraints::sv::UNRESOLVED_CAPTURE)
+    }
 }
 
 #[derive(Debug)]
@@ -258,6 +272,48 @@ pub fn run(program: &TbProgram) -> SizingReport {
                     });
                 }
             }
+        }
+        for block in &function.blocks {
+            let crate::ir::Terminator::Randomize {
+                target,
+                constraints,
+                ..
+            } = block.terminator
+            else {
+                continue;
+            };
+            let Some(site) = program.constraint_sites.get(constraints.index()) else {
+                continue;
+            };
+            if site.sv_source.is_none() {
+                continue;
+            }
+            let record = function.locals.get(target.index()).and_then(|local| {
+                let IrType::Record(id) = local.ty else {
+                    return None;
+                };
+                program.records.get(id.index())
+            });
+            let result = record
+                .ok_or((
+                    site.target.span,
+                    SizingError("SV randomize target schema is missing"),
+                ))
+                .and_then(|record| {
+                    crate::constraints::sv::lower(
+                        site,
+                        record,
+                        &function.locals,
+                        &program.records,
+                        &|id| types.get(&id).cloned(),
+                        program.sv_constants.as_ref(),
+                    )
+                });
+            report.constraints.push(ConstraintSizing {
+                site: constraints,
+                source_id: site.source_id,
+                result,
+            });
         }
         for (context, sources) in [
             ("condition", &function.condition_sources),

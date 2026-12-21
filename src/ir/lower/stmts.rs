@@ -5662,25 +5662,12 @@ impl FuncBuilder<'_> {
             .get(&record)
             .cloned()
             .unwrap_or_default();
-        let sv_constraints = if self.ctx.sv_semantics {
-            let schema = &self.ctx.records[record_id.index()];
-            if !crate::constraints::sv::scalar_record(schema) {
+        if self.ctx.sv_semantics {
+            if !crate::constraints::sv::scalar_record(&self.ctx.records[record_id.index()]) {
                 return Err(LowerError::Invalid(
                     "SV randomize requires scalar fields of width 1..=128 without field attributes".into(),
                 ));
             }
-            let resolved = crate::constraints::sv::lower(schema, &keeps, with_body, &id.name, &|name| {
-                super::sv_constants::as_expr(self.ctx.consts.get(name)?)
-            }).map_err(|(span, error)| {
-                self.record_error_span(span);
-                LowerError::Invalid(format!("SV randomize constraint: {error}"))
-            })?;
-            for clause in &resolved.clauses {
-                // Check representability even for inspection-only entry points.
-                crate::solver::sv_z3::predicate(clause, &|_, _| Some("field".into()))
-                    .map_err(|e| LowerError::Invalid(format!("SV randomize constraint: {e}")))?;
-            }
-            Some(resolved)
         } else {
             let record_scope = ConstraintScope {
                 record_id,
@@ -5701,8 +5688,7 @@ impl FuncBuilder<'_> {
                 self.constraint_sign_walk(clause, &with_scope)?;
             }
 
-            None
-        };
+        }
 
         // Problem-id handle (constraint-IR layer), keyed by target span
         // exactly like v1's `runtime_randomize_problem_id`.
@@ -5732,6 +5718,10 @@ impl FuncBuilder<'_> {
                     .then(|| (name, local, ty.clone()))
             })
             .collect();
+        let sv_source = self.ctx.sv_semantics.then(|| crate::constraints::sv::SvConstraintSource {
+            keep_count: keeps.len(),
+            bindings: visible.clone(),
+        });
         let record_bindings = visible
             .into_iter()
             .filter_map(|(name, local)| {
@@ -5742,7 +5732,8 @@ impl FuncBuilder<'_> {
             .collect();
 
         let constraints_ref = self.push_constraint_site(crate::ir::ConstraintSite {
-            sv_constraints,
+            sv_source,
+            sv_constraints: None,
             record,
             target: target.clone(),
             source_id: self.current_source_id,

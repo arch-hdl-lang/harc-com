@@ -1683,6 +1683,30 @@ fn report_component_copy_warnings(files: &[harc::ast::SourceFile]) {
     }
 }
 
+fn validate_sv_constraints(
+    file: &harc::ast::SourceFile,
+    report: &harc::ir::passes::sv_integer_sizing::SizingReport,
+) -> Result<()> {
+    for row in &report.constraints {
+        if let Err((span, error)) = &row.result {
+            if row.capture_type_unresolved() {
+                continue;
+            }
+            let diagnostic = miette::miette!(
+                labels = vec![miette::LabeledSpan::underline(harc::diagnostics::span_to_source_span(*span))],
+                "SV randomize constraint: {error}"
+            );
+            return Err(match file.source_for_id(row.source_id) {
+                Some(source) => diagnostic.with_source_code(NamedSource::new(
+                    source.name.to_string(), source.text.to_string(),
+                )),
+                None => diagnostic,
+            });
+        }
+    }
+    Ok(())
+}
+
 fn cmd_check(files: Vec<PathBuf>, ast: bool, sv_sizing: bool) -> Result<()> {
     let mut total_items = 0;
     let mut parsed_files = Vec::with_capacity(files.len());
@@ -1719,6 +1743,8 @@ fn cmd_check(files: Vec<PathBuf>, ast: bool, sv_sizing: bool) -> Result<()> {
     if sv_sizing {
         let program = report_lowering(&merged, harc::ir::lower::lower_program_sv_preview(&merged))?;
         let report = harc::ir::passes::sv_integer_sizing::run(&program);
+        validate_sv_constraints(&merged, &report)?;
+        let unresolved_constraints = report.constraints.iter().filter(|row| row.result.is_err()).count();
         for warning in report.warnings {
             let location = merged.source_for_id(warning.source_id)
                 .map(|source| {
@@ -1731,7 +1757,8 @@ fn cmd_check(files: Vec<PathBuf>, ast: bool, sv_sizing: bool) -> Result<()> {
             eprintln!("{location}: warning [{}]: {}", warning.code, warning.message);
         }
         let unresolved = report.assignments.iter().filter(|row| row.result.is_err()).count()
-            + report.expressions.iter().filter(|row| row.result.is_err()).count();
+            + report.expressions.iter().filter(|row| row.result.is_err()).count()
+            + unresolved_constraints;
         if unresolved != 0 {
             eprintln!("note: SV sizing could not resolve {unresolved} IR site(s); use dump-ir --pass sv-integer-sizing to inspect them");
         }
@@ -1825,14 +1852,24 @@ fn cmd_dump_ir(files: Vec<PathBuf>, pass: Option<String>, profile: Option<String
         }
         DumpPass::SvIntegerSizing => {
             println!();
-            print!("{}", harc::ir::passes::sv_integer_sizing::run(&prog));
-            for (index, site) in prog.constraint_sites.iter().enumerate() {
-                if let Some(sv) = &site.sv_constraints {
-                    let fields = sv.fields.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>();
-                    println!("  constraint c{index} {} fields=[{}]", site.record, fields.join(", "));
-                    for clause in &sv.clauses {
-                        println!("    {clause}");
+            let report = harc::ir::passes::sv_integer_sizing::run(&prog);
+            validate_sv_constraints(&merged, &report)?;
+            print!("{report}");
+            for row in report.constraints {
+                let index = row.site.0;
+                let record = &prog.constraint_sites[row.site.index()].record;
+                match row.result {
+                    Ok(sv) => {
+                        let fields = sv.fields.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>();
+                        println!("  constraint c{index} {record} fields=[{}]", fields.join(", "));
+                        for (capture, binding) in sv.captures.iter().enumerate() {
+                            println!("    capture %{} {}:{:?}", sv.fields.len() + capture, binding.name, binding.ty);
+                        }
+                        for clause in &sv.clauses {
+                            println!("    {clause}");
+                        }
                     }
+                    Err((_, error)) => println!("  constraint c{index} {record} UNRESOLVED: {error}"),
                 }
             }
         }

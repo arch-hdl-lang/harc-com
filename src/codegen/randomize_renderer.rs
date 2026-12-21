@@ -3670,9 +3670,15 @@ impl TbirRandomizeEmitter {
                 return;
             }
             let field = |id: crate::ir::LocalId, width: u32| {
-                let (name, _) = sv.fields.get(id.index())?;
-                let info = field_info.get(name)?;
-                (info.width == width).then(|| format!("_z_{}.extract({}, 0)", c_ident(name), width - 1))
+                if let Some((name, _)) = sv.fields.get(id.index()) {
+                    let info = field_info.get(name)?;
+                    return (info.width == width)
+                        .then(|| format!("_z_{}.extract({}, 0)", c_ident(name), width - 1));
+                }
+                let capture = id.index().checked_sub(sv.fields.len())?;
+                sv.captures.get(capture)?;
+                let array = crate::codegen::randomize::SV_CAPTURE_ARRAY;
+                Some(format!("harc_z3_bv_value(_ctx, {array}[{capture}], {width})"))
             };
             let rendered = sv.clauses.iter()
                 .map(|clause| crate::solver::sv_z3::predicate(clause, &field))
@@ -3811,7 +3817,7 @@ impl TbirRandomizeEmitter {
             }
             hard_constraints.push(c);
         }
-        for c in &hard_constraints {
+        for c in hard_constraints.iter().filter(|_| sv.is_none()) {
             self.validate_randomize_constraint_dependencies(
                 ty,
                 c,
@@ -3867,6 +3873,26 @@ impl TbirRandomizeEmitter {
         )
         .ok();
 
+        if let Some(sv) = sv.filter(|sv| !sv.captures.is_empty()) {
+            let array = crate::codegen::randomize::SV_CAPTURE_ARRAY;
+            self.pad(depth + 1);
+            writeln!(self.out, "const _harc_u128 {array}[] = {{").ok();
+            for (index, capture) in sv.captures.iter().enumerate() {
+                let width = match capture.ty {
+                    crate::ir::IrType::Bool => 1,
+                    crate::ir::IrType::UInt(Some(width)) | crate::ir::IrType::SInt(Some(width)) => width,
+                    _ => {
+                        self.errors.push("SV randomize capture is not a sized scalar".into());
+                        return;
+                    }
+                };
+                let value = crate::codegen::randomize::sv_capture_sentinel(index);
+                self.pad(depth + 2);
+                writeln!(self.out, "harc_rt::harc_trunc_u128(static_cast<_harc_u128>({value}), {width}),").ok();
+            }
+            self.pad(depth + 1);
+            writeln!(self.out, "}};").ok();
+        }
         let runtime_problem_id = if sv.is_some() { None } else { self.runtime_randomize_problem_id(target) };
         let (site_number, cache_tag) = self.randomize_site_identity(target, runtime_problem_id);
         let global_seed = self.randomize_global_seed_ref();

@@ -427,6 +427,8 @@ pub struct CoverCheckSchema {
 /// solver. See `docs/tbir-mvp.md` for the divergence record.
 #[derive(Debug, Clone)]
 pub struct ConstraintSite {
+    /// Original SV lexical bindings, retained until source types are resolved.
+    pub sv_source: Option<crate::constraints::sv::SvConstraintSource>,
     /// Resolved SV scalar clauses. The runtime must use these in SV mode.
     pub sv_constraints: Option<crate::constraints::sv::SvConstraints>,
     /// Record type name (`transaction`/`struct`) of the target local.

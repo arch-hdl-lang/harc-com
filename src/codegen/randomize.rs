@@ -20,6 +20,12 @@ pub(crate) fn scalar_binding_sentinel(local: crate::ir::LocalId) -> String {
     format!("\u{1e}harc-scalar-{}\u{1f}", local.0)
 }
 
+pub(crate) fn sv_capture_sentinel(index: usize) -> String {
+    format!("\u{1e}harc-sv-capture-{index}\u{1f}")
+}
+
+pub(crate) const SV_CAPTURE_ARRAY: &str = "\u{1e}harc-sv-capture-array\u{1f}";
+
 pub(crate) const TBIR_RANDOMIZE_TARGET_SENTINEL: &str = "\u{1e}harc-target\u{1f}";
 pub(crate) const TBIR_RANDOMIZE_CONTEXT_SENTINEL: &str = "\u{1e}harc-context\u{1f}";
 pub(crate) const TBIR_RANDOMIZE_STATE_SENTINEL: &str = "\u{1e}harc-state\u{1f}";
@@ -45,7 +51,7 @@ pub(crate) fn plan_tbir_randomize_emission(
     sites: &[crate::ir::ConstraintSite],
     depth: usize,
 ) -> Result<TbirRandomizeEmissionPlan, EmitError> {
-    let sv = sites.iter().any(|site| site.sv_constraints.is_some());
+    let sv = sites.iter().any(|site| site.sv_source.is_some());
     let mut runtime_table = if sv {
         // The typed clauses live on each site and are rendered directly into
         // the live solver. A legacy descriptor would describe a different
@@ -116,7 +122,13 @@ pub(crate) fn plan_tbir_randomize_emission(
                 )));
             }
         }
-        let (snippet, cells) = emitter.emit_site(site, depth)?;
+        let (snippet, cells) = if site.sv_source.is_some() && site.sv_constraints.is_none() {
+            // CFG lowering can discard an unreachable site. Preparation
+            // requires every referenced site to have resolved clauses.
+            (String::new(), Vec::new())
+        } else {
+            emitter.emit_site(site, depth)?
+        };
         snippets.push(snippet);
         site_states.push(TbirRandomizeSiteState {
             problem_id: site.problem_id,

@@ -272,6 +272,23 @@ fn randomize_snippet_for(
             name,
         );
     }
+    if let Some(sv) = &site.sv_constraints {
+        let mut array = "_harc_sv_capture_values".to_string();
+        while names.contains(&array) {
+            array.push('_');
+        }
+        snippet = snippet.replace(crate::codegen::randomize::SV_CAPTURE_ARRAY, &array);
+        for (index, capture) in sv.captures.iter().enumerate() {
+            let name = names.get(capture.local.index()).ok_or_else(|| {
+                EmitError(format!("tbir randomize capture {} has no local binding", capture.name))
+            })?;
+            let value = match &capture.field {
+                Some(field) => format!("{name}.{field}"),
+                None => name.clone(),
+            };
+            snippet = snippet.replace(&crate::codegen::randomize::sv_capture_sentinel(index), &value);
+        }
+    }
     Ok(Some(
         snippet
             .replace(TBIR_RANDOMIZE_TARGET_SENTINEL, dst)
