@@ -14,6 +14,10 @@ pub struct Parser {
     /// When true, `>` is not treated as a binary operator (inside type angle brackets).
     no_angle: bool,
     in_bin_spec: bool,
+    in_constraint: bool,
+    // Only the direct list argument of the constraint builtin accepts range subscripts.
+    sum_argument_start: Option<usize>,
+    sum_range_warnings: Vec<Span>,
     /// Source text — kept so that newline-aware disambiguation (e.g.
     /// `property foo\n(body)` vs `property foo(args) body`) can check for
     /// newlines between tokens.
@@ -107,11 +111,20 @@ pub fn parse_source_with_warnings(source: &str) -> Result<(SourceFile, Vec<Span>
 }
 
 pub fn parse_source_named_with_warnings(name: impl Into<String>, source: &str) -> Result<(SourceFile, Vec<Span>), CompileError> {
+    let (file, loops, _) = parse_source_with_range_diagnostics(name, source)?;
+    Ok((file, loops))
+}
+
+/// Operator spans for bare numeric-loop and constraint-sum ranges, respectively.
+pub fn parse_source_with_range_diagnostics(
+    name: impl Into<String>,
+    source: &str,
+) -> Result<(SourceFile, Vec<Span>, Vec<Span>), CompileError> {
     let tokens = crate::lexer::tokenize(source).map_err(lex_error)?;
     let source_id = SourceId(NEXT_SOURCE_ID.fetch_add(1, Ordering::Relaxed));
     let mut p = Parser::new_named(tokens, source, source_id, Arc::from(name.into()));
     let file = p.parse_source_file()?;
-    Ok((file, p.bare_range_warnings))
+    Ok((file, p.bare_range_warnings, p.sum_range_warnings))
 }
 
 pub fn parse_source(source: &str) -> Result<SourceFile, CompileError> {
@@ -147,6 +160,9 @@ impl Parser {
             pos: 0,
             no_angle: false,
             in_bin_spec: false,
+            in_constraint: false,
+            sum_argument_start: None,
+            sum_range_warnings: Vec::new(),
             source: Arc::from(source),
             bare_range_warnings: Vec::new(),
             source_id,
@@ -871,13 +887,13 @@ impl Parser {
         // Spec §4.2: `relation AxiAlignedBurst(t) = AxiBurstLegal(t) && t.addr % 64 == 0`
         let (body, end_span) = if self.check(TokenKind::Eq) {
             self.advance();
-            let e = self.parse_expr()?;
+            let e = self.parse_constraint_expr()?;
             let s = e.span;
             (RelationBody::Alias(e), s)
         } else {
             let mut block = Vec::new();
             while !self.check_end_keyword() {
-                let e = self.parse_expr()?;
+                let e = self.parse_constraint_expr()?;
                 block.push(e);
             }
             let end = self.expect_end(TokenKind::Relation, &name.name)?;
@@ -4169,10 +4185,14 @@ impl Parser {
     }
 
     fn parse_constraint_expr(&mut self) -> Result<Expr, CompileError> {
-        if self.check(TokenKind::For) {
-            return self.parse_foreach_constraint_expr();
-        }
-        self.parse_expr()
+        let previous = std::mem::replace(&mut self.in_constraint, true);
+        let result = if self.check(TokenKind::For) {
+            self.parse_foreach_constraint_expr()
+        } else {
+            self.parse_expr()
+        };
+        self.in_constraint = previous;
+        result
     }
 
     fn parse_randomize_constraint_expr(&mut self) -> Result<Expr, CompileError> {
@@ -4394,6 +4414,42 @@ impl Parser {
     }
 
     fn parse_expr_bp(&mut self, min_bp: u8) -> Result<Expr, CompileError> {
+        self.parse_infix(min_bp, false)
+    }
+
+    /// Older formatter output wrapped the range inside a second pair of brackets.
+    fn parse_sum_index(&mut self) -> Result<Expr, CompileError> {
+        if self.check(TokenKind::LBracket) {
+            self.advance();
+            let index = self.parse_sum_index()?;
+            self.expect(TokenKind::RBracket)?;
+            return Ok(index);
+        }
+        if matches!(
+            self.peek_kind(),
+            Some(TokenKind::DotDot | TokenKind::DotDotEq | TokenKind::DotDotLt)
+        ) {
+            let token = self.advance().unwrap();
+            let end = match token.kind {
+                TokenKind::DotDotEq => Some(RangeEnd::Inclusive),
+                TokenKind::DotDotLt => Some(RangeEnd::Exclusive),
+                _ => {
+                    self.sum_range_warnings.push(token.span);
+                    None
+                }
+            };
+            let hi = if self.check(TokenKind::RBracket) {
+                None
+            } else {
+                Some(self.parse_expr()?)
+            };
+            let span = hi.as_ref().map_or(token.span, |h| token.span.merge(h.span));
+            return Ok(Expr::new(ExprKind::RangeLit { lo: None, hi, end }, span));
+        }
+        self.parse_infix(0, true)
+    }
+
+    fn parse_infix(&mut self, min_bp: u8, sum_index: bool) -> Result<Expr, CompileError> {
         let mut lhs = self.parse_unary()?;
         loop {
             // Treat `>` specially when inside type-arg list context.
@@ -4427,7 +4483,21 @@ impl Parser {
             }
             // Postfix: `(`, `[`, `.`, `as`, `<-` — handled in parse_postfix already.
             // Here we handle infix operators only.
-            let (l_bp, r_bp, op_kind) = match infix_bp(&op) {
+            let explicit_sum_end = if sum_index {
+                match op {
+                    TokenKind::DotDotLt => Some(RangeEnd::Exclusive),
+                    TokenKind::DotDotEq => Some(RangeEnd::Inclusive),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let precedence = if explicit_sum_end.is_some() {
+                &TokenKind::DotDot
+            } else {
+                &op
+            };
+            let (l_bp, r_bp, op_kind) = match infix_bp(precedence) {
                 Some(x) => x,
                 None => break,
             };
@@ -4435,15 +4505,22 @@ impl Parser {
                 break;
             }
             // `..` produces a range literal rather than a normal binary node.
-            if op == TokenKind::DotDot {
-                self.advance();
-                let rhs = self.parse_expr_bp(r_bp)?;
-                let span = lhs.span.merge(rhs.span);
+            if op == TokenKind::DotDot || explicit_sum_end.is_some() {
+                let span = self.advance().unwrap().span;
+                if sum_index && explicit_sum_end.is_none() {
+                    self.sum_range_warnings.push(span);
+                }
+                let rhs = if sum_index && self.check(TokenKind::RBracket) {
+                    None
+                } else {
+                    Some(self.parse_expr_bp(r_bp)?)
+                };
+                let span = lhs.span.merge(rhs.as_ref().map_or(span, |r| r.span));
                 lhs = Expr::new(
                     ExprKind::RangeLit {
-                        end: None,
+                        end: explicit_sum_end,
                         lo: Some(lhs),
-                        hi: Some(rhs),
+                        hi: rhs,
                     },
                     span,
                 );
@@ -4614,6 +4691,7 @@ impl Parser {
     }
 
     fn parse_postfix(&mut self) -> Result<Expr, CompileError> {
+        let start_pos = self.pos;
         let mut e = self.parse_primary()?;
         loop {
             match self.peek_kind() {
@@ -4678,6 +4756,10 @@ impl Parser {
                         break;
                     }
                     self.advance();
+                    let previous = self.sum_argument_start;
+                    let sum = self.in_constraint
+                        && matches!(&*e.kind, ExprKind::Ident(id) if id.name == "sum");
+                    self.sum_argument_start = sum.then_some(self.pos);
                     let mut args = Vec::new();
                     while !self.check(TokenKind::RParen) {
                         args.push(self.parse_call_arg()?);
@@ -4687,6 +4769,7 @@ impl Parser {
                             break;
                         }
                     }
+                    self.sum_argument_start = previous;
                     let close = self.expect(TokenKind::RParen)?.span;
                     let span = e.span.merge(close);
                     e = Expr::new(ExprKind::Call { callee: e, args }, span);
@@ -4699,7 +4782,13 @@ impl Parser {
                     }
                     self.advance();
                     // Could be `[i]`, `[m:n]`, `[m..n]`. Parse the first expression and check.
-                    let first = self.parse_expr()?;
+                    let sum_index = self.sum_argument_start == Some(start_pos)
+                        && matches!(&*e.kind, ExprKind::Ident(_) | ExprKind::Field { .. });
+                    let first = if sum_index {
+                        self.parse_sum_index()?
+                    } else {
+                        self.parse_expr()?
+                    };
                     if self.check(TokenKind::Colon) {
                         self.advance();
                         let lo = self.parse_expr()?;

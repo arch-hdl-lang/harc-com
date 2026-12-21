@@ -861,6 +861,16 @@ There is no class hierarchy. Reuse and parameterization are via composition, ARC
 
 #### `when` subtypes for conditional fields
 
+**TB-IR support.** Directly randomized transactions support guarded scalar and
+bounded scalar-list fields, scalar range attributes, and branch-local keeps
+(including foreach). The solver selects scalar discriminators before it applies
+branch-local constraints. It writes active fields using the solved discriminators
+and retains inactive fields' existing values. Nested `when` blocks can combine
+guards over scalars available to the first solve. Guarded structs, embedded
+guarded transactions, aggregate branch payloads, and branch-specific
+randomization policies such as `[unique]` are outside this subset.
+
+
 Borrowed from Specman e. A discriminator field gates which fields exist in the transaction:
 
 ```
@@ -1225,6 +1235,19 @@ keep all_writes.count_of(.burst == FIXED) <= 8        // bound on FIXED bursts
 
 The constraint solver lowers quantifiers over bounded list types into expanded constraint sets at elaboration. Unbounded lists are not constrainable; the compiler errors with a pointer to the unbounded type.
 
+For bounded-list constraints, `sum(items[1 ..< 3])` sums elements 1 and 2.
+`sum(items[1 ..= 3])` includes element 3 if present. Equal endpoints give
+zero for the half-open sum and the element at that index for the inclusive
+sum if present. Reversed ranges contribute zero. Explicit endpoints support
+nonnegative integer literals and the list's own length as the upper bound.
+Use `sum(items[0 ..< items.len()])` for the full list, including an empty list.
+Bare `sum(items[lo .. hi])` retains its existing half-open behavior. The
+compiler warns at `..` and suggests `..<` to preserve the sum for supported
+bounds. With literal endpoints, the half-open spelling preserves the legacy
+sum over the solver's unrolled slots. Use the list length as the upper bound
+when only active elements should contribute to a half-open sum.
+`--allow-bare-ranges` suppresses this warning.
+
 ---
 
 ## 5. Properties — One Syntax, Three Roles
@@ -1327,8 +1350,7 @@ still apply.
 
 TB-IR supports explicit ranges on its supported scalar and wide coverpoints.
 The legacy v1 emitter supports scalar targets/bounds through 64 bits; wider
-explicit targets or bounds require `--codegen tbir`. Explicit range operators
-in slices, constraints, and general expressions remain outside this feature.
+explicit targets or bounds require `--codegen tbir`. Constraint sums also support explicit endpoints.
 
 The `@(...)` clause defines the semantic sample event for the covergroup.
 Clocked covergroups sample on the named edge:
@@ -1551,7 +1573,7 @@ Compiles to one coroutine per branch with explicit suspend points at each cycle 
 
 - Numeric loops support `for i in lo ..< hi` (upper endpoint excluded) and `for i in lo ..= hi` (upper endpoint included). Thus `0 ..< 5` and `0 ..= 4` both visit five indices. Equal endpoints give zero iterations for `..<` and one for `..=`; reversed endpoints give zero iterations. Explicit ranges use 64-bit counters (signed when either bound requires signed values) and evaluate both bounds once, in left-to-right order, before the loop. Inclusive loops stop at the endpoint without incrementing past it, including after `continue`. Use bounds representable in the selected counter type.
 - Bare `lo .. hi` retains its existing inclusive behavior. CLI compilation warns at the operator; `--allow-bare-ranges` suppresses this warning. Replace `..` with `..=` to make the current endpoint semantics explicit; use `..<` when exclusion is intended. For zero-based count loops prefer `0 ..< N`, which is empty when `N` is zero.
-- Explicit `..<` / `..=` operators are currently supported in numeric `for` headers and bracketed coverage-bin ranges (§6.2), not slices, constraints, or general range expressions.
+- Explicit `..<` / `..=` operators are currently supported in numeric `for` headers, bracketed coverage-bin ranges (§6.2), and bounded-list constraint sums (§4).
 - `repeat <expr> ... end repeat` — fixed iteration count; no induction variable. A count that is a negative compile-time constant is a compile error; a count that is negative at run time runs the body zero times.
 - `while <cond> ... end while` — pre-tested loop; the body re-checks `cond` on each iteration.
 - `loop ... end loop` — infinite; exit via `break` (typically inside an `if`).

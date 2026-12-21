@@ -1,5 +1,4 @@
-//! The compatibility renderer supports direct guarded fields; TB-IR still rejects
-//! subtype declarations. Exercise its generated C++ without enabling that frontend.
+//! Compatibility and TB-IR regressions for guarded transaction fields.
 use std::{fs, process::Command};
 
 #[test]
@@ -57,10 +56,6 @@ test GuardedReuse
     end run
 end test GuardedReuse
 "#).unwrap();
-    assert!(
-        harc::ir::lower::lower_program(&parsed).is_err(),
-        "frontend boundary must remain unchanged"
-    );
     let cpp = harc::codegen::cpp_tb::emit(&parsed).expect("compatibility renderer");
     let init = cpp
         .find("_harc_guarded.push_back(")
@@ -129,4 +124,128 @@ end test GuardedReuse
         String::from_utf8_lossy(&p.stderr)
     );
     fs::remove_dir_all(out).unwrap();
+}
+
+#[test]
+fn tbir_writes_only_active_payloads_using_the_solved_discriminators() {
+    if !Command::new("verilator")
+        .arg("--version")
+        .output()
+        .is_ok_and(|output| output.status.success())
+    {
+        assert!(
+            std::env::var_os("HARC_REQUIRE_VERILATOR").is_none(),
+            "Verilator required"
+        );
+        return;
+    }
+    // Declaring the discriminator last makes host-field-based writeback use
+    // the old mode. Force the mode to flip on each draw and reuse the record
+    // to verify that each inactive payload retains its previous value.
+    let source = r#"
+transaction Packet
+    when op == 0
+        a : uint<8> default 40 with [range(3, 3)]
+        when enabled
+            b : uint<8> default 41
+            keep b == 7
+        end when
+    end when
+    when op == 1
+        values : list<uint<8>>
+        first : uint<8> default 42
+        keep values.len() == 2
+        keep for op in values
+            op == 9
+        end for
+        keep first == values[0]
+    end when
+    !enabled : bool
+    op : uint<2>
+end transaction Packet
+test Guarded
+    let dut : Top
+    run
+        let p : Packet
+        p.op = 1
+        for i in 0 ..< 8
+            p.enabled = i >= 2
+            if i % 2 == 0
+                p.a = 40
+            else
+                p.first = 42
+            end if
+            let mode : uint<2> = (i % 2).trunc<2>()
+            randomize(p) with p.op == mode end randomize
+            assert p.op == mode
+            assert p.a == 3
+            if i == 0
+                assert p.first == 42
+                assert p.values.len() == 0 else fail("inactive list changed")
+            else
+                assert p.first == 9
+                assert p.values.len() == 2 else fail("active list length")
+            end if
+            if i < 2
+                assert p.b == 41 else fail("inactive nested payload changed")
+            else
+                assert p.b == 7
+            end if
+        end for
+        wait 1 cycle
+    end run
+end test Guarded
+"#;
+    let parsed = harc::parser::parse_source(source).unwrap();
+    let program = harc::ir::lower::lower_program(&parsed).unwrap();
+    let cpp = harc::codegen::tbir::emit(&program, &parsed, &Default::default()).unwrap();
+    let discriminator = cpp.find("auto _when_r = _s.check();").unwrap();
+    let foreach = cpp
+        .find("_s.add(z3::ule(_z_values_len, _ctx.bv_val((uint64_t)0,")
+        .unwrap();
+    assert!(
+        discriminator < foreach,
+        "foreach must run after discriminator selection"
+    );
+    let first_element = cpp[foreach..].lines().next().unwrap();
+    assert!(
+        first_element.contains("_z_op") && first_element.contains("_z_values_0"),
+        "{first_element}"
+    );
+    let dir = std::env::temp_dir().join(format!("harc_tbir_guarded_{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("guarded.harc");
+    fs::write(&path, source).unwrap();
+    for (layout, options) in [
+        ("single", &[][..]),
+        (
+            "common",
+            &["--cpp-split", "tests", "--cpp-split-layout", "common"][..],
+        ),
+    ] {
+        let run = Command::new(env!("CARGO_BIN_EXE_harc"))
+            .env("HARC_NO_LEARN", "1")
+            .args([
+                "sim",
+                "--sv",
+                "tests/dut/top_counter.sv",
+                "--top",
+                "Top",
+                "--seed",
+                "7",
+                "--outdir",
+            ])
+            .arg(dir.join(layout))
+            .args(options)
+            .arg(&path)
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&run.stdout);
+        assert!(
+            run.status.success() && out.contains("ALL TESTS PASSED"),
+            "{layout}: {out}\n{}",
+            String::from_utf8_lossy(&run.stderr),
+        );
+    }
+    fs::remove_dir_all(dir).unwrap();
 }

@@ -1264,7 +1264,7 @@ pub enum ExprKind {
     },
     /// `[a..b]` range expression — used in `[range(a,b)]`, `bins`, etc.
     RangeLit {
-        /// Explicit coverage-bin endpoint spelling; None denotes legacy `..`.
+        /// Explicit upper endpoint for coverage bins and constraint sums. None denotes legacy `..`.
         end: Option<RangeEnd>,
         lo: Option<Expr>,
         hi: Option<Expr>,

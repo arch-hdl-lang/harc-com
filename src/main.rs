@@ -20,7 +20,7 @@ static WARN_BARE_RANGES: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
     about = "HARC verification language compiler"
 )]
 struct Cli {
-    /// Suppress warnings about inclusive bare `..` numeric loop ranges.
+    /// Suppress warnings about bare `..` numeric loop and constraint sum ranges.
     #[arg(long, global = true)]
     allow_bare_ranges: bool,
     #[command(subcommand)]
@@ -1479,14 +1479,18 @@ fn parse_file(path: &PathBuf) -> Result<harc::ast::SourceFile> {
 }
 
 fn parse_file_source(path: &PathBuf, src: &str) -> Result<harc::ast::SourceFile> {
-    let (file, warnings) = harc::parser::parse_source_named_with_warnings(path.display().to_string(), src).map_err(|e| {
+    let (file, loops, sums) = harc::parser::parse_source_with_range_diagnostics(path.display().to_string(), src).map_err(|e| {
         Report::new(e).with_source_code(NamedSource::new(path.display().to_string(), src.to_string()))
     })?;
     if WARN_BARE_RANGES.load(AtomicOrdering::Relaxed) {
-        for span in warnings {
+        for (span, sum) in loops.into_iter().map(|s| (s, false)).chain(sums.into_iter().map(|s| (s, true))) {
             let prefix = &src[..span.start as usize];
             let line = prefix.bytes().filter(|b| *b == b'\n').count() + 1;
             let column = prefix.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+            if sum {
+                eprintln!("{}:{line}:{column}: warning[bare-range]: bare `..` in a constraint sum excludes the upper endpoint; for supported bounds, replace `..` with `..<` to preserve the current sum. Suppress with --allow-bare-ranges.", path.display());
+                continue;
+            }
             eprintln!("{}:{line}:{column}: warning[bare-range]: `..` includes the upper bound (changed from half-open in June 2026); replace `..` with `..=` to preserve endpoint inclusion, or use `..<` to exclude the upper bound. Suppress with --allow-bare-ranges.", path.display());
         }
     }

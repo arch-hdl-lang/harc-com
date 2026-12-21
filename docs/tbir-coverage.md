@@ -1202,5 +1202,4 @@ still apply.
 
 TB-IR supports explicit ranges on its supported scalar and wide coverpoints.
 The legacy v1 emitter supports scalar targets/bounds through 64 bits; wider
-explicit targets or bounds require `--codegen tbir`. Explicit range operators
-in slices, constraints, and general expressions remain outside this feature.
+explicit targets or bounds require `--codegen tbir`. Constraint sums also support explicit endpoints.

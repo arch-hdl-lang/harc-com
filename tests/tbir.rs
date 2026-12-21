@@ -18303,26 +18303,11 @@ end impl T"#;
     );
 }
 
-/// `when` subtype blocks stay outside the lowered record shape, and
-/// this arm took three rounds of measurement because each of the first
-/// two looked at exactly one shape.
-///
-/// | shape | v1 |
-/// |---|---|
-/// | `randomize(q)` on the transaction itself | emits the guard and gates the conditional field on it |
-/// | the same subtype nested in another record, outer randomized | reaches it through an unconditional `randomize_Req` — no guard anywhere, and the field is not in the solve |
-/// | in a struct | the field is gone from the emitted struct entirely |
-///
-/// The first round measured a program with no `randomize` at all, so
-/// nothing about the guard was observable; the second measured the
-/// direct path and called the arm an escape hatch. The nested path is
-/// the worst of the three and so is the arm's label.
 #[test]
-fn record_when_subtype_splits_by_where_it_is_randomized_from() {
+fn guarded_transaction_fields_lower_for_direct_randomization() {
     let prog = |decl: &str, kind: &str| {
         format!(
             r#"{decl}
-
 test WhenTest
     let dut : Top
     run
@@ -18335,27 +18320,19 @@ end test WhenTest
         )
     };
     let txn = prog(
-        "transaction Req\n    op : uint<2>\n    when op == 1\n        addr : uint<32>\n    \
-         end when\nend transaction Req",
+        "transaction Req\n    op : uint<2>\n    when op == 1\n        addr : uint<32>\n    end when\nend transaction Req",
         "Req",
     );
-    let msg = assert_not_implemented(
-        &lower_src(&txn).unwrap_err(),
-        lower::V1Status::SilentlyMisLowers,
-    );
-    assert!(msg.contains("`when` subtype"), "names the construct: {msg}");
-    // DIRECTLY randomized, v1 emits the guard and gates the conditional
-    // field on it. This half is why the arm was once called an escape
-    // hatch, and it is real — it is just not the whole arm.
-    let v1 = cpp_tb::emit(&merged_src(&txn)).expect("v1 emits");
-    assert!(
-        v1.contains("if (q.op == 1) {   // active when-subtype field addr"),
-        "v1 emits the subtype guard: {v1}"
-    );
-    assert!(
-        v1.contains("q.addr = _val_addr;"),
-        "…and assigns the conditional field only under it: {v1}"
-    );
+    let lowered = lower_src(&txn).expect("direct guarded transaction lowers");
+    verify::verify_program(&lowered).unwrap();
+    assert!(lowered.records[0].field("addr").is_some());
+    let merged = merged_src(&txn);
+    let cpp = harc::codegen::tbir::emit(&lowered, &merged, &Default::default()).unwrap();
+    assert!(cpp.contains("#include \"harc_z3_rt.h\""), "{cpp}");
+    let pick = cpp.find("auto _when_r = _s.check();").unwrap();
+    let pin = cpp.find("_s.add(_z_op == _when_m.eval(_z_op, true));").unwrap();
+    let write = cpp.find("active when-subtype field addr").unwrap();
+    assert!(pick < pin && pin < write);
     // Reached through an OUTER record, the same subtype loses the guard
     // entirely. `randomize_Req` assigns the conditional field
     // unconditionally and the solver's problem table never mentions it.
@@ -18405,6 +18382,75 @@ end test WhenTest
         structs(&without),
         "the conditional field is gone from v1's struct"
     );
+}
+
+#[test]
+fn guarded_randomize_rejects_discriminators_that_cannot_be_pinned_first() {
+    let test = r#"
+test Staged
+    let dut : Top
+    run
+        let p : Packet
+        randomize(p)
+        wait 1 cycle
+    end run
+end test Staged
+"#;
+    for (body, field) in [
+        (
+            r#"
+    mode : uint<1>
+    when mode == 0
+        selector : uint<1> with [range(1, 1)]
+        when selector == 1
+            value : uint<8>
+            keep value == 3
+        end when
+    end when
+"#,
+            "selector",
+        ),
+        (
+            r#"
+    values : list<uint<8>>
+    value : uint<8>
+    keep values.len() <= 2
+    when values.len() == 1
+        keep value == 3
+    end when
+"#,
+            "values",
+        ),
+    ] {
+        let source = format!("transaction Packet
+{body}end transaction Packet
+{test}");
+        let input = merged_src(&source);
+        let program = lower::lower_program(&input).unwrap();
+        let error = harc::codegen::tbir::emit(&program, &input, &Default::default()).unwrap_err();
+        assert!(error.to_string().contains(&format!("`when` discriminator `{field}`")), "{error}");
+    }
+}
+
+#[test]
+fn guarded_fields_reject_unsupported_randomization_attributes() {
+    let source = r#"
+transaction Packet
+    mode : uint<1>
+    when mode == 0
+        value : uint<8> with [unique within test]
+    end when
+end transaction Packet
+test UnsupportedPolicy
+    let dut : Top
+    run
+        wait 1 cycle
+    end run
+end test UnsupportedPolicy
+"#;
+    let error = lower_src(source).unwrap_err();
+    let msg = assert_not_implemented(&error, lower::V1Status::SilentlyMisLowers);
+    assert!(msg.contains("attribute `[unique]` on guarded field `Packet.value`"), "{msg}");
 }
 
 /// A pure helper may hold a record local while keeping its scalar ABI. v1
