@@ -1,0 +1,62 @@
+const NEEDLE : uint<8> = 7
+
+transaction CapturedInput
+    bias : sint<8> default -128
+end transaction CapturedInput
+
+transaction CaptureResult
+    expected : uint<8>
+    shifted : uint<16>
+    logical : sint<8>
+    wide : uint<128>
+    observed : uint<8>
+    keep expected == NEEDLE
+end transaction CaptureResult
+
+testbench CaptureTb
+    dut : Top
+end testbench CaptureTb
+
+impl RuntimeCaptureTest for CaptureTb
+    run
+        let input : CapturedInput
+        let r : CaptureResult
+        let step : uint<8> = 1
+        let NEEDLE : uint<8> = 99
+        let bias : sint<8> = -2
+        let _harc_sv_capture_values : uint<128> = 128'h80000000000000000000000000000001
+        let huge : uint<128> = 128'h10000000000000000
+        let true_flag : bool = true
+        let tiny : sint<2> = -2
+        while step <= 2
+            let inferred = step + 1
+            let bias : sint<8> = -128
+            wait 1 cycle
+            randomize(r) with
+                r.shifted == (inferred << 8).trunc<16>()
+                r.logical == (bias >> 1)
+                r.wide == _harc_sv_capture_values
+                (r.shifted << huge) == 16'h0000
+                (input.bias >> 1) == r.logical
+                r.observed == (tiny as uint<2>)
+                true_flag
+            end randomize
+            assert r.observed == 2 else fail("signed narrow capture bit pattern")
+            assert r.expected == 7 else fail("keep uses the file-scope constant")
+            assert r.logical == 64 else fail("captured signed logical shift and shadowing")
+            assert r.wide == _harc_sv_capture_values else fail("capture lost high bits")
+            if step == 1
+                assert r.shifted == 512 else fail("first inferred snapshot")
+            else
+                assert r.shifted == 768 else fail("updated inferred snapshot")
+            end if
+            step = step + 1
+        end while
+        let sampled = dut.count_out
+        blocking randomize(r) with
+            r.observed == sampled
+        end randomize
+        assert r.observed == sampled else fail("DUT value captured through local")
+        log(info, "SV_RUNTIME_CAPTURES_PASS")
+    end run
+end impl RuntimeCaptureTest
