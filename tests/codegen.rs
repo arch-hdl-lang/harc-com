@@ -5993,7 +5993,7 @@ end test WhenSubtypeRangeAttrTest"#,
     .unwrap();
     let cpp = cpp_tb::emit(&parsed).expect("emit");
     assert!(
-        cpp.contains("_s.add(!(_z_op == _ctx.bv_val((uint64_t)1, 64)) || z3::uge(_z_wdata, _ctx.bv_val((uint64_t)8, 64)) && z3::ule(_z_wdata, _ctx.bv_val((uint64_t)15, 64)));")
+        cpp.contains("_harc_guarded.push_back(!(_z_op == _ctx.bv_val((uint64_t)1, 64)) || z3::uge(_z_wdata, _ctx.bv_val((uint64_t)8, 64)) && z3::ule(_z_wdata, _ctx.bv_val((uint64_t)15, 64)));")
             && !cpp.contains("_s.add(z3::uge(_z_wdata, _ctx.bv_val((uint64_t)8, 64)) && z3::ule(_z_wdata, _ctx.bv_val((uint64_t)15, 64)));"),
         "when subtype [range] attributes should only constrain the active branch; got:\n{cpp}",
     );
@@ -13284,34 +13284,34 @@ end test StableB"#,
     let expected = vec![
         (
             "stable__suite_api.hpp".to_string(),
-            "9f7102b10fcfc857".to_string(),
+            "2da37c603d87e802".to_string(),
         ),
         (
             "stable__runtime.cpp".to_string(),
-            "f2a1689ba3ddf25c".to_string(),
+            "b9e9777af2cbfaf7".to_string(),
         ),
         (
             "stable__test_StableA.cpp".to_string(),
-            "7c6a762dafc6eaaf".to_string(),
+            "e6da464f4d3b6263".to_string(),
         ),
         (
             "stable__test_StableB.cpp".to_string(),
-            "49e7283b4717c001".to_string(),
+            "a06a5b9a006e48d1".to_string(),
         ),
         (
             "stable__registry.cpp".to_string(),
-            "ee2bb375aedf931c".to_string(),
+            "98304c8de1a24ab4".to_string(),
         ),
     ];
     assert_eq!(actual, expected);
-    assert_eq!(output.interface_abi, "79fd1b52f7dda586");
+    assert_eq!(output.interface_abi, "aa9424e6a64ef057");
     assert_eq!(output.build_profile, "f11cada50936fa42");
     assert_eq!(
         output
             .artifact_plan
             .render_manifest(&output.interface_abi, &output.build_profile)
             .expect("render stable manifest"),
-        "{\"schema_version\":1,\"interface_abi\":\"79fd1b52f7dda586\",\"build_profile\":\"f11cada50936fa42\",\"tests\":[\"StableA\",\"StableB\"],\"artifacts\":[\"stable__suite_api.hpp\",\"stable__runtime.cpp\",\"stable__test_StableA.cpp\",\"stable__test_StableB.cpp\",\"stable__registry.cpp\",\"harc_thread_rt.h\",\"harc_random_rt.h\",\"harc_queue_rt.h\",\"harc_trace_rt.h\",\"harc_log_rt.h\",\"harc_z3_rt.h\"]}\n"
+        "{\"schema_version\":1,\"interface_abi\":\"aa9424e6a64ef057\",\"build_profile\":\"f11cada50936fa42\",\"tests\":[\"StableA\",\"StableB\"],\"artifacts\":[\"stable__suite_api.hpp\",\"stable__runtime.cpp\",\"stable__test_StableA.cpp\",\"stable__test_StableB.cpp\",\"stable__registry.cpp\",\"harc_thread_rt.h\",\"harc_random_rt.h\",\"harc_queue_rt.h\",\"harc_trace_rt.h\",\"harc_log_rt.h\",\"harc_z3_rt.h\"]}\n"
     );
 }
 
@@ -13518,4 +13518,27 @@ fn persistent_solver_keeps_static_base_outside_dynamic_scope() {
     assert!(static_keep < call_scope && call_scope < captured_bound, "{cpp}");
     assert_eq!(cpp[..call_scope].matches("if (_harc_ctx_lease.initializing())").count(), 3);
     assert_eq!(cpp.matches("HarcZ3SolverCall _harc_solver_call(").count(), 1);
+}
+
+#[test]
+fn extended_static_bases_keep_pins_and_guard_application_in_the_call() {
+    let emit = |source: &str| {
+        let parsed = parse_source(source).expect("parse benchmark");
+        let program = harc::ir::lower::lower_program(&parsed).expect("lower");
+        tbir::emit(&program, &parsed, &cpp_tb::EmitOpts::default()).expect("emit")
+    };
+    let lists = emit(include_str!("../benchmarks/extended_static_reuse/lists.harc"));
+    let scope = lists.find("HarcZ3SolverCall _harc_solver_call(").unwrap();
+    let unrolled = lists.find("_s.add(z3::ule(_z_items_len, _ctx.bv_val((uint64_t)0,").unwrap();
+    assert!(unrolled < scope, "bounded foreach clauses must be initialized before the call");
+    let pinned = emit(include_str!("../benchmarks/extended_static_reuse/pinned.harc"));
+    let scope = pinned.find("HarcZ3SolverCall _harc_solver_call(").unwrap();
+    assert!(pinned.find("_s.add(_z_a + _z_b ==").unwrap() < scope);
+    assert!(pinned.find("_s.add(_z_mode == harc_z3_bv_value").unwrap() > scope);
+    let guarded = emit(include_str!("../benchmarks/extended_static_reuse/guarded.harc"));
+    let scope = guarded.find("HarcZ3SolverCall _harc_solver_call(").unwrap();
+    let discriminator = guarded.find("auto _when_r = _s.check();").unwrap();
+    assert!(guarded.find("_harc_guarded.push_back(").unwrap() < scope);
+    assert!(scope < discriminator);
+    assert!(discriminator < guarded.find("_s.add(_harc_ctx_lease.guarded_assertions());").unwrap());
 }

@@ -26,6 +26,20 @@ transaction Packet
     b : uint<8> with [range(0, 15)]
     keep a + b == 15
 end transaction Packet
+transaction Complex
+    !mode : uint<8>
+    value : uint<8> with [range(0, 3)]
+    items : list<uint<8>>
+    first : uint<8>
+    keep items.len() >= 1
+    keep items.len() <= 3
+    keep first == items[0]
+    keep for item in items
+        item <= 3
+    end for
+    keep !(mode == 0) || value == 2
+    keep !(mode == 1) || value == 3
+end transaction Complex
 agent Draws
     hookable draw()
         let p : Packet
@@ -47,6 +61,11 @@ test Stable
             randomize(p)
             log(info, "SAMPLE test a=${p.a} b=${p.b}")
             draws.draw()
+            let c : Complex
+            c.mode = (i % 2).trunc<8>()
+            let n : uint<8> = (i % 3 + 1).trunc<8>()
+            randomize(c) with c.items.len() == n end randomize
+            log(info, "SAMPLE complex mode=${c.mode} value=${c.value} first=${c.first}")
         end for
         wait 1 cycle
     end run
@@ -65,8 +84,43 @@ end test Stable
     ];
     let mut edits = edits.to_vec();
     edits.push(original.replacen("agent Draws", "agent Draws\n    hookable unused()\n        let p : Packet\n        randomize(p)\n    end unused", 1));
+    // Check identities directly: a solver may coincidentally return the same
+    // model for different seeds, masking span-dependent fallback identities.
+    let mut baseline_ids: Option<Vec<std::collections::BTreeSet<String>>> = None;
     let mut baseline = None;
     for (i, text) in edits.iter().enumerate() {
+        // The compatibility emitter does not recover test-body scalar captures.
+        // Use a literal only for this cross-renderer identity assertion.
+        let identity_source = text.replace("c.items.len() == n", "c.items.len() == 3");
+        let parsed = harc::parser::parse_source(&identity_source).unwrap();
+        let program = harc::ir::lower::lower_program(&parsed).unwrap();
+        let outputs = [
+            harc::codegen::cpp_tb::emit(&parsed).unwrap(),
+            harc::codegen::tbir::emit(&program, &parsed, &Default::default()).unwrap(),
+        ];
+        let ids: Vec<std::collections::BTreeSet<String>> = outputs
+            .iter()
+            .map(|cpp| {
+                cpp.lines()
+                    .filter(|line| line.contains("HarcRuntimeCallSite "))
+                    .filter_map(|line| line.split_once(" = ").map(|(_, value)| value.to_string()))
+                    .collect()
+            })
+            .collect();
+        assert!(
+            ids.iter().all(|set| set.len() >= 4),
+            "missing fallback sites"
+        );
+        if let Some(expected) = &baseline_ids {
+            for (renderer, (before, after)) in std::iter::zip(expected, &ids).enumerate() {
+                assert!(
+                    before.is_subset(after),
+                    "edit {i}, renderer {renderer} changed seed IDs"
+                );
+            }
+        } else {
+            baseline_ids = Some(ids);
+        }
         fs::write(&source, text).unwrap();
         let result = Command::new(env!("CARGO_BIN_EXE_harc"))
             .env("HARC_NO_LEARN", "1")
@@ -101,7 +155,7 @@ end test Stable
                     .map(|(_, sample)| sample.to_owned())
             })
             .collect();
-        assert_eq!(draws.len(), 80, "{log}");
+        assert_eq!(draws.len(), 100, "{log}");
         if let Some(expected) = &baseline {
             assert_eq!(&draws, expected, "edit {i} changed draws");
         } else {
