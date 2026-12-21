@@ -13284,34 +13284,34 @@ end test StableB"#,
     let expected = vec![
         (
             "stable__suite_api.hpp".to_string(),
-            "58b82dd6f77af40d".to_string(),
+            "9f7102b10fcfc857".to_string(),
         ),
         (
             "stable__runtime.cpp".to_string(),
-            "9e81c8505370162e".to_string(),
+            "f2a1689ba3ddf25c".to_string(),
         ),
         (
             "stable__test_StableA.cpp".to_string(),
-            "6c3a4cfcc8a81d2b".to_string(),
+            "7c6a762dafc6eaaf".to_string(),
         ),
         (
             "stable__test_StableB.cpp".to_string(),
-            "cb2aa34ec32a1fb1".to_string(),
+            "49e7283b4717c001".to_string(),
         ),
         (
             "stable__registry.cpp".to_string(),
-            "d4b4fad4f1491208".to_string(),
+            "ee2bb375aedf931c".to_string(),
         ),
     ];
     assert_eq!(actual, expected);
-    assert_eq!(output.interface_abi, "15f4ec87586518e2");
+    assert_eq!(output.interface_abi, "79fd1b52f7dda586");
     assert_eq!(output.build_profile, "f11cada50936fa42");
     assert_eq!(
         output
             .artifact_plan
             .render_manifest(&output.interface_abi, &output.build_profile)
             .expect("render stable manifest"),
-        "{\"schema_version\":1,\"interface_abi\":\"15f4ec87586518e2\",\"build_profile\":\"f11cada50936fa42\",\"tests\":[\"StableA\",\"StableB\"],\"artifacts\":[\"stable__suite_api.hpp\",\"stable__runtime.cpp\",\"stable__test_StableA.cpp\",\"stable__test_StableB.cpp\",\"stable__registry.cpp\",\"harc_thread_rt.h\",\"harc_random_rt.h\",\"harc_queue_rt.h\",\"harc_trace_rt.h\",\"harc_log_rt.h\",\"harc_z3_rt.h\"]}\n"
+        "{\"schema_version\":1,\"interface_abi\":\"79fd1b52f7dda586\",\"build_profile\":\"f11cada50936fa42\",\"tests\":[\"StableA\",\"StableB\"],\"artifacts\":[\"stable__suite_api.hpp\",\"stable__runtime.cpp\",\"stable__test_StableA.cpp\",\"stable__test_StableB.cpp\",\"stable__registry.cpp\",\"harc_thread_rt.h\",\"harc_random_rt.h\",\"harc_queue_rt.h\",\"harc_trace_rt.h\",\"harc_log_rt.h\",\"harc_z3_rt.h\"]}\n"
     );
 }
 
