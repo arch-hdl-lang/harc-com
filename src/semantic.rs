@@ -119,6 +119,7 @@ struct Signature {
 type Scope = BTreeMap<String, Ty>;
 #[derive(Default)]
 struct Checker {
+    in_constraint: bool,
     globals: Scope,
     calls: BTreeMap<String, Signature>,
     members: BTreeMap<String, Scope>,
@@ -583,6 +584,12 @@ impl Checker {
             }
         }
     }
+    fn constraint(&mut self, e: &Expr, scope: &Scope) {
+        let previous = std::mem::replace(&mut self.in_constraint, true);
+        self.expr(e, scope);
+        self.in_constraint = previous;
+    }
+
     fn constraints(&mut self, target: &Expr, body: &[Expr], scope: &Scope) {
         let target_ty = self.expr(target, scope);
         let mut local = scope.clone();
@@ -592,7 +599,7 @@ impl Checker {
             }
         }
         for e in body {
-            self.expr(e, &local);
+            self.constraint(e, &local);
         }
     }
     fn record_body(&mut self, items: &[TxnBodyItem], scope: &Scope) {
@@ -605,7 +612,7 @@ impl Checker {
                     }
                 }
                 TxnBodyItem::Keep(k) => {
-                    self.expr(&k.expr, scope);
+                    self.constraint(&k.expr, scope);
                 }
                 TxnBodyItem::When(w) => {
                     self.expr(&w.discriminant, scope);
@@ -1208,6 +1215,27 @@ impl Checker {
                 Ty::Unknown
             }
             ExprKind::Call { callee, args } => {
+                if self.in_constraint && !scope.contains_key("sum")
+                    && matches!(callee.kind.as_ref(), ExprKind::Ident(id) if id.name == "sum")
+                {
+                    if let [CallArg::Expr(arg)] = args.as_slice() {
+                        let list = if let ExprKind::Index { target, index } = arg.kind.as_ref() {
+                            self.expr(index, scope);
+                            if !matches!(index.kind.as_ref(), ExprKind::RangeLit { .. }) {
+                                self.error("E_SUM", "constraint sum requires a list range".into(), index.span, None);
+                            }
+                            target
+                        } else {
+                            arg
+                        };
+                        match self.expr(list, scope) {
+                            Ty::Unknown | Ty::Error => {}
+                            Ty::Named(name) if matches!(name.as_str(), "list" | "List") => {}
+                            _ => self.error("E_SUM", "constraint sum requires a list".into(), list.span, None),
+                        }
+                        return Ty::Unknown;
+                    }
+                }
                 let mut receiver_type = None;
                 if let ExprKind::Field { target, name } = callee.kind.as_ref() {
                     if matches!(name.name.as_str(), "trunc" | "zext" | "sext" | "resize") {

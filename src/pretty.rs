@@ -1550,6 +1550,11 @@ pub fn print_expr(out: &mut String, e: &Expr) {
         }
         ExprKind::Index { target, index } => {
             print_expr(out, target);
+            if matches!(&*index.kind, ExprKind::RangeLit { lo: Some(_), hi: Some(_), .. } | ExprKind::RangeLit { end: Some(_), .. }) {
+                // The range printer includes its own brackets.
+                print_expr(out, index);
+                return;
+            }
             write!(out, "[").ok();
             print_expr(out, index);
             write!(out, "]").ok();
