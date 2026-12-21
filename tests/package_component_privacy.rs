@@ -486,6 +486,16 @@ fn scoped_aspects_are_isolated_in_shared_testbench_runtimes() {
 domain SysDomain
     freq_mhz: 100
 end domain SysDomain
+agent Counter
+    unused : uint<8>
+end agent Counter
+agent Pulse
+    unused : uint<8>
+end agent Pulse
+agent Expected
+    unused : uint<8>
+end agent Expected
+const Expected : uint<8> = 11
 package First
     extend P.Vault
         function change()
@@ -512,32 +522,36 @@ end package Group
 package BenchPkg
     testbench Bench
         dut : Top
-        p : P.Vault
+        Counter : P.Vault
     end testbench Bench
 end package BenchPkg
 impl Alpha for BenchPkg.Bench
     apply Group
     apply First
     run
-        p.change()
-        assert p.read_value() == 11 else fail("alpha")
-        emit p.inbox(13)
+        on Counter.fire post
+            assert Pulse == 7 else fail("hook payload shadow")
+        end on
+        Counter.fire(7)
+        Counter.change()
+        assert Counter.read_value() == Expected else fail("alpha")
+        emit Counter.inbox(13)
         wait 1 cycle
-        assert p.read_value() == 13 else fail("alpha event")
+        assert Counter.read_value() == 13 else fail("alpha event")
         log(info, "ALPHA PASSED")
     end run
 end impl Alpha
 impl Beta for BenchPkg.Bench
     apply Second
     run
-        p.change()
-        assert p.read_value() == 22 else fail("beta")
+        Counter.change()
+        assert Counter.read_value() == 22 else fail("beta")
         log(info, "BETA PASSED")
     end run
 end impl Beta
 impl Plain for BenchPkg.Bench
     run
-        assert p.read_value() == 1 else fail("plain")
+        assert Counter.read_value() == 1 else fail("plain")
         log(info, "PLAIN PASSED")
     end run
 end impl Plain
@@ -548,7 +562,7 @@ end impl Plain
     let u = dir.join("use.harc");
     let types = TYPES.replace(
         "private value : uint<8> default 1",
-        "inbox : event<uint<8>>\n        private value : uint<8> default 1",
+        "inbox : event<uint<8>>\n        private value : uint<8> default 1\n        hookable fire(Pulse: uint<8>)\n        end fire",
     );
     std::fs::write(&t, types).unwrap();
     std::fs::write(&u, source).unwrap();

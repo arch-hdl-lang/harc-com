@@ -1122,6 +1122,87 @@ fn has_packaged_components(items: &[Item], in_package: bool) -> bool {
         _ => in_package && component_name(i).is_some(),
     })
 }
+fn signatures(
+    rw: &mut Rewrite<'_>,
+    items: &[Item],
+    types: &mut HashMap<(String, String), String>,
+    hooks: &mut HashMap<(String, String), Vec<Param>>,
+) {
+    let imports = rw.imports.clone();
+    for item in items {
+        if let Item::Use(u) = item {
+            rw.import(u);
+        }
+    }
+    for item in items {
+        if let Item::Package(p) = item {
+            let old = rw.package.clone();
+            rw.package = if old.is_empty() {
+                p.name.name.clone()
+            } else {
+                format!("{old}.{}", p.name.name)
+            };
+            signatures(rw, &p.items, types, hooks);
+            rw.package = old;
+            continue;
+        }
+        let (owner, groups): (Option<String>, Vec<&[ComponentItem]>) = match item {
+            Item::Agent(c) | Item::Env(c) | Item::Scoreboard(c) | Item::Sequencer(c) => {
+                (Some(rw.declaration_id(&c.name.name)), vec![&c.items])
+            }
+            Item::Transactor(c) => (
+                Some(rw.declaration_id(&c.name.name)),
+                std::iter::once(c.items.as_slice())
+                    .chain(c.when_active.iter().map(Vec::as_slice))
+                    .collect(),
+            ),
+            Item::Extend(e) => {
+                let target = e
+                    .target
+                    .segments
+                    .iter()
+                    .map(|i| i.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(".");
+                (
+                    rw.resolve(&target),
+                    match &e.body {
+                        ExtendBody::Component(xs) => vec![xs],
+                        _ => vec![],
+                    },
+                )
+            }
+            _ => (None, vec![]),
+        };
+        let Some(owner) = owner else {
+            continue;
+        };
+        for member in groups.into_iter().flatten() {
+            match member {
+                ComponentItem::Field(f) => {
+                    if let Some(ty) = rw.named_type(Some(&f.ty)) {
+                        types.insert((owner.clone(), f.name.name.clone()), ty);
+                    }
+                }
+                ComponentItem::Hookable(m) => {
+                    if let Some(ty) = rw.named_type(m.return_ty.as_ref()) {
+                        types.insert((owner.clone(), m.name.name.clone()), ty);
+                    }
+                    let mut params = m.params.clone();
+                    for p in &mut params {
+                        if let Some(ty) = &mut p.ty {
+                            rw.ty(ty);
+                        }
+                    }
+                    hooks.insert((owner.clone(), m.name.name.clone()), params);
+                }
+                _ => {}
+            }
+        }
+    }
+    rw.imports = imports;
+}
+
 /// Resolve package component identities across all input files before any
 /// checker or backend sees them. Calling this again on the result is a no-op.
 pub fn normalize(files: &mut [SourceFile]) -> Result<(), NamespaceError> {
@@ -1136,86 +1217,6 @@ pub fn normalize(files: &mut [SourceFile]) -> Result<(), NamespaceError> {
         for (i, item) in f.items.iter().enumerate() {
             registry.collect(std::slice::from_ref(item), "", f.item_source(i))?;
         }
-    }
-    fn signatures(
-        rw: &mut Rewrite<'_>,
-        items: &[Item],
-        types: &mut HashMap<(String, String), String>,
-        hooks: &mut HashMap<(String, String), Vec<Param>>,
-    ) {
-        let imports = rw.imports.clone();
-        for item in items {
-            if let Item::Use(u) = item {
-                rw.import(u);
-            }
-        }
-        for item in items {
-            if let Item::Package(p) = item {
-                let old = rw.package.clone();
-                rw.package = if old.is_empty() {
-                    p.name.name.clone()
-                } else {
-                    format!("{old}.{}", p.name.name)
-                };
-                signatures(rw, &p.items, types, hooks);
-                rw.package = old;
-                continue;
-            }
-            let (owner, groups): (Option<String>, Vec<&[ComponentItem]>) = match item {
-                Item::Agent(c) | Item::Env(c) | Item::Scoreboard(c) | Item::Sequencer(c) => {
-                    (Some(rw.declaration_id(&c.name.name)), vec![&c.items])
-                }
-                Item::Transactor(c) => (
-                    Some(rw.declaration_id(&c.name.name)),
-                    std::iter::once(c.items.as_slice())
-                        .chain(c.when_active.iter().map(Vec::as_slice))
-                        .collect(),
-                ),
-                Item::Extend(e) => {
-                    let target = e
-                        .target
-                        .segments
-                        .iter()
-                        .map(|i| i.name.as_str())
-                        .collect::<Vec<_>>()
-                        .join(".");
-                    (
-                        rw.resolve(&target),
-                        match &e.body {
-                            ExtendBody::Component(xs) => vec![xs],
-                            _ => vec![],
-                        },
-                    )
-                }
-                _ => (None, vec![]),
-            };
-            let Some(owner) = owner else {
-                continue;
-            };
-            for member in groups.into_iter().flatten() {
-                match member {
-                    ComponentItem::Field(f) => {
-                        if let Some(ty) = rw.named_type(Some(&f.ty)) {
-                            types.insert((owner.clone(), f.name.name.clone()), ty);
-                        }
-                    }
-                    ComponentItem::Hookable(m) => {
-                        if let Some(ty) = rw.named_type(m.return_ty.as_ref()) {
-                            types.insert((owner.clone(), m.name.name.clone()), ty);
-                        }
-                        let mut params = m.params.clone();
-                        for p in &mut params {
-                            if let Some(ty) = &mut p.ty {
-                                rw.ty(ty);
-                            }
-                        }
-                        hooks.insert((owner.clone(), m.name.name.clone()), params);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        rw.imports = imports;
     }
     let mut member_types = HashMap::new();
     let mut hook_params = HashMap::new();
@@ -1587,7 +1588,21 @@ pub fn specialize_component_aspects(file: &mut SourceFile) -> Result<(), Namespa
         .filter(|(i, _)| component_name(i).is_some())
         .map(|(i, s)| (i.clone(), *s))
         .collect::<Vec<_>>();
-    let mut variants: HashMap<Vec<String>, Vec<(Item, SourceId)>> = HashMap::new();
+    let globals_scope: HashMap<String, Option<String>> = file
+        .items
+        .iter()
+        .filter_map(|item| {
+            let name = match item {
+                Item::Const(c) => &c.name,
+                Item::Function(f) => &f.name,
+                Item::Tseq(f) => &f.name,
+                Item::ExternFn(f) => &f.name,
+                _ => return None,
+            };
+            Some((name.name.clone(), None))
+        })
+        .collect();
+    let mut variants: HashMap<Vec<String>, Registry> = HashMap::new();
     let mut additions = Vec::new();
     for (item, source) in file.items.iter_mut().zip(&file.item_sources) {
         let Item::Test(test) = item else {
@@ -1652,25 +1667,7 @@ pub fn specialize_component_aspects(file: &mut SourceFile) -> Result<(), Namespa
                 // The reserved package prefix cannot be written in source.
                 // A colon cannot occur in a qualified source component path.
                 let variant = encode(&format!("$aspect:{index}:{name}"));
-                registry.names.insert(name.clone(), variant.clone());
-                let members = match original {
-                    Item::Agent(c) | Item::Env(c) | Item::Scoreboard(c) | Item::Sequencer(c) => {
-                        &c.items
-                    }
-                    Item::Transactor(c) => &c.items,
-                    _ => unreachable!(),
-                };
-                registry.members.insert(
-                    variant,
-                    members
-                        .iter()
-                        .filter_map(|m| match m {
-                            ComponentItem::Field(f) => Some(f.name.name.clone()),
-                            ComponentItem::Hookable(f) => Some(f.name.name.clone()),
-                            _ => None,
-                        })
-                        .collect(),
-                );
+                registry.names.insert(name, variant);
             }
             let mut generated = Vec::new();
             for (original, src) in &originals {
@@ -1716,17 +1713,51 @@ pub fn specialize_component_aspects(file: &mut SourceFile) -> Result<(), Namespa
                         })
                         .collect(),
                 );
+                if let Item::Transactor(t) = &cloned {
+                    registry.members.entry(t.name.name.clone()).or_default().extend(
+                        t.when_active.iter().flatten().filter_map(|m| match m {
+                            ComponentItem::Field(f) => Some(f.name.name.clone()),
+                            ComponentItem::Hookable(f) => Some(f.name.name.clone()),
+                            _ => None,
+                        }),
+                    );
+                }
+                generated.push((cloned, *src));
+            }
+            // Register all variant signatures before rewriting any bodies so
+            // implicit handler payloads resolve regardless of declaration order.
+            let mut member_types = HashMap::new();
+            let mut hook_params = HashMap::new();
+            for (item, source) in &generated {
                 let mut rw = Rewrite {
                     registry: &registry,
                     package: String::new(),
-                    scopes: vec![HashMap::new()],
+                    scopes: vec![globals_scope.clone()],
+                    imports: HashMap::new(),
+                    source: *source,
+                    error: None,
+                };
+                signatures(
+                    &mut rw,
+                    std::slice::from_ref(item),
+                    &mut member_types,
+                    &mut hook_params,
+                );
+            }
+            registry.member_types = member_types;
+            registry.hook_params = hook_params;
+            for (cloned, src) in &mut generated {
+                let mut rw = Rewrite {
+                    registry: &registry,
+                    package: String::new(),
+                    scopes: vec![globals_scope.clone()],
                     imports: HashMap::new(),
                     source: *src,
                     error: None,
                 };
-                // Rewrite the body using the original owner identity.
-                rw.members_scope(&registry.names[&old]);
-                match &mut cloned {
+                // Resolve body names against the fully indexed variant owner.
+                rw.members_scope(&component_name(cloned).unwrap().name);
+                match cloned {
                     Item::Agent(c) | Item::Env(c) | Item::Scoreboard(c) | Item::Sequencer(c) => {
                         rw.params(&mut c.params);
                         if let Some(t) = &mut c.bound_to {
@@ -1749,24 +1780,15 @@ pub fn specialize_component_aspects(file: &mut SourceFile) -> Result<(), Namespa
                 if let Some(e) = rw.error {
                     return Err(e);
                 }
-                generated.push((cloned, *src));
             }
-            variants.insert(key.clone(), generated);
-            additions.extend(variants[&key].clone());
+            additions.extend(generated);
+            variants.insert(key.clone(), registry);
         }
-        // Rebuild the same mapping for rewriting the test's type references.
-        let generated = &variants[&key];
-        let mut registry = Registry::default();
-        for ((original, _), (variant, _)) in originals.iter().zip(generated) {
-            registry.names.insert(
-                component_name(original).unwrap().name.clone(),
-                component_name(variant).unwrap().name.clone(),
-            );
-        }
+        let registry = &variants[&key];
         let mut rw = Rewrite {
-            registry: &registry,
+            registry,
             package: String::new(),
-            scopes: vec![HashMap::new()],
+            scopes: vec![globals_scope.clone()],
             imports: HashMap::new(),
             source: *source,
             error: None,
@@ -1775,7 +1797,13 @@ pub fn specialize_component_aspects(file: &mut SourceFile) -> Result<(), Namespa
             if let Some(id) = registry.names.get(&tb.name) {
                 tb.name = id.clone();
             }
+            rw.members_scope(&tb.name);
+            rw.scopes
+                .last_mut()
+                .unwrap()
+                .insert("_tb".into(), Some(tb.name.clone()));
         }
+        rw.scope();
         rw.params(&mut test.params);
         rw.test_items(&mut test.items);
         if let Some(e) = rw.error {
