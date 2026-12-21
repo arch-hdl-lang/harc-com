@@ -2796,7 +2796,7 @@ fn collect_called_method_names(block: &Block, out: &mut std::collections::HashSe
                 visit_expr(then_branch, out);
                 visit_expr(else_branch, out);
             }
-            ExprKind::RangeLit { lo, hi } => {
+            ExprKind::RangeLit { lo, hi, .. } => {
                 if let Some(e) = lo {
                     visit_expr(e, out);
                 }
@@ -4526,7 +4526,7 @@ fn collect_randomize_target_field_refs(
             collect_randomize_target_field_refs(then_branch, field_info, target_root, out);
             collect_randomize_target_field_refs(else_branch, field_info, target_root, out);
         }
-        ExprKind::RangeLit { lo, hi } => {
+        ExprKind::RangeLit { lo, hi, .. } => {
             if let Some(lo) = lo {
                 collect_randomize_target_field_refs(lo, field_info, target_root, out);
             }
@@ -6423,7 +6423,8 @@ fn substitute_idents(expr: &Expr, subst: &std::collections::HashMap<String, Expr
         ExprKind::SetLit(items) => {
             ExprKind::SetLit(items.iter().map(|x| substitute_idents(x, subst)).collect())
         }
-        ExprKind::RangeLit { lo, hi } => ExprKind::RangeLit {
+        ExprKind::RangeLit { lo, hi, end } => ExprKind::RangeLit {
+            end: *end,
             lo: lo.as_ref().map(|x| substitute_idents(x, subst)),
             hi: hi.as_ref().map(|x| substitute_idents(x, subst)),
         },

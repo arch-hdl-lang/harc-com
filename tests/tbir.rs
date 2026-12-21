@@ -253,7 +253,7 @@ fn bin_repr(v: &ir::CovBinValue) -> (&'static str, Option<u64>, Option<u64>) {
     }
     match v {
         ir::CovBinValue::Eq(x) => ("eq", bound(x), None),
-        ir::CovBinValue::Range { lo, hi } => (
+        ir::CovBinValue::Range { lo, hi, .. } => (
             "range",
             lo.as_ref().and_then(bound),
             hi.as_ref().and_then(bound),
@@ -22074,7 +22074,7 @@ fn covergroup_runtime_range_bounds_lower_and_emit() {
     let sel_lo = &cp_count.bins[0];
     assert_eq!(sel_lo.name, "sel_lo");
     match &sel_lo.values[0] {
-        ir::CovBinValue::Range { lo, hi } => {
+        ir::CovBinValue::Range { lo, hi, .. } => {
             assert!(
                 matches!(lo, Some(ir::CovBinBound::Runtime(ir::Expr::Port(_)))),
                 "sel_lo low bound must be a runtime port read, got {lo:?}"
@@ -22091,7 +22091,7 @@ fn covergroup_runtime_range_bounds_lower_and_emit() {
     let sel_expr = &cp_count.bins[1];
     assert_eq!(sel_expr.name, "sel_expr");
     match &sel_expr.values[0] {
-        ir::CovBinValue::Range { lo, hi } => {
+        ir::CovBinValue::Range { lo, hi, .. } => {
             assert!(
                 matches!(lo, Some(ir::CovBinBound::Runtime(ir::Expr::Binary(..)))),
                 "sel_expr low bound must be a runtime binary expr, got {lo:?}"
@@ -22154,7 +22154,11 @@ end impl T
     );
     assert!(!cpp.contains("18446744073709551615 && _v <= 1"), "{cpp}");
     match &prog.covgroups[0].points[0].bins[0].values[0] {
-        ir::CovBinValue::Range { lo: Some(ir::CovBinBound::ConstSigned(-1)), hi: Some(ir::CovBinBound::Const(1)) } => {}
+        ir::CovBinValue::Range {
+            lo: Some(ir::CovBinBound::ConstSigned(-1)),
+            hi: Some(ir::CovBinBound::Const(1)),
+            ..
+        } => {}
         other => panic!("cross-zero bound lost signedness: {other:?}"),
     }
 }
@@ -22324,7 +22328,7 @@ end impl CovTest
     let prog = lower_src(src).expect("runtime range bound now lowers");
     verify::verify_program(&prog).expect("verifies");
     match &prog.covgroups[0].points[0].bins[0].values[0] {
-        ir::CovBinValue::Range { lo, hi } => {
+        ir::CovBinValue::Range { lo, hi, .. } => {
             match lo {
                 Some(ir::CovBinBound::Runtime(ir::Expr::Port(p))) => {
                     assert_eq!(p.port_path, vec!["lo".to_string()]);

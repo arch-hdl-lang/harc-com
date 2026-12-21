@@ -86,7 +86,7 @@ pub(crate) fn solver_static_expr(
             else_branch,
         } => recur(cond) && recur(then_branch) && recur(else_branch),
         ExprKind::Membership { expr, set } => recur(expr) && recur(set),
-        ExprKind::RangeLit { lo, hi } => {
+        ExprKind::RangeLit { lo, hi, .. } => {
             lo.as_ref().is_none_or(recur) && hi.as_ref().is_none_or(recur)
         }
         ExprKind::SetLit(items) => items.iter().all(recur),

@@ -461,7 +461,7 @@ impl Walk<'_> {
                     self.expr(&mut f.value);
                 }
             }
-            ExprKind::RangeLit { lo, hi } => {
+            ExprKind::RangeLit { lo, hi, .. } => {
                 for bound in [lo, hi].into_iter().flatten() {
                     self.expr(bound);
                 }

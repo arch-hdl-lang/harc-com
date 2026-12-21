@@ -412,7 +412,8 @@ pub(crate) fn prefix_record_keep_expr(
                 .map(|e| prefix_record_keep_expr(e, prefix, field_names))
                 .collect(),
         ),
-        ExprKind::RangeLit { lo, hi } => ExprKind::RangeLit {
+        ExprKind::RangeLit { lo, hi, end } => ExprKind::RangeLit {
+            end: *end,
             lo: lo
                 .as_ref()
                 .map(|e| prefix_record_keep_expr(e, prefix, field_names)),

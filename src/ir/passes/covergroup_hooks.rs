@@ -243,7 +243,7 @@ fn bin_bounds(v: &crate::ir::CovBinValue) -> Vec<&Expr> {
     }
     match v {
         CovBinValue::Eq(b) => runtime(b).into_iter().collect(),
-        CovBinValue::Range { lo, hi } => lo
+        CovBinValue::Range { lo, hi, .. } => lo
             .as_ref()
             .and_then(runtime)
             .into_iter()

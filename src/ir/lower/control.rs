@@ -122,6 +122,7 @@ impl FuncBuilder<'_> {
         let ExprKind::RangeLit {
             lo: Some(lo),
             hi: Some(hi),
+            ..
         } = &*f.iter.kind
         else {
             // v1 emits a C++ range-for over whatever the sequence

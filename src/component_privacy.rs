@@ -634,7 +634,7 @@ impl Walk<'_> {
                 }
                 self.scopes.pop();
             }
-            ExprKind::RangeLit { lo, hi } => {
+            ExprKind::RangeLit { lo, hi, .. } => {
                 if let Some(x) = lo {
                     self.expr(x);
                 }
