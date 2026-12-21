@@ -28,7 +28,12 @@ transaction Packet
 end transaction Packet
 transaction Complex
     !mode : uint<8>
-    value : uint<8> with [range(0, 3)]
+    when mode == 0
+        left : uint<8> default 12 with [range(2, 2)]
+    end when
+    when mode == 1
+        right : uint<8> default 13 with [range(3, 3)]
+    end when
     items : list<uint<8>>
     first : uint<8>
     keep items.len() >= 1
@@ -37,8 +42,6 @@ transaction Complex
     keep for item in items
         item <= 3
     end for
-    keep !(mode == 0) || value == 2
-    keep !(mode == 1) || value == 3
 end transaction Complex
 agent Draws
     hookable draw()
@@ -65,7 +68,8 @@ test Stable
             c.mode = (i % 2).trunc<8>()
             let n : uint<8> = (i % 3 + 1).trunc<8>()
             randomize(c) with c.items.len() == n end randomize
-            log(info, "SAMPLE complex mode=${c.mode} value=${c.value} first=${c.first}")
+            assert (c.mode == 0 && c.left == 2 && c.right == 13) || (c.mode == 1 && c.left == 12 && c.right == 3)
+            log(info, "SAMPLE complex mode=${c.mode} left=${c.left} right=${c.right} first=${c.first}")
         end for
         wait 1 cycle
     end run

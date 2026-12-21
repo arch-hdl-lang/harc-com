@@ -861,6 +861,16 @@ There is no class hierarchy. Reuse and parameterization are via composition, ARC
 
 #### `when` subtypes for conditional fields
 
+**TB-IR support.** Directly randomized transactions support guarded scalar and
+bounded scalar-list fields, scalar range attributes, and branch-local keeps
+(including foreach). The solver selects scalar discriminators before it applies
+branch-local constraints. It writes active fields using the solved discriminators
+and retains inactive fields' existing values. Nested `when` blocks can combine
+guards over scalars available to the first solve. Guarded structs, embedded
+guarded transactions, aggregate branch payloads, and branch-specific
+randomization policies such as `[unique]` are outside this subset.
+
+
 Borrowed from Specman e. A discriminator field gates which fields exist in the transaction:
 
 ```

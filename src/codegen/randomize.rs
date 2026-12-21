@@ -321,7 +321,7 @@ fn txn_body_has_solver_policy(
 ) -> bool {
     items.iter().any(|item| match item {
         TxnBodyItem::Field(f) => txn_field_has_solver_policy(f, enum_names),
-        TxnBodyItem::When(w) => txn_body_has_solver_policy(&w.items, enum_names),
+        TxnBodyItem::When(_) => true,
         TxnBodyItem::Keep(_) => false,
     })
 }
