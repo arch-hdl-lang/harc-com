@@ -865,8 +865,10 @@ There is no class hierarchy. Reuse and parameterization are via composition, ARC
 bounded scalar-list fields, scalar range attributes, and branch-local keeps
 (including foreach). The solver selects scalar discriminators before it applies
 branch-local constraints. It writes active fields using the solved discriminators
-and retains inactive fields' existing values. Nested `when` blocks can combine
-guards over scalars available to the first solve. Guarded structs, embedded
+and retains inactive fields' existing values. Nested `when` blocks can use scalar
+discriminators declared in an enclosing branch. TB-IR applies the constraints
+of the active parent path before pinning a dependent discriminator at its first
+use. Cyclic or out-of-branch dependencies are rejected. Guarded structs, embedded
 guarded transactions, aggregate branch payloads, and branch-specific
 randomization policies such as `[unique]` are outside this subset.
 

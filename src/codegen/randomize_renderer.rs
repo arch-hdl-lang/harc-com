@@ -195,13 +195,19 @@ fn txn_field_info_from_field_path(
     }
 }
 
+struct NestedWhen {
+    parent: Expr,
+    predicate: Expr,
+}
+
 fn flatten_txn_body_field_infos(
     items: &[TxnBodyItem],
     record_fields: &std::collections::HashMap<String, Vec<Field>>,
     enums: &std::collections::HashMap<String, usize>,
     enum_domains: &std::collections::HashMap<String, Vec<String>>,
-) -> Vec<TxnFieldInfo> {
+) -> (Vec<TxnFieldInfo>, Vec<NestedWhen>) {
     let mut out = Vec::new();
+    let mut nested = Vec::new();
     flatten_txn_body_field_infos_inner(
         items,
         Vec::new(),
@@ -210,8 +216,9 @@ fn flatten_txn_body_field_infos(
         enums,
         enum_domains,
         &mut out,
+        &mut nested,
     );
-    out
+    (out, nested)
 }
 
 fn flatten_txn_body_field_infos_inner(
@@ -222,24 +229,29 @@ fn flatten_txn_body_field_infos_inner(
     enums: &std::collections::HashMap<String, usize>,
     enum_domains: &std::collections::HashMap<String, Vec<String>>,
     out: &mut Vec<TxnFieldInfo>,
-) {
+    nested: &mut Vec<NestedWhen>,
+) -> bool {
+    let mut contains_payload_or_keep = false;
     for item in items {
         match item {
-            TxnBodyItem::Field(f) => flatten_record_field_info_one(
-                f,
-                prefix.clone(),
-                when_guard.clone(),
-                record_fields,
-                enums,
-                enum_domains,
-                out,
-            ),
+            TxnBodyItem::Field(f) => {
+                flatten_record_field_info_one(
+                    f,
+                    prefix.clone(),
+                    when_guard.clone(),
+                    record_fields,
+                    enums,
+                    enum_domains,
+                    out,
+                );
+                contains_payload_or_keep = true;
+            }
             TxnBodyItem::When(w) => {
                 let next_guard = match &when_guard {
                     Some(g) => and_join(&[g.clone(), w.discriminant.clone()], w.span),
                     None => w.discriminant.clone(),
                 };
-                flatten_txn_body_field_infos_inner(
+                if flatten_txn_body_field_infos_inner(
                     &w.items,
                     prefix.clone(),
                     Some(next_guard),
@@ -247,11 +259,21 @@ fn flatten_txn_body_field_infos_inner(
                     enums,
                     enum_domains,
                     out,
-                );
+                    nested,
+                ) {
+                    if let Some(parent) = &when_guard {
+                        nested.push(NestedWhen {
+                            parent: parent.clone(),
+                            predicate: w.discriminant.clone(),
+                        });
+                    }
+                    contains_payload_or_keep = true;
+                }
             }
-            TxnBodyItem::Keep(_) => {}
+            TxnBodyItem::Keep(_) => contains_payload_or_keep = true,
         }
     }
+    contains_payload_or_keep
 }
 
 fn flatten_record_field_infos(
@@ -1691,11 +1713,193 @@ fn visit_branch_guards<'a>(expr: &'a Expr, visit: &mut impl FnMut(&'a Expr)) {
     }
 }
 
+struct GuardedRange<'a> {
+    field: &'a TxnFieldInfo,
+    lo: &'a Expr,
+    hi: &'a Expr,
+    cached: bool,
+}
+
+struct StageDiscriminator<'a> {
+    field: &'a TxnFieldInfo,
+    active_parents: Vec<Expr>,
+}
+
+#[derive(Default)]
+struct GuardedSolveStage<'a> {
+    discriminators: Vec<StageDiscriminator<'a>>,
+    keeps: Vec<(&'a Expr, bool)>,
+    ranges: Vec<GuardedRange<'a>>,
+}
+
+impl GuardedSolveStage<'_> {
+    fn cached_count(&self) -> usize {
+        self.keeps.iter().filter(|(_, cached)| *cached).count()
+            + self.ranges.iter().filter(|range| range.cached).count()
+    }
+}
+
+// The transaction walker builds nested guards as left-associated conjunctions.
+// Match the original address in the source as well as the expression so a
+// lookalike guard from another branch cannot grant access to its discriminator.
+fn has_enclosing_guard(guard: &Expr, enclosing: &Expr) -> bool {
+    let mut prefix = guard;
+    while let ExprKind::Binary {
+        op: BinaryOp::AndAnd,
+        lhs,
+        ..
+    } = &*prefix.kind
+    {
+        if lhs.span == enclosing.span && expr_source_str(lhs) == expr_source_str(enclosing) {
+            return true;
+        }
+        prefix = lhs;
+    }
+    false
+}
+
+fn guarded_solve_stages<'a>(
+    fields: &'a [TxnFieldInfo],
+    field_info: &std::collections::HashMap<String, TxnFieldInfo>,
+    target_root: Option<&str>,
+    keeps: Vec<(&'a Expr, bool)>,
+    ranges: Vec<GuardedRange<'a>>,
+    nested_when: Option<&[NestedWhen]>,
+) -> Result<Vec<GuardedSolveStage<'a>>, String> {
+    use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+    let refs = |guard: &Expr| {
+        let mut names = HashSet::new();
+        collect_randomize_target_field_refs(guard, field_info, target_root, &mut names);
+        names
+    };
+    let mut guards: Vec<&Expr> = fields
+        .iter()
+        .filter_map(|f| f.when_guard.as_ref())
+        .collect();
+    for (keep, _) in &keeps {
+        visit_branch_guards(keep, &mut |guard| guards.push(guard));
+    }
+
+    let mut names = BTreeSet::new();
+    for guard in guards {
+        for name in refs(guard).into_iter().collect::<BTreeSet<_>>() {
+            let field = &field_info[&name];
+            if field.list.is_some() || field.width == 0 {
+                if nested_when.is_some() {
+                    return Err(format!("`when` discriminator `{name}` must be a scalar"));
+                }
+                continue;
+            }
+            if let Some(enclosing) = &field.when_guard {
+                if !field.non_random && !has_enclosing_guard(guard, enclosing) {
+                    return Err(format!(
+                        "`when` discriminator `{name}` must be declared in an enclosing branch"
+                    ));
+                }
+            }
+            names.insert(name);
+        }
+    }
+
+    // A discriminator can be declared above the branch that first tests it.
+    // Wait for those actual parent branches, including their keeps, even if
+    // their discriminators were declared alongside this one.
+    let mut parents = BTreeMap::<String, Vec<&Expr>>::new();
+    for nested in nested_when.unwrap_or_default() {
+        let preceding = refs(&nested.parent);
+        for name in refs(&nested.predicate).difference(&preceding) {
+            if names.contains(name)
+                && field_info[name].when_guard.is_some()
+                && !field_info[name].non_random
+            {
+                parents
+                    .entry(name.clone())
+                    .or_default()
+                    .push(&nested.parent);
+            }
+        }
+    }
+    let dependencies: BTreeMap<_, _> = parents
+        .iter()
+        .map(|(name, branches)| {
+            let deps: BTreeSet<_> = branches.iter().flat_map(|guard| refs(guard)).collect();
+            (name.clone(), deps)
+        })
+        .collect();
+    let mut levels = BTreeMap::new();
+    while !names.is_empty() {
+        let mut ready = Vec::new();
+        for name in &names {
+            let field = &field_info[name];
+            let level = if field.when_guard.is_some() && !field.non_random {
+                let deps = dependencies.get(name).ok_or_else(|| {
+                    format!("`when` discriminator `{name}` needs an enclosing branch")
+                })?;
+                // A constant parent still has stage-zero assertions.
+                deps.iter()
+                    .try_fold(1, |level, dep| levels.get(dep).map(|&n| level.max(n + 1)))
+            } else {
+                Some(0)
+            };
+            if let Some(level) = level {
+                ready.push((name.clone(), level));
+            }
+        }
+        if ready.is_empty() {
+            return Err("cyclic `when` discriminator dependencies".into());
+        }
+        for (name, level) in ready {
+            names.remove(&name);
+            levels.insert(name, level);
+        }
+    }
+
+    let guard_level = |guard: &Expr| {
+        refs(guard)
+            .iter()
+            .filter_map(|name| levels.get(name))
+            .copied()
+            .max()
+            .unwrap_or(0)
+    };
+    let mut stages: Vec<_> = (0..=levels.values().copied().max().unwrap_or(0))
+        .map(|_| GuardedSolveStage::default())
+        .collect();
+    // The BTreeMap keeps discriminator pin order stable within each level.
+    for (name, &level) in &levels {
+        let field = fields
+            .iter()
+            .find(|f| &f.name == name)
+            .expect("discriminator field");
+        let active_parents = parents
+            .remove(name)
+            .unwrap_or_default()
+            .into_iter()
+            .cloned()
+            .collect();
+        stages[level].discriminators.push(StageDiscriminator {
+            field,
+            active_parents,
+        });
+    }
+    for (keep, cached) in keeps {
+        let mut level = 0;
+        visit_branch_guards(keep, &mut |guard| level = level.max(guard_level(guard)));
+        stages[level].keeps.push((keep, cached));
+    }
+    for range in ranges {
+        let level = guard_level(range.field.when_guard.as_ref().expect("guarded range"));
+        stages[level].ranges.push(range);
+    }
+    Ok(stages)
+}
+
 pub(crate) struct TbirRandomizeEmitter {
     out: String,
     errors: Vec<String>,
     txn_fields: std::collections::HashMap<String, Vec<TxnFieldInfo>>,
-    guarded_transactions: std::collections::HashSet<String>,
+    guarded_transactions: std::collections::HashMap<String, Vec<NestedWhen>>,
     runtime_randomize_problem_ids: std::collections::HashMap<SourceSite, u64>,
     source_identities: std::collections::HashMap<SourceId, StableSourceIdentity>,
     randomize_site_owners: std::collections::HashMap<SourceSite, (String, u64)>,
@@ -1834,22 +2038,24 @@ fn build_randomize_emitter(file: &SourceFile, _opts: &EmitOpts) -> TbirRandomize
     }
     let mut txn_fields: std::collections::HashMap<String, Vec<TxnFieldInfo>> =
         std::collections::HashMap::new();
-    let mut guarded_transactions = std::collections::HashSet::new();
+    let mut guarded_transactions = std::collections::HashMap::new();
     for item in &file.items {
         match item {
             Item::Transaction(record) => {
-                if record.body.iter().any(|item| matches!(item, TxnBodyItem::When(_))) {
-                    guarded_transactions.insert(record.name.name.clone());
-                }
-                txn_fields.insert(
-                    record.name.name.clone(),
-                    flatten_txn_body_field_infos(
-                        &record.body,
-                        &record_fields,
-                        &enums,
-                        &enum_domains,
-                    ),
+                let (fields, nested) = flatten_txn_body_field_infos(
+                    &record.body,
+                    &record_fields,
+                    &enums,
+                    &enum_domains,
                 );
+                if record
+                    .body
+                    .iter()
+                    .any(|item| matches!(item, TxnBodyItem::When(_)))
+                {
+                    guarded_transactions.insert(record.name.name.clone(), nested);
+                }
+                txn_fields.insert(record.name.name.clone(), fields);
             }
             Item::Struct(record) => {
                 txn_fields.insert(
@@ -3404,6 +3610,38 @@ impl TbirRandomizeEmitter {
         Expr::new(new_kind, span)
     }
 
+    fn emit_guarded_range(
+        &mut self,
+        range: &GuardedRange<'_>,
+        field_info: &std::collections::HashMap<String, TxnFieldInfo>,
+        solver_width: u32,
+        target_root: Option<&str>,
+        blocking: bool,
+        list_unroll_bounds: &std::collections::HashMap<String, usize>,
+    ) {
+        let guard = range.field.when_guard.as_ref().expect("guarded range");
+        write!(self.out, "!(").ok();
+        self.emit_constraint_bool_expr_w(
+            guard,
+            field_info,
+            solver_width,
+            target_root,
+            blocking,
+            list_unroll_bounds,
+        );
+        write!(self.out, ") || ").ok();
+        self.emit_solver_range_constraint_expr(
+            range.field,
+            range.lo,
+            range.hi,
+            field_info,
+            target_root,
+            blocking,
+            solver_width,
+            list_unroll_bounds,
+        );
+    }
+
     /// Emit an inline Z3 solver block for `randomize(t) with { ... }`.
     /// Each call builds a fresh Z3 context, declares one bitvector variable
     /// per field at its declared width, translates the constraint
@@ -3986,7 +4224,12 @@ impl TbirRandomizeEmitter {
             }
             if let Some((lo, hi)) = field_attr_range(f) {
                 if f.when_guard.is_some() {
-                    guarded_field_ranges.push((f, lo, hi));
+                    guarded_field_ranges.push(GuardedRange {
+                        field: f,
+                        lo,
+                        hi,
+                        cached: static_guarded_ranges.contains(&f.name),
+                    });
                 } else {
                     self.emit_solver_range_constraint(
                         f,
@@ -4053,14 +4296,31 @@ impl TbirRandomizeEmitter {
             self.pad(depth + 1);
             writeln!(self.out, "}}").ok();
         }
-        let has_cached_guards = !static_guarded_ranges.is_empty()
-            || guarded_branch_constraints.iter().any(|c| {
-                hard_constraints
+        let guarded_keeps = guarded_branch_constraints
+            .into_iter()
+            .map(|keep| {
+                let cached = hard_constraints
                     .iter()
                     .zip(&static_hard)
-                    .any(|(candidate, yes)| std::ptr::eq(*candidate, *c) && *yes)
-            });
-        if has_cached_guards {
+                    .any(|(candidate, yes)| std::ptr::eq(*candidate, keep) && *yes);
+                (keep, cached)
+            })
+            .collect();
+        let guarded_stages = match guarded_solve_stages(
+            &fields,
+            &field_info,
+            target_root,
+            guarded_keeps,
+            guarded_field_ranges,
+            self.guarded_transactions.get(ty).map(Vec::as_slice),
+        ) {
+            Ok(stages) => stages,
+            Err(error) => {
+                self.errors.push(format!("randomize({ty}): {error}"));
+                return;
+            }
+        };
+        if guarded_stages.iter().any(|stage| stage.cached_count() != 0) {
             self.pad(depth + 1);
             writeln!(self.out, "if (_harc_ctx_lease.initializing()) {{").ok();
             self.pad(depth + 1);
@@ -4069,53 +4329,36 @@ impl TbirRandomizeEmitter {
                 "auto& _harc_guarded = _harc_ctx_lease.guarded_assertions();"
             )
             .ok();
-            for c in &guarded_branch_constraints {
-                if !hard_constraints
-                    .iter()
-                    .zip(&static_hard)
-                    .any(|(candidate, yes)| std::ptr::eq(*candidate, *c) && *yes)
-                {
-                    continue;
+            for stage in &guarded_stages {
+                for &(keep, cached) in &stage.keeps {
+                    if !cached {
+                        continue;
+                    }
+                    self.pad(depth + 1);
+                    write!(self.out, "_harc_guarded.push_back(").ok();
+                    self.emit_constraint_expr_with_list_bounds(
+                        keep,
+                        &field_info,
+                        solver_width,
+                        target_root,
+                        blocking,
+                        &list_unroll_bounds,
+                    );
+                    writeln!(self.out, ");").ok();
                 }
-                self.pad(depth + 1);
-                write!(self.out, "_harc_guarded.push_back(").ok();
-                self.emit_constraint_expr_with_list_bounds(
-                    c,
-                    &field_info,
-                    solver_width,
-                    target_root,
-                    blocking,
-                    &list_unroll_bounds,
-                );
-                writeln!(self.out, ");").ok();
-            }
-            for (f, lo, hi) in &guarded_field_ranges {
-                if !static_guarded_ranges.contains(&f.name) {
-                    continue;
+                for range in stage.ranges.iter().filter(|range| range.cached) {
+                    self.pad(depth + 1);
+                    write!(self.out, "_harc_guarded.push_back(").ok();
+                    self.emit_guarded_range(
+                        range,
+                        &field_info,
+                        solver_width,
+                        target_root,
+                        blocking,
+                        &list_unroll_bounds,
+                    );
+                    writeln!(self.out, ");").ok();
                 }
-                let guard = f.when_guard.as_ref().unwrap();
-                self.pad(depth + 1);
-                write!(self.out, "_harc_guarded.push_back(!(").ok();
-                self.emit_constraint_bool_expr_w(
-                    guard,
-                    &field_info,
-                    solver_width,
-                    target_root,
-                    blocking,
-                    &list_unroll_bounds,
-                );
-                write!(self.out, ") || ").ok();
-                self.emit_solver_range_constraint_expr(
-                    f,
-                    lo,
-                    hi,
-                    &field_info,
-                    target_root,
-                    blocking,
-                    solver_width,
-                    &list_unroll_bounds,
-                );
-                writeln!(self.out, ");").ok();
             }
             self.pad(depth + 1);
             writeln!(self.out, "}}").ok();
@@ -4157,82 +4400,76 @@ impl TbirRandomizeEmitter {
             );
             writeln!(self.out, ");").ok();
         }
-        if !guarded_branch_constraints.is_empty() || fields.iter().any(|f| f.when_guard.is_some()) {
-            let mut discriminator_fields = std::collections::HashSet::new();
-            for c in &guarded_branch_constraints {
-                visit_branch_guards(c, &mut |guard| {
-                    collect_randomize_target_field_refs(
-                        guard,
-                        &field_info,
-                        target_root,
-                        &mut discriminator_fields,
-                    );
-                });
-            }
-            for f in &fields {
-                if let Some(guard) = &f.when_guard {
-                    collect_randomize_target_field_refs(
-                        guard, &field_info, target_root, &mut discriminator_fields,
-                    );
-                }
-            }
-            if !discriminator_fields.is_empty() {
+        let mut cache_offset = 0;
+        for (level, stage) in guarded_stages.iter().enumerate() {
+            if !stage.discriminators.is_empty() {
                 self.pad(depth + 1);
-                writeln!(
-                self.out,
-                "// discriminator-first when-subtype solve: pick guard fields before branch-local constraints"
-            )
-            .ok();
-                self.pad(depth + 1);
-                writeln!(self.out, "auto _when_r = _s.check();").ok();
-                self.pad(depth + 1);
-                writeln!(self.out, "if (_when_r == z3::sat) {{").ok();
-                self.pad(depth + 2);
-                writeln!(self.out, "z3::model _when_m = _s.get_model();").ok();
-                let mut discriminator_fields: Vec<String> = discriminator_fields.into_iter().collect();
-                discriminator_fields.sort();
-                for field in discriminator_fields {
-                    let Some(info) = field_info.get(&field) else {
-                        continue;
-                    };
-                    // Phase one cannot fix a discriminator whose own
-                    // constraints are deferred to phase two.
-                    if self.guarded_transactions.contains(ty)
-                        && (info.list.is_some() || (info.when_guard.is_some() && !info.non_random))
-                    {
-                        self.errors.push(format!(
-                            "randomize({ty}): `when` discriminator `{field}` must be a scalar fixed before branch-local solving"
-                        ));
-                        continue;
-                    }
-                    if info.list.is_some() || info.width == 0 {
-                        continue;
-                    }
-                    let c_name = c_ident(&field);
-                    self.pad(depth + 2);
+                if level == 0 {
                     writeln!(
                         self.out,
-                        "_s.add(_z_{} == _when_m.eval(_z_{}, true));",
-                        c_name, c_name
+                        "// discriminator-first when-subtype solve: pick guard fields before branch-local constraints"
+                    ).ok();
+                    self.pad(depth + 1);
+                    writeln!(self.out, "auto _when_r = _s.check();").ok();
+                    self.pad(depth + 1);
+                    writeln!(self.out, "if (_when_r == z3::sat) {{").ok();
+                } else {
+                    writeln!(self.out, "// dependent when discriminator stage {level}").ok();
+                    self.pad(depth + 1);
+                    writeln!(self.out, "if (_s.check() == z3::sat) {{").ok();
+                }
+                self.pad(depth + 2);
+                writeln!(self.out, "z3::model _when_m = _s.get_model();").ok();
+                for discriminator in &stage.discriminators {
+                    let c_name = c_ident(&discriminator.field.name);
+                    self.pad(depth + 2);
+                    if !discriminator.active_parents.is_empty() {
+                        write!(self.out, "if (").ok();
+                        for (index, parent) in discriminator.active_parents.iter().enumerate() {
+                            if index != 0 {
+                                write!(self.out, " || ").ok();
+                            }
+                            write!(self.out, "_when_m.eval(").ok();
+                            self.emit_constraint_bool_expr_w(
+                                parent,
+                                &field_info,
+                                solver_width,
+                                target_root,
+                                blocking,
+                                &list_unroll_bounds,
+                            );
+                            write!(self.out, ", true).is_true()").ok();
+                        }
+                        write!(self.out, ") ").ok();
+                    }
+                    writeln!(
+                        self.out,
+                        "_s.add(_z_{c_name} == _when_m.eval(_z_{c_name}, true));"
                     )
                     .ok();
                 }
                 self.pad(depth + 1);
                 writeln!(self.out, "}}").ok();
             }
-            if has_cached_guards {
+            let cached_count = stage.cached_count();
+            if cached_count != 0 {
                 self.pad(depth + 1);
-                writeln!(self.out, "_s.add(_harc_ctx_lease.guarded_assertions());").ok();
+                if guarded_stages.len() == 1 {
+                    writeln!(self.out, "_s.add(_harc_ctx_lease.guarded_assertions());").ok();
+                } else {
+                    writeln!(
+                        self.out,
+                        "for (unsigned _i = {cache_offset}; _i < {}; ++_i) _s.add(_harc_ctx_lease.guarded_assertions()[_i]);",
+                        cache_offset + cached_count
+                    ).ok();
+                }
+                cache_offset += cached_count;
             }
-            for c in &guarded_branch_constraints {
-                if hard_constraints
-                    .iter()
-                    .zip(&static_hard)
-                    .any(|(candidate, yes)| std::ptr::eq(*candidate, *c) && *yes)
-                {
+            for &(keep, cached) in &stage.keeps {
+                if cached {
                     continue;
                 }
-                if let ExprKind::ForEachConstraint { var, iter, body } = &*c.kind {
+                if let ExprKind::ForEachConstraint { var, iter, body } = &*keep.kind {
                     self.emit_foreach_constraint_clauses(
                         ty,
                         var,
@@ -4245,46 +4482,29 @@ impl TbirRandomizeEmitter {
                         solver_width,
                         depth + 1,
                     );
-                    continue;
+                } else {
+                    self.pad(depth + 1);
+                    write!(self.out, "_s.add(").ok();
+                    self.emit_constraint_expr_with_list_bounds(
+                        keep,
+                        &field_info,
+                        solver_width,
+                        target_root,
+                        blocking,
+                        &list_unroll_bounds,
+                    );
+                    writeln!(self.out, ");").ok();
                 }
+            }
+            for range in stage.ranges.iter().filter(|range| !range.cached) {
                 self.pad(depth + 1);
                 write!(self.out, "_s.add(").ok();
-                self.emit_constraint_expr_with_list_bounds(
-                    c,
+                self.emit_guarded_range(
+                    range,
                     &field_info,
                     solver_width,
                     target_root,
                     blocking,
-                    &list_unroll_bounds,
-                );
-                writeln!(self.out, ");").ok();
-            }
-            for (f, lo, hi) in &guarded_field_ranges {
-                if static_guarded_ranges.contains(&f.name) {
-                    continue;
-                }
-                let Some(guard) = &f.when_guard else {
-                    continue;
-                };
-                self.pad(depth + 1);
-                write!(self.out, "_s.add(!(").ok();
-                self.emit_constraint_bool_expr_w(
-                    guard,
-                    &field_info,
-                    solver_width,
-                    target_root,
-                    blocking,
-                    &list_unroll_bounds,
-                );
-                write!(self.out, ") || ").ok();
-                self.emit_solver_range_constraint_expr(
-                    f,
-                    lo,
-                    hi,
-                    &field_info,
-                    target_root,
-                    blocking,
-                    solver_width,
                     &list_unroll_bounds,
                 );
                 writeln!(self.out, ");").ok();
