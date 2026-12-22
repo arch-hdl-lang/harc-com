@@ -405,6 +405,14 @@ Before default switch, validate HARC against paired SV cases across assignment,
 argument, return, constant, constraint, and inferred-local contexts. Include
 widths around 32/64/128, signed and unsigned operands, overshifts, literal kinds,
 and self-determined boundaries. Run runtime/constant/solver parity checks and
-scalar undefined-behavior sanitizer checks. The standalone SV oracle introduced
-here establishes reference behavior only; this wider HARC validation remains
-a prerequisite for closing #941.
+scalar undefined-behavior sanitizer checks. The paired runner starts with the
+filer’s three expressions and shift boundaries:
+
+```sh
+cargo build --bin harc
+python3 scripts/test_sv_integer_semantics.py --simulator verilator --harc ./target/debug/harc
+```
+
+The runner compares the logged result widths and complete bit patterns with
+the SV reference. The wider matrix and the filer’s regressions remain
+prerequisites for closing #941.

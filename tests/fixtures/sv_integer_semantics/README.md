@@ -1,8 +1,8 @@
 # SV integral semantics oracle (#941)
 
-These are **SV-only contract tests**, not evidence that HARC implements the
-contract. `oracle.sv` uses typed destinations so assignment context is part of
-expression evaluation. `expected.json` records manually specified complete
+`oracle.sv` uses typed destinations so assignment context is part of expression
+evaluation. The default runner checks the SV reference only. With `--harc`, it
+also runs `paired.harc` in SV mode and compares the paired subset. `expected.json` records manually specified complete
 unsigned result bit patterns and widths, including signed-expression results.
 
 Run from the repository root (or use the script's absolute path elsewhere):
@@ -10,12 +10,27 @@ Run from the repository root (or use the script's absolute path elsewhere):
 ```sh
 python3 scripts/test_sv_integer_semantics.py --simulator iverilog
 python3 scripts/test_sv_integer_semantics.py --simulator verilator
+
+cargo build --bin harc
+python3 scripts/test_sv_integer_semantics.py --simulator iverilog --harc ./target/debug/harc
+python3 scripts/test_sv_integer_semantics.py --simulator verilator --harc ./target/debug/harc
 ```
 
 The explicitly selected simulator must exist; no missing-tool skip is allowed.
 Icarus also requires `vvp`; Verilator requires its normal C++ build toolchain.
-The runner prints the simulator version and builds in a temporary directory.
-It rejects mismatched, missing, duplicate, extra, or unknown-valued results.
+The runner prints tool versions and builds in a temporary directory. Paired
+runs require Verilator to build the HARC simulation even when Icarus runs the
+reference. CI runs the paired check with its pinned Verilator image. The runner
+rejects mismatched, missing, duplicate, extra, or unknown-valued results.
+
+The 20 paired cases include the filer’s three examples, the same expressions
+with narrow destinations, logical and arithmetic right shifts, negative counts,
+and left shift counts immediately below and at 64, 65, and 128 bits. HARC logs
+each result's declared destination width and complete hexadecimal bit pattern.
+The runner compares both fields with the simulator output and checks the SV
+output against the fixed expectations first. Width tags describe destinations;
+the boundary values test expression sizing through its effects on the result.
+The 129-bit cases and the rest of the matrix remain SV-only in this runner.
 
 The 70 cases cover the issue's three examples, narrow destinations, concatenation
 boundaries, signed logical and arithmetic right shifts, unsigned arithmetic
@@ -28,9 +43,8 @@ comparison sizing, ternary truth, and counter/sum loop results paired with
 HARC `as` boundary (SV narrow temporary then conversion) and an SV typed cast
 (context propagates into the expression). This is not the full plan's matrix.
 
-Next stages must add paired HARC fixtures and compare their complete bit patterns
-against this oracle, plus literal rules, casts, constants, function contexts,
-constraints, and generated boundary combinations. Do not regenerate expectations
+Further paired coverage can compare literal rules, casts, constants, function
+contexts, constraints, and generated boundary combinations. Do not regenerate expectations
 from simulator output without checking the language contract.
 
 Eleven indexed/wide cases pair with `../sv_integer_indexed_test.harc`. Valid
