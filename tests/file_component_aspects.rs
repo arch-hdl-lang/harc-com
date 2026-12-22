@@ -120,6 +120,70 @@ fn unknown_file_apply_without_test_is_diagnosed() {
 }
 
 #[test]
+fn imported_file_applies_do_not_leak_into_a_test_extension() {
+    let dir = std::env::temp_dir().join(format!("harc-file-aspects-import-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let library = dir.join("Library.harc");
+    let base = dir.join("base.harc");
+    let extension = dir.join("extension.harc");
+    std::fs::write(&library, format!("{TYPES}\napply Second\n")).unwrap();
+    let base_source = r#"
+use Library
+apply First
+test Example
+    let dut : Top
+    let v : P.Vault
+end test Example
+"#;
+    std::fs::write(&base, base_source).unwrap();
+    let extension_source = r#"
+apply Second
+extend Example
+    let unused : uint<8> = 0
+    v.first()
+    v.second()
+end extend Example
+"#;
+    std::fs::write(&extension, extension_source).unwrap();
+    let inputs = [(&base, base_source), (&extension, extension_source)]
+        .map(|(path, source)| parse_source_named(path.display().to_string(), source).unwrap());
+    let imported = harc::imports::resolve(&inputs).unwrap();
+    assert_eq!(imported.len(), 1);
+    let mut files = inputs.to_vec();
+    files.extend(imported);
+    let merged = harc::codegen::merge::merge_for_check(files).unwrap();
+    let diagnostics = semantic::check(std::slice::from_ref(&merged));
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert!(diagnostics[0].message.contains("second"), "{diagnostics:?}");
+    assert_eq!(
+        merged
+            .source_for_id(diagnostics[0].site.source_id)
+            .unwrap()
+            .name
+            .as_ref(),
+        extension.display().to_string(),
+    );
+
+    // An explicit test-local apply in the extension contributes to its base
+    // test and allows the same call.
+    let fixed_source = extension_source.replace(
+        "extend Example\n    let",
+        "extend Example\n    apply Second\n    let",
+    );
+    let mut files = vec![
+        inputs[0].clone(),
+        parse_source_named(extension.display().to_string(), &fixed_source).unwrap(),
+    ];
+    files.extend(harc::imports::resolve(&files).unwrap());
+    let merged = merge_for_sim(files, None).unwrap();
+    let diagnostics = semantic::check(std::slice::from_ref(&merged));
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    harc::ir::lower::lower_program(&merged).unwrap();
+    harc::codegen::cpp_tb::emit(&merged).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn private_aspect_members_are_checked_even_without_private_base_members() {
     let source = r#"
 package P

@@ -1,6 +1,6 @@
 //! Type-scoped access checks for component members. Run before desugaring.
 use crate::{ast::*, lexer::Span};
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap};
 
 #[derive(Debug, Clone)]
 pub struct PrivacyError {
@@ -265,14 +265,6 @@ impl Model {
             }
         }
         m
-    }
-    fn for_test(&self, name: &str, global_applies: &std::collections::HashSet<String>) -> Self {
-        let mut scoped = self.clone();
-        let mut seen = global_applies.clone();
-        for apply in self.test_applies.get(name).into_iter().flatten() {
-            scoped.activate(apply, &mut seen);
-        }
-        scoped
     }
     fn activate(&mut self, apply: &ApplyDecl, seen: &mut std::collections::HashSet<String>) {
         let name = apply
@@ -1145,6 +1137,26 @@ pub fn diagnostics(files: &[SourceFile]) -> Vec<PrivacyError> {
 fn diagnostics_normalized(files: &[SourceFile]) -> Vec<PrivacyError> {
     let mut errors = Vec::new();
     let model = Model::build(files);
+    // Unapplied extensions are absent from the base member table. A private
+    // member introduced by an aspect still requires privacy checking.
+    let private_extension = || {
+        model.packages.values().flatten().any(|(item, _)| {
+            let Item::Extend(ExtendDecl {
+                body: ExtendBody::Component(items),
+                ..
+            }) = item else {
+                return false;
+            };
+            items.iter().any(|member| match member {
+                ComponentItem::Field(field) => field.visibility == MemberVisibility::Private,
+                ComponentItem::Hookable(method) => method.visibility == MemberVisibility::Private,
+                _ => false,
+            })
+        })
+    };
+    if !model.has_private && !private_extension() {
+        return errors;
+    }
     let mut file_applies: HashMap<SourceId, Vec<ApplyDecl>> = HashMap::new();
     let mut test_sources = HashMap::new();
     for file in files {
@@ -1157,14 +1169,22 @@ fn diagnostics_normalized(files: &[SourceFile]) -> Vec<PrivacyError> {
         }
     }
     let scoped_test = |name: &str| {
+        let mut applies = test_sources
+            .get(name)
+            .and_then(|source| file_applies.get(source))
+            .into_iter()
+            .flatten()
+            .chain(model.test_applies.get(name).into_iter().flatten())
+            .peekable();
+        if applies.peek().is_none() {
+            return Cow::Borrowed(&model);
+        }
         let mut scoped = model.clone();
         let mut seen = std::collections::HashSet::new();
-        if let Some(source) = test_sources.get(name) {
-            for apply in file_applies.get(source).into_iter().flatten() {
-                scoped.activate(apply, &mut seen);
-            }
+        for apply in applies {
+            scoped.activate(apply, &mut seen);
         }
-        scoped.for_test(name, &seen)
+        Cow::Owned(scoped)
     };
     for file in files {
         for (i, item) in file.items.iter().enumerate() {
@@ -1178,7 +1198,7 @@ fn diagnostics_normalized(files: &[SourceFile]) -> Vec<PrivacyError> {
             };
             let scoped = test_name.map(|name| scoped_test(name));
             let mut w = Walk {
-                model: scoped.as_ref().unwrap_or(&model),
+                model: scoped.as_deref().unwrap_or(&model),
                 owner: None,
                 implicit: None,
                 scopes: vec![HashMap::new()],
