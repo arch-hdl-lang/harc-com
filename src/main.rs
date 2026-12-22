@@ -1865,6 +1865,9 @@ fn cmd_dump_ir(files: Vec<PathBuf>, pass: Option<String>, profile: Option<String
                         for (capture, binding) in sv.captures.iter().enumerate() {
                             println!("    capture %{} {}:{:?}", sv.fields.len() + capture, binding.name, binding.ty);
                         }
+                        for (index, value) in sv.relation_values.iter().enumerate() {
+                            println!("    relation value %{} = {value}", u32::MAX - index as u32);
+                        }
                         for clause in &sv.clauses {
                             println!("    {clause}");
                         }

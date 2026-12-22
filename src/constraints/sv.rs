@@ -1,10 +1,14 @@
 //! Resolve scalar randomize clauses with the procedural SV sizing rules.
 
 use crate::ast::{Expr as AstExpr, ExprKind};
-use crate::ir::integer_semantics::{resolve, SizingError, TypedExpr};
+use crate::ir::integer_semantics::{SizingError, TypedExpr};
 use crate::ir::{integer_source, ConstraintSite, Expr, IrType, LocalId, RecordSchema, TypedLocal};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+
+mod relations;
+pub(crate) use relations::value_index as relation_value_index;
+use relations::{RecordArgument, Relations};
 
 #[derive(Debug, Clone)]
 pub struct SvConstraintSource {
@@ -26,6 +30,7 @@ pub struct SvConstraints {
     pub fields: Vec<(String, IrType)>,
     pub captures: Vec<SvCapture>,
     pub clauses: Vec<TypedExpr>,
+    pub relation_values: Vec<TypedExpr>,
 }
 
 pub(crate) const UNRESOLVED_CAPTURE: SizingError = SizingError(
@@ -34,12 +39,17 @@ pub(crate) const UNRESOLVED_CAPTURE: SizingError = SizingError(
 
 pub(crate) fn lower(
     site: &ConstraintSite,
-    record: &RecordSchema,
+    target_schema: crate::ir::RecordId,
     locals: &[TypedLocal],
     records: &[RecordSchema],
     local_type: &impl Fn(LocalId) -> Option<IrType>,
     constants: Option<&BTreeMap<String, Expr>>,
+    relation_declarations: &BTreeMap<String, crate::ast::RelationDecl>,
 ) -> Result<SvConstraints, (crate::lexer::Span, SizingError)> {
+    let record = records.get(target_schema.index()).ok_or((
+        site.target.span,
+        SizingError("SV randomize target schema is missing"),
+    ))?;
     let source = site.sv_source.as_ref().ok_or((
         site.target.span,
         SizingError("SV randomize binding provenance is missing"),
@@ -104,6 +114,31 @@ pub(crate) fn lower(
         }
         Some(add_capture(name.into(), local, None, ty))
     };
+    let relations = Relations::new(relation_declarations);
+    let record_at = |local: LocalId| match locals.get(local.index())?.ty {
+        IrType::Record(schema) => Some(RecordArgument {
+            schema,
+            capture: Some(local),
+        }),
+        _ => None,
+    };
+    let schema_name = |id: crate::ir::RecordId| records.get(id.index()).map(|r| r.name.as_str());
+    let argument_field = |arg: RecordArgument, name: &str| {
+        let Some(local) = arg.capture else {
+            return field(name);
+        };
+        let member = records.get(arg.schema.index())?.field(name)?;
+        if member.vec_len.is_some() {
+            return None;
+        }
+        let owner = &locals.get(local.index())?.name;
+        Some(add_capture(
+            format!("{owner}.{name}"),
+            local,
+            Some(name.into()),
+            Some(member.ty.clone()),
+        ))
+    };
     let mut clauses = Vec::with_capacity(site.constraints.len());
     let mut unresolved = None;
     for (index, ast) in site.constraints.iter().enumerate() {
@@ -134,9 +169,28 @@ pub(crate) fn lower(
             }
             _ => None,
         };
-        let typed = match integer_source::lower_with_names(ast, &|_| None, &|_| None, &leaf, &named)
-            .and_then(|expr| resolve(&expr, &leaf, None))
-        {
+        let record_binding = |name: &str| {
+            if !at_call_site {
+                return None;
+            }
+            if name == target.name {
+                Some(RecordArgument {
+                    schema: target_schema,
+                    capture: None,
+                })
+            } else {
+                record_at(binding(name)?)
+            }
+        };
+        let typed = match relations.lower_clause(
+            ast,
+            &named,
+            &record_binding,
+            &constant,
+            &argument_field,
+            &schema_name,
+            &leaf,
+        ) {
             Ok(typed) => typed,
             Err(error)
                 if error.0 == "missing integral leaf type"
@@ -155,6 +209,7 @@ pub(crate) fn lower(
     if let Some(error) = unresolved {
         return Err(error);
     }
+    let relation_values = relations.values.into_inner();
     let captures = captures
         .into_inner()
         .into_iter()
@@ -176,6 +231,7 @@ pub(crate) fn lower(
             .collect(),
         captures,
         clauses,
+        relation_values,
     })
 }
 

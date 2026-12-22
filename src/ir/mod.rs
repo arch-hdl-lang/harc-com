@@ -157,6 +157,7 @@ pub struct TbProgram {
     pub requires_sv_preparation: bool,
     /// Folded SV constants retain width and sign for captured source expressions.
     pub sv_constants: Option<std::collections::BTreeMap<String, Expr>>,
+    pub sv_relations: std::collections::BTreeMap<String, crate::ast::RelationDecl>,
     pub functions: Vec<TbFunction>,
     /// Canonical reusable testbench declarations. Multiple `impl` tests may
     /// point at one type while each keeps its own per-run `TestbenchSchema`.

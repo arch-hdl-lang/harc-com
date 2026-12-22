@@ -3443,6 +3443,14 @@ fn lower_program_impl(
 
     let mut prog = TbProgram {
         requires_sv_preparation: sv_semantics,
+        sv_relations: if sv_semantics {
+            file.items.iter().filter_map(|item| match item {
+                Item::Relation(relation) => Some((relation.name.name.clone(), relation.clone())),
+                _ => None,
+            }).collect()
+        } else {
+            Default::default()
+        },
         sv_constants: sv_semantics.then(|| {
             const_vals.iter().filter_map(|(name, value)| {
                 Some((name.clone(), sv_constants::as_expr(value)?))
