@@ -120,6 +120,43 @@ fn unknown_file_apply_without_test_is_diagnosed() {
 }
 
 #[test]
+fn unsupported_members_are_rejected_at_their_file_or_test_apply() {
+    let invalid = r#"
+package Invalid
+    extend P.Vault
+        let unsupported : uint<8> = 3
+    end extend P.Vault
+end package Invalid
+"#;
+    let inputs = [
+        ("apply Invalid\ntest Example\n", "file-apply.harc", 1),
+        ("test Example\n    apply Invalid\n", "test-apply.harc", 2),
+    ];
+    for (prefix, name, line) in inputs {
+        let source = format!("{prefix}    let dut : Top\n    let v : P.Vault\nend test Example\n");
+        let files = [
+            parse_source_named("types.harc", TYPES).unwrap(),
+            parse_source_named("aspect.harc", invalid).unwrap(),
+            parse_source_named(name, &source).unwrap(),
+        ];
+        let merged = merge_for_sim(files.into(), None).unwrap();
+        let tbir = harc::ir::lower::lower_program(&merged)
+            .unwrap_err()
+            .to_string();
+        let v1 = harc::codegen::cpp_tb::emit(&merged)
+            .unwrap_err()
+            .to_string();
+        for error in [tbir, v1] {
+            assert!(error.contains(&format!("{name}:{line}:")), "{error}");
+            assert!(
+                error.contains("component aspect `Invalid` contains an unsupported member"),
+                "{error}"
+            );
+        }
+    }
+}
+
+#[test]
 fn imported_file_applies_do_not_leak_into_a_test_extension() {
     let dir = std::env::temp_dir().join(format!("harc-file-aspects-import-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

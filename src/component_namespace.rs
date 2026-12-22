@@ -1781,25 +1781,15 @@ pub fn specialize_component_aspects(
         let mut seen = HashSet::new();
         let mut extensions = Vec::new();
         let mut key = Vec::new();
-        for a in file_applies.get(source).into_iter().flatten() {
+        let inherited = file_applies.get(source).into_iter().flatten().map(|a| (a, *source));
+        let local = test.items.iter().enumerate().filter_map(|(j, item)| match item {
+            TestItem::Apply(a) => Some((a, test.item_source(j))),
+            _ => None,
+        });
+        for (a, apply_source) in inherited.chain(local) {
+            let first = extensions.len();
             activate(path(&a.path), &pkgs, &mut seen, &mut key, &mut extensions);
-        }
-        for t in &test.items {
-            if let TestItem::Apply(a) = t {
-                activate(path(&a.path), &pkgs, &mut seen, &mut key, &mut extensions);
-            }
-        }
-        for (j, item) in test.items.iter().enumerate() {
-            let TestItem::Apply(a) = item else { continue };
-            let mut xs = Vec::new();
-            activate(
-                path(&a.path),
-                &pkgs,
-                &mut HashSet::new(),
-                &mut Vec::new(),
-                &mut xs,
-            );
-            for (e, _, _) in xs {
+            for (e, _, _) in &extensions[first..] {
                 if e.target.segments.len() != 1
                     || !originals.iter().any(|(i, _)| {
                         component_name(i).is_some_and(|n| n.name == e.target.segments[0].name)
@@ -1822,7 +1812,7 @@ pub fn specialize_component_aspects(
                 };
                 if unsupported {
                     return Err(NamespaceError {
-                        source: test.item_source(j),
+                        source: apply_source,
                         span: a.span,
                         message: format!(
                             "component aspect `{}` contains an unsupported member",
