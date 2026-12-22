@@ -710,6 +710,9 @@ fn cover_expr_cpp(e: &Expr, widths: &CoverWidths<'_>) -> Result<String, EmitErro
                 }
             }
         }
+        Expr::Binary(BinOp::Ashr, ..) => {
+            return Err(EmitError("`>>>` is outside the covergroup sampler subset".into()));
+        }
         Expr::Binary(op, a, b) => cover_binary_cpp(*op, a, b, widths)?,
         Expr::Unary(op, a) => cover_unary_cpp(*op, a, widths)?,
         Expr::Ternary(c, t, f) => cover_ternary_cpp(c, t, f, widths)?,
@@ -879,6 +882,7 @@ fn cover_bin_op_cpp(op: BinOp) -> &'static str {
         BinOp::BitXor => "^",
         BinOp::Shl => "<<",
         BinOp::Shr => ">>",
+        BinOp::Ashr => ">>>",
     }
 }
 

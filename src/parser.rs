@@ -3118,27 +3118,24 @@ impl Parser {
     fn is_close_angle(&self) -> bool {
         matches!(
             self.peek_kind(),
-            Some(TokenKind::Gt) | Some(TokenKind::Shr) | Some(TokenKind::GtEq)
+            Some(TokenKind::Gt | TokenKind::Shr | TokenKind::Ashr | TokenKind::GtEq)
         )
     }
 
-    /// Consume a closing `>`. If the next token is `>>` (Shr — produced by
-    /// the lexer when two `>`s sit adjacent), or `>=` (GtEq — produced by
-    /// the lexer when a generic close is adjacent to an initializer), split
-    /// it: take the first `>` and rewrite the remaining position to the
-    /// token for the second character so the outer parser can consume it.
+    /// Consume one generic close from `>`, `>>`, `>>>`, or `>=`.
+    /// Split off the first character and leave any remainder for the caller.
     fn expect_close_angle(&mut self) -> Result<Span, CompileError> {
         match self.peek_kind() {
             Some(TokenKind::Gt) => Ok(self.advance().unwrap().span),
-            Some(kind @ (TokenKind::Shr | TokenKind::GtEq)) => {
+            Some(kind @ (TokenKind::Shr | TokenKind::Ashr | TokenKind::GtEq)) => {
                 let span = self.peek_span();
                 let half = Span::new(span.start_usize(), span.start_usize() + 1);
-                // Rewrite this token in place to be the second character's
-                // token (`>` for `>>`, `=` for `>=`); do NOT advance past it.
-                self.tokens[self.pos].kind = if *kind == TokenKind::Shr {
-                    TokenKind::Gt
-                } else {
-                    TokenKind::Eq
+                // Leave the remaining closing characters for the enclosing
+                // generic (or the initializer after a trailing `=`).
+                self.tokens[self.pos].kind = match kind {
+                    TokenKind::Ashr => TokenKind::Shr,
+                    TokenKind::Shr => TokenKind::Gt,
+                    _ => TokenKind::Eq,
                 };
                 self.tokens[self.pos].span = Span::new(span.start_usize() + 1, span.end_usize());
                 Ok(half)
@@ -4286,7 +4283,7 @@ impl Parser {
             ) {
                 break;
             }
-            if self.no_angle && matches!(op, TokenKind::Gt | TokenKind::GtEq | TokenKind::Shr) {
+            if self.no_angle && matches!(op, TokenKind::Gt | TokenKind::GtEq | TokenKind::Shr | TokenKind::Ashr) {
                 break;
             }
             // Postfix: `(`, `[`, `.`, `as`, `<-` — handled in parse_postfix already.
@@ -5345,6 +5342,7 @@ fn infix_bp(t: &TokenKind) -> Option<(u8, u8, InfixOp)> {
         // Shifts
         TokenKind::Shl => (26, 27, B(Shl)),
         TokenKind::Shr => (26, 27, B(Shr)),
+        TokenKind::Ashr => (26, 27, B(Ashr)),
         // Additive
         TokenKind::PlusPercent => (28, 29, B(AddWrap)),
         TokenKind::Plus => (28, 29, B(Add)),

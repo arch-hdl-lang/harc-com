@@ -2112,6 +2112,11 @@ impl FuncBuilder<'_> {
                 {
                     return self.lower_effectful_short_circuit(*op, lhs, rhs);
                 }
+                if *op == BinaryOp::Ashr && !self.ctx.sv_semantics {
+                    return Err(LowerError::Invalid(
+                        "`>>>` requires --integer-semantics sv".into(),
+                    ));
+                }
                 let ir_op = lower_bin_op(*op)?;
                 // `==`/`!=` is the one landing a whole-`Vec` read works
                 // in — see `vec_read_ok`. It is set for BOTH operands
@@ -2189,6 +2194,11 @@ impl FuncBuilder<'_> {
                     return Err(LowerError::Invalid(format!(
                         "binary operator `{op:?}` is not defined for `String` values"
                     )));
+                }
+                if ir_op == BinOp::Ashr {
+                    // SV preparation resolves this from source. Do not
+                    // fold or coerce its operands with the legacy rules.
+                    return Ok(Expr::Binary(ir_op, Box::new(l), Box::new(r)));
                 }
                 self.reject_mixed_signedness(*op, ir_op, &l, &r)?;
                 let (l, r) = self.zext_mixed_width_unsigned_operands(ir_op, l, r);
@@ -4072,7 +4082,7 @@ impl FuncBuilder<'_> {
                 | BinOp::Ge
                 | BinOp::And
                 | BinOp::Or => Some(IrType::Bool),
-                BinOp::Shl | BinOp::Shr => self.expr_type(a),
+                BinOp::Shl | BinOp::Shr | BinOp::Ashr => self.expr_type(a),
                 _ => common_expr_type(self.expr_type(a), self.expr_type(b)),
             },
             Expr::Unary(crate::ir::UnOp::Not, _) => Some(IrType::Bool),
@@ -4341,7 +4351,7 @@ impl FuncBuilder<'_> {
                 };
                 narrowest_scalar_type(bounded(lhs), bounded(rhs))
             }
-            Expr::Binary(BinOp::Shl | BinOp::Shr, lhs, _) => self.scalar_assignment_type(lhs),
+            Expr::Binary(BinOp::Shl | BinOp::Shr | BinOp::Ashr, lhs, _) => self.scalar_assignment_type(lhs),
             Expr::Binary(
                 BinOp::Eq
                 | BinOp::Ne
@@ -4519,7 +4529,7 @@ impl FuncBuilder<'_> {
                 let width = match op {
                     BinOp::Add | BinOp::Sub => lw.max(rw) + 1,
                     BinOp::Mul => lw + rw,
-                    BinOp::Div | BinOp::Mod | BinOp::Shl | BinOp::Shr => lw,
+                    BinOp::Div | BinOp::Mod | BinOp::Shl | BinOp::Shr | BinOp::Ashr => lw,
                     BinOp::BitOr | BinOp::BitXor => lw.max(rw),
                     // The narrower UNSIGNED operand bounds an `&`
                     // (an untyped literal mask is unsigned), mirroring
@@ -4537,7 +4547,7 @@ impl FuncBuilder<'_> {
                     }
                     _ => return ArchShape::Other,
                 };
-                if matches!(op, BinOp::Shl | BinOp::Shr) {
+                if matches!(op, BinOp::Shl | BinOp::Shr | BinOp::Ashr) {
                     return match ls {
                         Some(signed) => ArchShape::Typed { width, signed },
                         None => ArchShape::Literal(width),
@@ -4812,7 +4822,7 @@ impl FuncBuilder<'_> {
             // contribute. `&` narrows to the narrower operand, and a
             // sized-literal mask bounds it — but a widthless leaf on
             // either side still manufactures, so recurse both.
-            Expr::Binary(BinOp::Shl | BinOp::Shr, lhs, _) => self.rhs_width_manufactured(lhs),
+            Expr::Binary(BinOp::Shl | BinOp::Shr | BinOp::Ashr, lhs, _) => self.rhs_width_manufactured(lhs),
             Expr::Binary(_, lhs, rhs) => {
                 self.rhs_width_manufactured(lhs) || self.rhs_width_manufactured(rhs)
             }
@@ -7211,6 +7221,7 @@ pub(crate) fn lower_bin_op(op: BinaryOp) -> Result<BinOp, LowerError> {
         BinaryOp::BitXor => BinOp::BitXor,
         BinaryOp::Shl => BinOp::Shl,
         BinaryOp::Shr => BinOp::Shr,
+        BinaryOp::Ashr => BinOp::Ashr,
         // `|->` / `|=>` shape a concurrent check, and
         // `lower_property_check` destructures the TOP-LEVEL one into a
         // `PropertyShape` before any operand reaches here. Reaching this

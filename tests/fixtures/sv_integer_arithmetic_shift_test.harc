@@ -1,0 +1,55 @@
+const NEG : sint<8> = -128
+const FOLDED : sint<64> = NEG >>> 1
+const UNSIGNED_CMP : bool = (NEG >>> 1) == 16'h0040
+const WIDE_NEG : sint<128> = 128'h80000000000000000000000000000001
+const WIDE_FOLDED : sint<128> = WIDE_NEG >>> 64
+
+transaction ArithmeticShiftSample
+    source_value : sint<8>
+    signed_result : sint<8>
+    signed_fill : sint<8>
+    unsigned_result : uint<8>
+    wide_result : sint<128>
+    keep source_value == -128
+end transaction ArithmeticShiftSample
+
+testbench ArithmeticShiftTb
+    dut : Top
+end testbench ArithmeticShiftTb
+
+impl ArithmeticShiftTest for ArithmeticShiftTb
+    run
+        let signed_value : sint<8> = -128
+        let unsigned_value : uint<8> = 8'h80
+        let huge : uint<128> = 128'h10000000000000000
+        let negative_count : sint<8> = -1
+        let wide_neg : sint<128> = WIDE_NEG
+        let signed_result : sint<64> = signed_value >>> 1
+        let logical_result : sint<8> = signed_value >> 1
+        let unsigned_result : uint<8> = unsigned_value >>> 1
+        let signed_fill : sint<8> = signed_value >>> huge
+        let negative_fill : sint<8> = signed_value >>> negative_count
+        let bound_fill : sint<8> = signed_value >>> 8
+        let wide_result : sint<128> = wide_neg >>> 64
+        let wide_bits : uint<128> = wide_result as uint<128>
+        assert signed_result == -64 && FOLDED == -64 else fail("signed widening")
+        assert logical_result == 64 && unsigned_result == 64 else fail("logical and unsigned shifts")
+        assert signed_fill == -1 && negative_fill == -1 && bound_fill == -1 else fail("arithmetic overshift")
+        assert UNSIGNED_CMP else fail("unsigned comparison context")
+        assert wide_result == WIDE_FOLDED else fail("wide fold parity")
+        assert wide_bits == 128'hffffffffffffffff8000000000000000 else fail("wide sign fill")
+        let r : ArithmeticShiftSample
+        randomize(r) with
+            r.signed_result == (signed_value >>> 1)
+            r.signed_fill == (signed_value >>> huge)
+            r.signed_fill == (signed_value >>> negative_count)
+            r.unsigned_result == (unsigned_value >>> huge)
+            r.wide_result == (wide_neg >>> 64)
+            (r.source_value >>> 1) == 16'h0040
+        end randomize
+        assert r.signed_result == -64 && r.signed_fill == -1 else fail("solver arithmetic shift")
+        assert r.unsigned_result == 0 else fail("solver unsigned overshift")
+        assert r.wide_result == WIDE_FOLDED else fail("solver wide shift")
+        log(info, "SV_ARITHMETIC_SHIFT_PASS")
+    end run
+end impl ArithmeticShiftTest

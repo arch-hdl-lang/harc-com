@@ -4768,7 +4768,8 @@ fn validate_expr(
                 | ir::BinOp::BitOr
                 | ir::BinOp::BitXor
                 | ir::BinOp::Shl
-                | ir::BinOp::Shr => {}
+                | ir::BinOp::Shr
+                | ir::BinOp::Ashr => {}
             }
             validate_expr(opts, test, function, block, lhs)?;
             validate_expr(opts, test, function, block, rhs)

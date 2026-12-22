@@ -35,7 +35,9 @@ pub(super) fn render(
     let recurse = |e: &TypedExpr| render(e, leaf);
     let value = match &expr.kind {
         TypedExprKind::Leaf(Expr::Literal { value, .. }) => format!("{value}ULL"),
-        TypedExprKind::Leaf(e @ (Expr::Local(_) | Expr::Port(_) | Expr::RecordField { .. })) => leaf(e)?,
+        TypedExprKind::Leaf(e @ (Expr::Local(_) | Expr::Port(_) | Expr::RecordField { .. })) => {
+            leaf(e)?
+        }
         TypedExprKind::Leaf(_) => return Err(EmitError("unsupported SV integer leaf".into())),
         TypedExprKind::Convert(kind, inner) => {
             let value = recurse(inner)?;
@@ -66,7 +68,12 @@ pub(super) fn render(
                     "SV integer division/remainder are not implemented yet".into(),
                 ));
             }
-            if matches!(op, BinOp::Shl | BinOp::Shr) {
+            if *op == BinOp::Ashr && a.ty.signed {
+                let width = a.ty.width;
+                // Clamp the full-width count before conversion to the runtime
+                // helper's host count type. The helper supplies overshift fill.
+                format!("harc_rt::harc_ashr_u128({left}, ([](_harc_u128 n) -> uint64_t {{ return n >= {width} ? {width} : static_cast<uint64_t>(n); }}({right})), {width})")
+            } else if matches!(op, BinOp::Shl | BinOp::Shr | BinOp::Ashr) {
                 let symbol = if *op == BinOp::Shl { "<<" } else { ">>" };
                 format!("([](_harc_u128 v, _harc_u128 n) -> _harc_u128 {{ return n >= {}ULL ? 0ULL : (v {symbol} n); }}({left}, {right}))", a.ty.width)
             } else {
@@ -202,7 +209,8 @@ mod tests {
         ];
         let path = std::env::temp_dir().join(format!("harc-sv-render-{}", std::process::id()));
         std::fs::create_dir_all(&path).unwrap();
-        let mut source = String::from("#include <cstdint>\n#include <cassert>\nusing _harc_u128 = unsigned __int128;\nint main(){\n");
+        let mut source =
+            String::from("#include \"harc_thread_rt.h\"\n#include <cassert>\nint main(){\n");
         for (expr, width, signed, expected) in cases {
             let ty = if signed {
                 IrType::SInt(Some(width))
@@ -214,6 +222,34 @@ mod tests {
             source.push_str(&format!("assert((uint64_t)({cpp}) == {expected}ULL);\n"));
         }
         let wide_cases = [
+            (
+                binary(BinOp::Ashr, literal(128, 8, true), literal(8, 128, false)),
+                "255",
+            ),
+            (
+                binary(BinOp::Ashr, literal(128, 8, false), literal(1, 8, false)),
+                "64",
+            ),
+            (
+                binary(BinOp::Ashr, literal(1, 1, true), literal(255, 8, false)),
+                "1",
+            ),
+            (
+                binary(
+                    BinOp::Ashr,
+                    Expr::Unary(UnOp::Neg, Box::new(literal(128, 65, true))),
+                    binary(BinOp::Shl, literal(1, 128, false), literal(64, 32, false)),
+                ),
+                "((static_cast<_harc_u128>(1) << 65) - 1)",
+            ),
+            (
+                binary(
+                    BinOp::Ashr,
+                    binary(BinOp::Shl, literal(1, 128, true), literal(127, 32, false)),
+                    literal(127, 32, false),
+                ),
+                "~static_cast<_harc_u128>(0)",
+            ),
             (
                 binary(BinOp::Shl, literal(1, 128, false), literal(127, 32, false)),
                 "(static_cast<_harc_u128>(1) << 127)",
@@ -257,7 +293,7 @@ mod tests {
         ];
         for (expr, expected) in wide_cases {
             let typed = resolve(&expr, &|_| None, None).unwrap();
-            let cpp = render_sink(&typed, &|_| unreachable!()).unwrap();
+            let cpp = render(&typed, &|_| unreachable!()).unwrap();
             source.push_str(&format!(
                 "assert(static_cast<_harc_u128>({cpp}) == ({expected}));\n"
             ));
@@ -293,10 +329,12 @@ mod tests {
         std::fs::write(path.join("test.cpp"), source).unwrap();
         let output = std::process::Command::new("c++")
             .args([
-                "-std=c++17",
+                "-std=c++20",
                 "-fsanitize=undefined",
                 "-fno-sanitize-recover=undefined",
             ])
+            .arg("-I")
+            .arg(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime"))
             .arg(path.join("test.cpp"))
             .arg("-o")
             .arg(path.join("test"))

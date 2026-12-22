@@ -28,7 +28,12 @@ cycle waits. Conditions resolve without an assignment context, then test the
 entire result for nonzero. Failure messages support literal text and local-value
 interpolation (including direct scalar DUT ports); diagnostic expressions must
 first be computed in a local. `>>`
-is logical in SV mode even for signed values. Arithmetic-right-shift `>>>` syntax is not implemented yet.
+is logical in SV mode even for signed values. Use `>>>` for arithmetic
+right shift. It fills from the sign bit for a signed resolved left operand and
+zero-fills for an unsigned left operand. Counts retain their unsigned bit
+pattern, so even a negative or very wide count produces the appropriate
+overshift fill. The rule applies to constants, procedural expressions, and
+scalar hard constraints.
 Fixed waits retain their existing lowered literal scheduling behavior; they are
 not an additional source-expression sizing context.
 
@@ -235,12 +240,14 @@ declared type remains available for subsequent assignments. Existing source
 lowering restrictions still apply before this pass, including rejection of an
 untyped local initialized solely from an unsized literal.
 
-The typed expression representation is separate from executable `Expr` until
-the emitter can consume resolved operations. In this preview existing `Shr`
-means the proposed logical shift, also used by the experimental SV runtime mode. Full
-arithmetic-shift syntax, wide literal values, and remaining use-site/codegen
-contexts remain subsequent steps; the preview must not be used as evidence
-of runtime conformance.
+The typed preview shows logical right shift as `Shr` and arithmetic right
+shift as `Ashr`. The preview displays the resolved operations. The paired
+runtime fixture checks their behavior in generated C++ and Z3:
+
+```sh
+harc sim --integer-semantics sv --sv tests/dut/top_counter.sv --top Top \
+  tests/fixtures/sv_integer_arithmetic_shift_test.harc --outdir /tmp/harc-sv-ashr
+```
 
 Issue: https://github.com/arch-hdl-lang/harc-com/issues/941
 
@@ -307,9 +314,12 @@ must be diagnosed when required rather than silently assumed to be 64 bits.
 - Logical shifts by at least the effective width yield zero. Signed arithmetic
   right overshifts yield sign fill. No C++ undefined shift behavior is allowed.
 
-HARC currently has type-dependent signed `>>` behavior. The eventual SV mode
-must add arithmetic-shift syntax and migrate intended signed arithmetic `>>`
-uses to `>>>`; this documentation/test stage does not change the parser.
+Legacy mode retains type-dependent signed `>>` behavior. When opting into SV
+mode, migrate intended signed arithmetic `>>` uses to `>>>`. The explicit
+`>>>` spelling requires SV mode. Separate a shift from the closing angle
+of a cast with whitespace, as in `x as sint<8> >>> 1`. An unsigned context
+can change the effective left operand to unsigned, including in a mixed-sign
+solver comparison.
 
 ### Literals and explicit conversions
 

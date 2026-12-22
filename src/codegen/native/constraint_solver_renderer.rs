@@ -3333,6 +3333,10 @@ impl Emitter {
             }
             ExprKind::Binary { op, lhs, rhs } => {
                 use BinaryOp::*;
+                if *op == BinaryOp::Ashr {
+                    self.errors.push("`>>>` requires --integer-semantics sv".into());
+                    return;
+                }
                 // Defensive: BinaryOp::In/Inside isn't produced by the
                 // current parser (Membership is used instead) but the
                 // op variants exist, so keep the handler in case

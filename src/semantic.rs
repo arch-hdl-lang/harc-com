@@ -1441,6 +1441,18 @@ impl Checker {
                     // after this name/shape walk.
                     return Ty::Unknown;
                 }
+                if *op == BinaryOp::Ashr {
+                    if !self.sv_local_stores {
+                        self.error("E_SCALAR", "`>>>` requires --integer-semantics sv".into(), e.span, None);
+                        return Ty::Error;
+                    }
+                    // The source resolver handles literal widths, context,
+                    // and full-width counts without legacy constant folding.
+                    return match a {
+                        Ty::Scalar(..) | Ty::Error => a,
+                        _ => Ty::Unknown,
+                    };
+                }
                 match numeric::binary(*op, a, b) {
                     Ok(t) => t,
                     Err(message) => {

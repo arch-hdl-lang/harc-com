@@ -1082,6 +1082,9 @@ fn const_expr_scalar_shape(
             }
         }
         ExprKind::Binary { op, lhs, rhs } => {
+            if *op == BinaryOp::Ashr {
+                return Err(FoldInvalid("`>>>` requires --integer-semantics sv".into()));
+            }
             let lhs = const_expr_scalar_shape(lhs, consts, helpers)?;
             let rhs = const_expr_scalar_shape(rhs, consts, helpers)?;
             if matches!(
@@ -1344,6 +1347,9 @@ fn fold_const_inner(
             }
         }
         ExprKind::Binary { op, lhs, rhs } => {
+            if *op == BinaryOp::Ashr {
+                return Err(FoldInvalid("`>>>` requires --integer-semantics sv".into()));
+            }
             let a = fold_const_inner(lhs, consts, self_name, helpers, call_stack)?;
             // Logical operators are short-circuiting expressions. Validate the
             // RHS shape before deciding whether to evaluate it, so unresolved
