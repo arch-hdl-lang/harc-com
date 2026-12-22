@@ -2213,6 +2213,18 @@ fn lower_program_impl(
     file: &SourceFile,
     diagnostics: LowerDiagnosticRecorder,
 ) -> Result<TbProgram, LowerError> {
+    let mut prepared = file.clone();
+    if let Err(error) = crate::component_namespace::normalize(std::slice::from_mut(&mut prepared)) {
+        return Err(LowerError::Invalid(error.render(std::slice::from_ref(file))));
+    }
+    if let Err(error) = crate::component_privacy::validate(std::slice::from_ref(&prepared)) {
+        return Err(LowerError::Invalid(error.render(std::slice::from_ref(&prepared))));
+    }
+    crate::component_namespace::fold_associated(&mut prepared);
+    if let Err(error) = crate::component_namespace::specialize_component_aspects(&mut prepared) {
+        return Err(LowerError::Invalid(error.render(std::slice::from_ref(&prepared))));
+    }
+    let file = &prepared;
     // Testbench desugaring turns fields into test-owned storage and does not
     // retain handle qualifiers. Reject unsupported qualifiers before that
     // transformation, rather than silently constructing an owned value.
@@ -2705,6 +2717,17 @@ fn lower_program_impl(
     // `emit_record_struct`, exactly as transactions do), so a `let r : S`
     // resolves `S` via `record_ids` and every record-local op (`RecordInit`
     // / `RecordFieldWrite` / `Expr::RecordField`) works for free.
+    let guarded_transactions: HashSet<_> = record_order
+        .iter()
+        .filter_map(|(_, item)| match item {
+            Item::Transaction(t)
+                if t.body.iter().any(|item| matches!(item, crate::ast::TxnBodyItem::When(_))) =>
+            {
+                record_ids.get(&t.name.name).copied()
+            }
+            _ => None,
+        })
+        .collect();
     let mut record_schemas: Vec<RecordSchema> = Vec::new();
     for (source_id, it) in record_order {
         let schema = match it {
@@ -2726,6 +2749,15 @@ fn lower_program_impl(
             )?,
             _ => unreachable!("record_order holds only transactions and structs"),
         };
+        for field in &schema.fields {
+            if matches!(field.ty, IrType::Record(id) if guarded_transactions.contains(&id)) {
+                return Err(not_implemented(
+                    &format!("nested transaction with `when` subtype blocks in field `{}.{}`", schema.name, field.name),
+                    "guarded transactions must be randomized directly; v1 drops guards when randomizing an enclosing record",
+                    V1Status::SilentlyMisLowers,
+                ));
+            }
+        }
         record_schemas.push(schema);
     }
     // Reject recursive / mutually-recursive nested records: an outer struct

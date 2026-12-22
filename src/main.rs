@@ -11,6 +11,8 @@ use std::time::Instant;
 mod trace_merge;
 mod probe_width;
 
+static WARN_BARE_RANGES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 #[derive(Parser, Debug)]
 #[command(
     name = "harc",
@@ -18,6 +20,9 @@ mod probe_width;
     about = "HARC verification language compiler"
 )]
 struct Cli {
+    /// Suppress warnings about bare `..` numeric loop and constraint sum ranges.
+    #[arg(long, global = true)]
+    allow_bare_ranges: bool,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -609,6 +614,7 @@ enum GraphCmd {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    WARN_BARE_RANGES.store(!cli.allow_bare_ranges, AtomicOrdering::Relaxed);
     match cli.cmd {
         Cmd::Check { files, ast } => learn_wrap(&files, || cmd_check(files.clone(), ast)),
         Cmd::Fmt { file, write } => cmd_fmt(file, write),
@@ -1469,18 +1475,26 @@ fn require_input_file(path: &std::path::Path, flag: Option<&str>) -> Result<()> 
 
 fn parse_file(path: &PathBuf) -> Result<harc::ast::SourceFile> {
     let src = read_source_file(path, None)?;
-    harc::parser::parse_source_named(path.display().to_string(), &src).map_err(|e| {
-        Report::new(e).with_source_code(NamedSource::new(path.display().to_string(), src))
-    })
+    parse_file_source(path, &src)
 }
 
 fn parse_file_source(path: &PathBuf, src: &str) -> Result<harc::ast::SourceFile> {
-    harc::parser::parse_source_named(path.display().to_string(), src).map_err(|e| {
-        Report::new(e).with_source_code(NamedSource::new(
-            path.display().to_string(),
-            src.to_string(),
-        ))
-    })
+    let (file, loops, sums) = harc::parser::parse_source_with_range_diagnostics(path.display().to_string(), src).map_err(|e| {
+        Report::new(e).with_source_code(NamedSource::new(path.display().to_string(), src.to_string()))
+    })?;
+    if WARN_BARE_RANGES.load(AtomicOrdering::Relaxed) {
+        for (span, sum) in loops.into_iter().map(|s| (s, false)).chain(sums.into_iter().map(|s| (s, true))) {
+            let prefix = &src[..span.start as usize];
+            let line = prefix.bytes().filter(|b| *b == b'\n').count() + 1;
+            let column = prefix.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+            if sum {
+                eprintln!("{}:{line}:{column}: warning[bare-range]: bare `..` in a constraint sum now includes the upper endpoint. Use `..=` for the current inclusive sum or `..<` for the previous half-open sum. Suppress with --allow-bare-ranges.", path.display());
+                continue;
+            }
+            eprintln!("{}:{line}:{column}: warning[bare-range]: `..` includes the upper bound (changed from half-open in June 2026); replace `..` with `..=` to preserve endpoint inclusion, or use `..<` to exclude the upper bound. Suppress with --allow-bare-ranges.", path.display());
+        }
+    }
+    Ok(file)
 }
 
 fn validate_semantics(file: &harc::ast::SourceFile) -> Result<()> {
@@ -1651,8 +1665,9 @@ fn cmd_check(files: Vec<PathBuf>, ast: bool) -> Result<()> {
         }
         parsed_files.push(parsed);
     }
-    // Qualified `extend` targets resolve across the explicit input files.
-    // Imported declarations are additionally validated by language merging.
+    let extra = resolve_use_imports(&parsed_files, files.first())?;
+    parsed_files.extend(extra);
+    // Resolve qualified extends against explicit and strictly imported sources.
     let all: Vec<&harc::ast::SourceFile> = parsed_files.iter().collect();
     if let Err(e) = harc::codegen::merge::validate_extend_targets(&all) {
         let source = all.iter().find_map(|f| f.source_for_id(e.source)).cloned();
@@ -1664,8 +1679,6 @@ fn cmd_check(files: Vec<PathBuf>, ast: bool) -> Result<()> {
             None => report,
         });
     }
-    let extra = resolve_use_imports(&parsed_files, files.first())?;
-    parsed_files.extend(extra);
     report_component_copy_warnings(&parsed_files);
     let merged =
         harc::codegen::merge::merge_for_check(parsed_files).map_err(|e| miette::miette!("{e}"))?;
@@ -1722,7 +1735,7 @@ fn cmd_dump_ir(files: Vec<PathBuf>, pass: Option<String>, profile: Option<String
     let mut all_files = parsed_files;
     all_files.extend(extra_files);
     report_component_copy_warnings(&all_files);
-    let merged = harc::codegen::merge::merge_for_sim(all_files, None)
+    let merged = harc::codegen::merge::merge_for_analysis(all_files, None)
         .map_err(|e| miette::miette!("{}", e))?;
     validate_semantics(&merged)?;
     let prog = lower_tbir(&merged)?;
@@ -2908,7 +2921,7 @@ fn cmd_sim(
     let parse_elapsed = parse_elapsed + imports_started.elapsed();
 
     let merge_started = Instant::now();
-    let merged = harc::codegen::merge::merge_for_sim(all_files, test.as_deref())
+    let merged = harc::codegen::merge::merge_for_analysis(all_files, test.as_deref())
         .map_err(|e| miette::miette!("{}", e))?;
     validate_semantics(&merged)?;
     let merge_elapsed = merge_started.elapsed();
