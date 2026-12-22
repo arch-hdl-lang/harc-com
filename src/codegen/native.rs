@@ -273,7 +273,7 @@ pub fn emit_common_split(
         return Err(EmitError(error.render(std::slice::from_ref(&prepared))));
     }
     crate::component_namespace::fold_associated(&mut prepared);
-    if let Err(error) = crate::component_namespace::specialize_component_aspects(&mut prepared) {
+    if let Err(error) = crate::component_namespace::specialize_component_aspects(&mut prepared, true) {
         return Err(EmitError(error.render(std::slice::from_ref(&prepared))));
     }
     let file = &prepared;
@@ -1456,7 +1456,7 @@ pub fn emit_split_tests_with_file_prefix(
         return Err(EmitError(error.render(std::slice::from_ref(&prepared))));
     }
     crate::component_namespace::fold_associated(&mut prepared);
-    if let Err(error) = crate::component_namespace::specialize_component_aspects(&mut prepared) {
+    if let Err(error) = crate::component_namespace::specialize_component_aspects(&mut prepared, true) {
         return Err(EmitError(error.render(std::slice::from_ref(&prepared))));
     }
     let file = &prepared;
@@ -2592,7 +2592,7 @@ fn emit_with_opts_and_probe_catalog(
         return Err(EmitError(error.render(std::slice::from_ref(&prepared))));
     }
     crate::component_namespace::fold_associated(&mut prepared);
-    if let Err(error) = crate::component_namespace::specialize_component_aspects(&mut prepared) {
+    if let Err(error) = crate::component_namespace::specialize_component_aspects(&mut prepared, true) {
         return Err(EmitError(error.render(std::slice::from_ref(&prepared))));
     }
     let file = &prepared;
@@ -2773,6 +2773,13 @@ pub(crate) fn collect_called_method_names(
             return;
         }
         match &*e.kind {
+            ExprKind::String(value) if include_bare => {
+                for capture in crate::codegen::source_transform::process_interp(value).1 {
+                    if let Ok(expr) = crate::parser::parse_expr_fragment_complete(&capture.expr) {
+                        visit_expr(&expr, out, include_bare);
+                    }
+                }
+            }
             ExprKind::Field { target, .. }
             | ExprKind::Cast { expr: target, .. }
             | ExprKind::Unary { expr: target, .. }

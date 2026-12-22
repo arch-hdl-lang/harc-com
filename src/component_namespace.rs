@@ -1462,19 +1462,25 @@ pub fn fold_associated(file: &mut SourceFile) {
 
 /// Materialize a component graph for each distinct test activation set.
 /// Run only after source-level privacy validation and associated folding.
-pub fn specialize_component_aspects(file: &mut SourceFile) -> Result<(), NamespaceError> {
+pub fn specialize_component_aspects(
+    file: &mut SourceFile,
+    order_native_methods: bool,
+) -> Result<(), NamespaceError> {
+    type AspectPackages = HashMap<String, Vec<(Item, SourceId)>>;
+    type SourcedExtension = (ExtendDecl, SourceId);
     // Lower type-wide aspect hooks into the specialized receiver's methods.
     // Separate helpers give hook bodies their own lexical scope, so method
     // locals cannot shadow the hook's parameters or component members.
     fn install_type_hooks(
         owner: &str,
         items: &mut Vec<ComponentItem>,
-        hooks: Vec<OnHandler>,
+        hooks: Vec<(OnHandler, SourceId)>,
         source: SourceId,
+        order_native_methods: bool,
+        active: bool,
     ) -> Result<(), NamespaceError> {
         let mut by_method: HashMap<String, Vec<(HookSide, HookableMethod)>> = HashMap::new();
-        for (index, h) in hooks.into_iter().enumerate() {
-            let hook_source = h.body.stmt_sources.first().copied().unwrap_or(source);
+        for (index, (h, hook_source)) in hooks.into_iter().enumerate() {
             let parts = Rewrite::expr_path(&h.event).unwrap_or_default();
             let valid = parts.len() == 2 && parts[0].name == owner;
             if !valid || h.hook.is_none() {
@@ -1500,7 +1506,7 @@ pub fn specialize_component_aspects(file: &mut SourceFile) -> Result<(), Namespa
             let helper = HookableMethod {
                 visibility: MemberVisibility::Private,
                 name: Ident {
-                    name: encode(&format!("$aspect-hook:{index}")),
+                    name: encode(&format!("$aspect-hook:{active}:{index}")),
                     span: h.span,
                 },
                 params: m.params.clone(),
@@ -1573,6 +1579,9 @@ pub fn specialize_component_aspects(file: &mut SourceFile) -> Result<(), Namespa
             m.body = Block::with_sources(stmts, sources, m.body.span);
         }
         items.extend(helpers);
+        if !order_native_methods {
+            return Ok(());
+        }
         // Native component methods are emitted as lambdas in declaration
         // order. Sort the specialized methods so hooks can call existing
         // component methods and existing methods can call hooked methods.
@@ -1624,24 +1633,24 @@ pub fn specialize_component_aspects(file: &mut SourceFile) -> Result<(), Namespa
     }
     fn activate(
         name: String,
-        packages: &HashMap<String, Vec<Item>>,
+        packages: &AspectPackages,
         seen: &mut HashSet<String>,
         order: &mut Vec<String>,
-        extensions: &mut Vec<ExtendDecl>,
+        extensions: &mut Vec<SourcedExtension>,
     ) {
         if !seen.insert(name.clone()) {
             return;
         }
         order.push(name.clone());
-        for item in packages.get(&name).into_iter().flatten() {
+        for (item, source) in packages.get(&name).into_iter().flatten() {
             match item {
-                Item::Extend(e) => extensions.push(e.clone()),
+                Item::Extend(e) => extensions.push((e.clone(), *source)),
                 Item::Apply(a) => activate(path(&a.path), packages, seen, order, extensions),
                 _ => {}
             }
         }
     }
-    fn packages(items: &[Item], prefix: &str, out: &mut HashMap<String, Vec<Item>>) {
+    fn packages(items: &[Item], prefix: &str, source: SourceId, out: &mut AspectPackages) {
         for item in items {
             if let Item::Package(p) = item {
                 let name = if prefix.is_empty() {
@@ -1651,13 +1660,15 @@ pub fn specialize_component_aspects(file: &mut SourceFile) -> Result<(), Namespa
                 };
                 out.entry(name.clone())
                     .or_default()
-                    .extend(p.items.iter().cloned());
-                packages(&p.items, &name, out);
+                    .extend(p.items.iter().cloned().map(|item| (item, source)));
+                packages(&p.items, &name, source, out);
             }
         }
     }
     let mut pkgs = HashMap::new();
-    packages(&file.items, "", &mut pkgs);
+    for (i, item) in file.items.iter().enumerate() {
+        packages(std::slice::from_ref(item), "", file.item_source(i), &mut pkgs);
+    }
     let mut globals = HashSet::new();
     let mut global_ext = Vec::new();
     let mut global_order = Vec::new();
@@ -1717,7 +1728,7 @@ pub fn specialize_component_aspects(file: &mut SourceFile) -> Result<(), Namespa
                 &mut Vec::new(),
                 &mut xs,
             );
-            if xs.iter().any(|e| {
+            if xs.iter().any(|(e, _)| {
                 e.target
                     .segments
                     .first()
@@ -1778,7 +1789,7 @@ pub fn specialize_component_aspects(file: &mut SourceFile) -> Result<(), Namespa
                 &mut Vec::new(),
                 &mut xs,
             );
-            for e in xs {
+            for (e, _) in xs {
                 if e.target.segments.len() != 1
                     || !originals.iter().any(|(i, _)| {
                         component_name(i).is_some_and(|n| n.name == e.target.segments[0].name)
@@ -1815,7 +1826,7 @@ pub fn specialize_component_aspects(file: &mut SourceFile) -> Result<(), Namespa
         // behavior for other kinds of aspects.
         let extensions: Vec<_> = extensions
             .into_iter()
-            .filter(|e| {
+            .filter(|(e, _)| {
                 e.target.segments.len() == 1
                     && originals.iter().any(|(i, _)| {
                         component_name(i).is_some_and(|n| n.name == e.target.segments[0].name)
@@ -1841,45 +1852,62 @@ pub fn specialize_component_aspects(file: &mut SourceFile) -> Result<(), Namespa
                 let old = component_name(&cloned).unwrap().name.clone();
                 let mut members = Vec::new();
                 let mut hooks = Vec::new();
-                for ext in &extensions {
-                    if ext.target.segments[0].name == old {
-                        match &ext.body {
-                            ExtendBody::Component(xs) => members.extend(xs.clone()),
-                            ExtendBody::Test(xs) => {
-                                for x in xs {
-                                    if let TestItem::Stmt(Stmt {
-                                        kind: StmtKind::On(h),
-                                        ..
-                                    }) = x
-                                    {
-                                        members.push(ComponentItem::OnHandler(h.clone()));
-                                    }
+                for (ext, ext_source) in &extensions {
+                    if ext.target.segments[0].name != old {
+                        continue;
+                    }
+                    let mut add = |member: &ComponentItem| match member {
+                        ComponentItem::OnHandler(h) if h.hook.is_some() => {
+                            hooks.push((h.clone(), *ext_source));
+                        }
+                        _ => members.push(member.clone()),
+                    };
+                    match &ext.body {
+                        ExtendBody::Component(xs) => {
+                            for member in xs { add(member); }
+                        }
+                        ExtendBody::Test(xs) => {
+                            for item in xs {
+                                if let TestItem::Stmt(Stmt { kind: StmtKind::On(h), .. }) = item {
+                                    add(&ComponentItem::OnHandler(h.clone()));
                                 }
                             }
-                            _ => {}
                         }
+                        ExtendBody::TxnLike(_) => {}
                     }
                 }
-                members.retain(|member| {
-                    if let ComponentItem::OnHandler(h) = member {
-                        if h.hook.is_some() {
-                            hooks.push(h.clone());
-                            return false;
-                        }
-                    }
-                    true
-                });
-                let (name, items) = match &mut cloned {
+                let (name, items, active) = match &mut cloned {
                     Item::Agent(c) | Item::Env(c) | Item::Scoreboard(c) | Item::Sequencer(c) => {
-                        (&mut c.name, &mut c.items)
+                        (&mut c.name, &mut c.items, None)
                     }
-                    Item::Transactor(c) => (&mut c.name, &mut c.items),
+                    Item::Transactor(c) => (&mut c.name, &mut c.items, c.when_active.as_mut()),
                     _ => unreachable!(),
                 };
                 name.name = registry.names[&old].clone();
                 items.extend(members);
                 if !hooks.is_empty() {
-                    install_type_hooks(&old, items, hooks, *src)?;
+                    if let Some(active) = active {
+                        let (active_hooks, regular_hooks): (Vec<_>, Vec<_>) =
+                            hooks.into_iter().partition(|(hook, _)| {
+                                let parts = Rewrite::expr_path(&hook.event).unwrap_or_default();
+                                parts.len() == 2
+                                    && active.iter().any(|item| {
+                                        matches!(item, ComponentItem::Hookable(m)
+                                            if m.is_hookable && m.name.name == parts[1].name)
+                                    })
+                            });
+                        if !active_hooks.is_empty() {
+                            install_type_hooks(
+                                &old, active, active_hooks, *src, order_native_methods, true,
+                            )?;
+                        }
+                        hooks = regular_hooks;
+                    }
+                    if !hooks.is_empty() {
+                        install_type_hooks(
+                            &old, items, hooks, *src, order_native_methods, false,
+                        )?;
+                    }
                 }
                 registry.members.insert(
                     name.name.clone(),
@@ -2001,7 +2029,7 @@ pub fn specialize_component_aspects(file: &mut SourceFile) -> Result<(), Namespa
                 let mut xs = Vec::new();
                 activate(path(&a.path), &pkgs, &mut visited, &mut Vec::new(), &mut xs);
                 !xs.is_empty()
-                    && xs.iter().all(|e| {
+                    && xs.iter().all(|(e, _)| {
                         e.target.segments.len() == 1
                             && originals.iter().any(|(i, _)| {
                                 component_name(i)

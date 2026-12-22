@@ -50,8 +50,15 @@ body only. A test's `apply` activates the package's component extensions for
 that test. Other tests retain their own component implementations. Both code
 generators support test-scope activation. Component-local and file-scope
 activation of package component extensions remains unsupported and reports
-an error. Scoped type hook registrations using `on Type.method pre/post`
-are also rejected during code generation. Direct associated extensions are
-supported by both code generators.
+an error.
+
+A test-applied component extension can add `on Type.method pre/post`
+handlers for its own type's hookable methods. Each handler runs on the
+receiver instance, with the method's parameters and the declaring type's
+private access. Handlers on the same side run in activation order. Post
+handlers see the parameter values at fallthrough. Explicit returns bypass
+post handlers, as with existing method hooks. Native code generation
+rejects cyclic local method dependencies in components with these hooks.
+Direct associated extensions are supported by both code generators.
 Existing restrictions on reference fields still apply (the v1 backend does
 not support them).

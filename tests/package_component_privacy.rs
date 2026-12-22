@@ -641,6 +641,43 @@ end test Example
 }
 
 #[test]
+fn invalid_scoped_hook_targets_report_the_aspect_source() {
+    for (target, expected) in [
+        ("P.Vault.read_value", "names no hookable method"),
+        ("Q.Vault.read_value", "on its own component type"),
+    ] {
+        let aspect = format!(
+            r#"
+package Aspect
+    extend P.Vault
+        on {target} pre
+        end on
+    end extend P.Vault
+end package Aspect
+"#,
+        );
+        let uses = r#"
+test Example
+    apply Aspect
+    let dut : Top
+    let p : P.Vault
+end test Example
+"#;
+        let merged = harc::codegen::merge::merge_for_sim(
+            vec![
+                parse("types.harc", TYPES),
+                parse("invalid-hook.harc", &aspect),
+                parse("use.harc", uses),
+            ],
+            None,
+        )
+        .unwrap();
+        let err = harc::ir::lower::lower_program(&merged).unwrap_err().to_string();
+        assert!(err.contains("invalid-hook.harc") && err.contains(expected), "{err}");
+    }
+}
+
+#[test]
 fn scoped_type_hooks_are_isolated_across_instances_and_tests() {
     let available = std::process::Command::new("verilator")
         .arg("--version")
@@ -654,6 +691,9 @@ fn scoped_type_hooks_are_isolated_across_instances_and_tests() {
 domain SysDomain
     freq_mhz: 100
 end domain SysDomain
+transaction Payload
+    n : uint<8>
+end transaction Payload
 package P
     agent Vault
         private value : uint<32> default 1
@@ -664,13 +704,27 @@ package P
             v = (v + 1).trunc<8>()
             value = (value * 10 + v).trunc<32>()
         end set
+        hookable put(payload: Payload)
+            value = payload.n.resize<32>()
+        end put
         hookable result(v: uint<8>) -> uint<8>
             return v
         end result
-        function read_value() -> uint<32>
+        hookable read_value() -> uint<32>
             return value
-        end function read_value
+        end read_value
     end agent Vault
+    transactor Driver
+        private hits : uint<8> default 0
+        when active
+            hookable go()
+                hits = (hits + 1).trunc<8>()
+            end go
+        end when
+        function count() -> uint<8>
+            return hits
+        end function count
+    end transactor Driver
 end package P
 package Q
     agent Vault
@@ -688,7 +742,8 @@ end package Q
 package Aspect
     extend P.Vault
         on P.Vault.set pre
-            value = (read_value() * 10 + 3).trunc<32>()
+            log(info, "before ${read_value()}")
+            value = (value * 10 + 3).trunc<32>()
         end on
         on P.Vault.result pre
             value = (value + 1).trunc<32>()
@@ -696,20 +751,56 @@ package Aspect
         on P.Vault.result post
             value = (value + 100).trunc<32>()
         end on
+        on P.Vault.put post
+            value = (value + payload.n).trunc<32>()
+        end on
+    end extend P.Vault
+    extend P.Driver
+        on P.Driver.go post
+            hits = (hits + 2).trunc<8>()
+        end on
+    end extend P.Driver
+end package Aspect
+package Later
+    extend P.Vault
+        on P.Vault.read_value pre
+            log(info, "read value")
+        end on
+        on P.Vault.set pre
+            assert value % 10 == 3 else fail("pre hook activation order")
+        end on
         on P.Vault.set post
             value = (value * 10 + v).trunc<32>()
         end on
     end extend P.Vault
-end package Aspect
+end package Later
+package Combined
+    apply Aspect
+    apply Later
+end package Combined
 testbench Bench
     dut : Top
     a : P.Vault
     b : P.Vault
     q : Q.Vault
+    driver : P.Driver active
 end testbench Bench
 impl Active for Bench
+    apply Combined
     apply Aspect
+    apply Later
+    clock clk = SysDomain
     run
+        on a.set pre
+            if v == 2
+                assert a.read_value() == 1 else fail("ordinary pre hook timing")
+            end if
+        end on
+        on a.set post
+            if v == 3
+                assert a.read_value() == 1333 else fail("ordinary post hook timing")
+            end if
+        end on
         a.set(2)
         b.set(4)
         q.set(6)
@@ -720,15 +811,24 @@ impl Active for Bench
         assert a.read_value() == 13333 else fail("early return")
         assert a.result(7) == 7 else fail("return value")
         assert a.read_value() == 13334 else fail("return skips post")
+        let request : Payload
+        request.n = 7
+        a.put(request)
+        assert a.read_value() == 14 else fail("record payload")
+        driver.go()
+        assert driver.count() == 3 else fail("when-active hook")
         log(info, "ACTIVE PASSED")
     end run
 end impl Active
 impl Plain for Bench
+    clock clk = SysDomain
     run
         a.set(2)
         b.set(4)
         assert a.read_value() == 13 else fail("plain a")
         assert b.read_value() == 15 else fail("plain b")
+        driver.go()
+        assert driver.count() == 1 else fail("plain when-active method")
         log(info, "PLAIN PASSED")
     end run
 end impl Plain
@@ -739,6 +839,17 @@ end impl Plain
     let u = dir.join("use.harc");
     std::fs::write(&t, types).unwrap();
     std::fs::write(&u, uses).unwrap();
+    let checked = std::process::Command::new(env!("CARGO_BIN_EXE_harc"))
+        .arg("check")
+        .arg(&t)
+        .arg(&u)
+        .output()
+        .unwrap();
+    assert!(
+        checked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&checked.stderr)
+    );
     for (backend, layout) in [
         ("v1", "self-contained"),
         ("v1", "common"),
