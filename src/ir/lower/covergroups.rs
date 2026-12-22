@@ -1023,6 +1023,7 @@ fn lower_point_target(
                             consts,
                         )?;
                         let kind = match name.name.as_str() {
+                            "trunc" if src_width.is_none() => WidthCastKind::TruncMethod,
                             "trunc" => WidthCastKind::Trunc,
                             "zext" => WidthCastKind::Zext,
                             "sext" => WidthCastKind::Sext,
@@ -1103,16 +1104,16 @@ fn cover_lowered_signed(e: &Expr) -> bool {
     }
 }
 
-/// The width-method direction rule (`.zext<N>()` / `.sext<N>()` must not
-/// narrow) for a receiver whose width only the emitter knows — a hook
-/// parameter, its record field, a DUT port. Same rule and wording as
-/// procedural code and `cover_width_arg`.
-pub(crate) fn late_extension_direction_violation(
+/// Check a width method once the emitter knows the receiver width, such as
+/// for a hook parameter, a field of its record, or a DUT port. Ordinary
+/// unsigned casts and internal masks use `Trunc` and have no direction rule.
+pub(crate) fn late_width_method_direction_violation(
     kind: WidthCastKind,
     width: u32,
     src_width: u32,
 ) -> Option<String> {
     let method = match kind {
+        WidthCastKind::TruncMethod => "trunc",
         WidthCastKind::Zext => "zext",
         WidthCastKind::Sext => "sext",
         WidthCastKind::Trunc | WidthCastKind::Resize => return None,
