@@ -5939,7 +5939,7 @@ impl TbirRandomizeEmitter {
                     return false;
                 };
                 match &*index.kind {
-                    ExprKind::RangeLit { lo, hi, end } => (field, lo.as_ref(), hi.as_ref(), *end),
+                    ExprKind::RangeLit { lo, hi, end } => (field, lo.as_ref(), hi.as_ref(), end.unwrap_or(RangeEnd::Inclusive)),
                     _ => {
                         self.errors.push(
                             "`sum(list[index])` constraints require a range slice like `sum(items[0..<items.len()])`".into(),
@@ -5953,7 +5953,7 @@ impl TbirRandomizeEmitter {
                 let Some(field) = list_field_name_from_expr(arg, field_info, target_root) else {
                     return false;
                 };
-                (field, None, None, None)
+                (field, None, None, RangeEnd::Inclusive)
             }
         };
         self.emit_constraint_list_sum(
@@ -5974,7 +5974,7 @@ impl TbirRandomizeEmitter {
         field: &str,
         lo: Option<&Expr>,
         hi: Option<&Expr>,
-        end: Option<RangeEnd>,
+        end: RangeEnd,
         field_info: &std::collections::HashMap<String, TxnFieldInfo>,
         width: u32,
         target_root: Option<&str>,
@@ -5992,9 +5992,9 @@ impl TbirRandomizeEmitter {
             .and_then(|h| list_len_call_field_name(h, field_info, target_root))
             .as_deref()
             == Some(field);
-        if end.is_some() && ((lo.is_some() && lo_const.is_none())
-            || (hi.is_some() && hi_const.is_none() && !hi_is_len)) {
-            self.errors.push("explicit constraint sum bounds require nonnegative integer literals or the list length as the upper endpoint".into());
+        if (lo.is_some() && lo_const.is_none())
+            || (hi.is_some() && hi_const.is_none() && !hi_is_len) {
+            self.errors.push("constraint sum bounds require nonnegative integer literals or the list length as the upper endpoint".into());
             return;
         }
         write!(self.out, "(").ok();
@@ -6004,14 +6004,14 @@ impl TbirRandomizeEmitter {
                 continue;
             }
             if let Some(hi) = hi_const {
-                if i > hi || (i == hi && end != Some(RangeEnd::Inclusive)) {
+                if i > hi || (i == hi && end != RangeEnd::Inclusive) {
                     continue;
                 }
             }
             if emitted {
                 write!(self.out, " + ").ok();
             }
-            if hi_is_len || hi.is_none() || end == Some(RangeEnd::Inclusive) {
+            if hi_is_len || hi.is_none() || end == RangeEnd::Inclusive {
                 write!(
                     self.out,
                     "z3::ite(z3::ugt(_z_{}_len, _ctx.bv_val((uint64_t){i}, {})), _z_{}_{i}, _ctx.bv_val((uint64_t)0, {}))",
