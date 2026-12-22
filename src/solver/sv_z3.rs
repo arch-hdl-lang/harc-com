@@ -20,7 +20,7 @@ pub(crate) fn predicate(
     Ok(truth(&render(clause, field)?, clause.ty.width))
 }
 
-fn render(
+pub(crate) fn render(
     expr: &TypedExpr,
     field: &impl Fn(LocalId, u32) -> Option<String>,
 ) -> Result<String, SizingError> {

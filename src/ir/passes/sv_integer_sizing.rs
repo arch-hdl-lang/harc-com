@@ -292,7 +292,7 @@ pub fn run(program: &TbProgram) -> SizingReport {
                 let IrType::Record(id) = local.ty else {
                     return None;
                 };
-                program.records.get(id.index())
+                Some(id)
             });
             let result = record
                 .ok_or((
@@ -307,6 +307,7 @@ pub fn run(program: &TbProgram) -> SizingReport {
                         &program.records,
                         &|id| types.get(&id).cloned(),
                         program.sv_constants.as_ref(),
+                        &program.sv_relations,
                     )
                 });
             report.constraints.push(ConstraintSizing {

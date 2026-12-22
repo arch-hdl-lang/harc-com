@@ -1,0 +1,57 @@
+const KEEP_VALUE : uint<8> = 7
+
+relation IsExpected(value) = value == KEEP_VALUE
+relation Expected(value : uint<8>) = IsExpected(value)
+
+transaction RelationSample
+    fixed : uint<8>
+    shifted : uint<64>
+    logical : sint<8>
+    wide : uint<128>
+    wrapped : uint<8>
+    keep Expected(fixed)
+end transaction RelationSample
+
+transaction AReference
+    value : uint<128> default 128'h80000000000000000000000000000001
+end transaction AReference
+
+relation Fill(r : RelationSample, amount : uint<64>, neg : sint<8>, source : AReference)
+    r.shifted == amount
+    r.logical == (neg >> 1)
+    r.wide == source.value
+end relation Fill
+
+relation Wrap(r : RelationSample, narrow : uint<8>) = r.wrapped == narrow
+relation Nested(r, amount : uint<64>, neg : sint<8>, source : AReference) =
+    Fill(r, amount, neg, source) && !Expected(r.wrapped)
+
+testbench RelationSvTb
+    dut : Top
+end testbench RelationSvTb
+
+impl RelationSvTest for RelationSvTb
+    run
+        let sample : RelationSample
+        let source : AReference
+        let KEEP_VALUE : uint<8> = 55
+        let one : uint<8> = 1
+        let neg : sint<8> = -128
+        let count : uint<8> = 1
+        while count < 3
+            let inferred = count + 0
+            wait 1 cycle
+            randomize(sample) with
+                Nested(sample, amount = (one << 40) + inferred, neg = neg, source = source)
+                Wrap(sample, 16'h0100 + inferred)
+            end randomize
+            assert sample.fixed == 7 else fail("keep declaration scope")
+            assert sample.shifted == 64'h0000010000000000 + count else fail("formal argument context")
+            assert sample.logical == 64 else fail("signed relation argument")
+            assert sample.wide == source.value else fail("wide captured field through record formal")
+            assert sample.wrapped == count else fail("argument truncated before use")
+            count = count + 1
+        end while
+        log(info, "SV_RELATIONS_PASS")
+    end run
+end impl RelationSvTest

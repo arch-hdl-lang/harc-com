@@ -3670,6 +3670,10 @@ impl TbirRandomizeEmitter {
                 return;
             }
             let field = |id: crate::ir::LocalId, width: u32| {
+                let value = crate::constraints::sv::relation_value_index(id);
+                if let Some(operand) = sv.relation_values.get(value) {
+                    return (operand.ty.width == width).then(|| format!("_harc_sv_relation_{value}"));
+                }
                 if let Some((name, _)) = sv.fields.get(id.index()) {
                     let info = field_info.get(name)?;
                     return (info.width == width)
@@ -3680,9 +3684,24 @@ impl TbirRandomizeEmitter {
                 let array = crate::codegen::randomize::SV_CAPTURE_ARRAY;
                 Some(format!("harc_z3_bv_value(_ctx, {array}[{capture}], {width})"))
             };
-            let rendered = sv.clauses.iter()
-                .map(|clause| crate::solver::sv_z3::predicate(clause, &field))
-                .collect::<Result<Vec<_>, _>>();
+            let rendered = (|| {
+                let mut values = Vec::with_capacity(sv.relation_values.len());
+                for (index, expr) in sv.relation_values.iter().enumerate() {
+                    // A relation value may only refer to earlier values.
+                    let value = crate::solver::sv_z3::render(expr, &|id, width| {
+                        let dependency = crate::constraints::sv::relation_value_index(id);
+                        if (index..sv.relation_values.len()).contains(&dependency) {
+                            return None;
+                        }
+                        field(id, width)
+                    })?;
+                    values.push(value);
+                }
+                let predicates = sv.clauses.iter()
+                    .map(|clause| crate::solver::sv_z3::predicate(clause, &field))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok::<_, crate::ir::integer_semantics::SizingError>((values, predicates))
+            })();
             match rendered {
                 Ok(rendered) => Some(rendered),
                 Err(error) => {
@@ -4191,7 +4210,11 @@ impl TbirRandomizeEmitter {
                 .copied()
                 .partition(|c| guarded_constraint_guard(c).is_some());
 
-        if let Some(predicates) = sv_predicates {
+        if let Some((values, predicates)) = sv_predicates {
+            for (index, value) in values.iter().enumerate() {
+                self.pad(depth + 1);
+                writeln!(self.out, "const z3::expr _harc_sv_relation_{index} = {value};").ok();
+            }
             for predicate in predicates {
                 self.pad(depth + 1);
                 writeln!(self.out, "_s.add({predicate});").ok();

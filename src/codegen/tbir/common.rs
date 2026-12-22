@@ -934,6 +934,7 @@ fn validate_program_tables(prog: &TbProgram, has_randomize_plan: bool) -> Result
     let TbProgram {
         requires_sv_preparation: _,
         sv_constants: _,
+        sv_relations: _,
         functions: _,
         testbench_types: _,
         testbenches: _,

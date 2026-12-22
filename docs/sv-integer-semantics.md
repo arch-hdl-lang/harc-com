@@ -139,19 +139,32 @@ local, for example `let sample = dut.count_out`. Without interface metadata,
 `check` and `dump-ir` can report that capture's type as unresolved. Record
 `keep` clauses retain their declaration scope.
 
-Direct live DUT references, relation calls, soft constraints, sets/ranges,
+Direct live DUT references, soft constraints, sets/ranges,
 solver directives, field attributes, and aggregate or conditional fields remain
 outside the supported subset. The legacy constraint renderer and the legacy solver descriptor table serve legacy mode.
 SV clauses go directly to the generated Z3 solver, and are visible under
 `dump-ir --pass sv-integer-sizing`.
 
-The constants and runtime capture fixtures run with Verilator and Z3:
+File-scope relations can be called from hard constraints, including nested
+alias and block relations and calls in `keep` clauses. Declared scalar
+parameters supply assignment context to the argument. The converted value is
+then a sizing boundary in the body. Untyped scalar parameters retain the
+argument's self-determined type. Record parameters bind the solver target or a
+local record snapshot, with direct scalar fields available in the body. Calls
+can pass runtime captures by value, and relation bodies resolve only parameters
+and file-scope constants. Named arguments use declaration order, as in legacy
+constraints. Calls require every argument, and recursive or overly large
+expansions are rejected. The body uses the same scalar hard-constraint subset.
+
+The constants, capture, and relation fixtures run with Verilator and Z3:
 
 ```sh
 harc sim --integer-semantics sv --sv tests/dut/top_counter.sv --top Top \
   tests/fixtures/sv_integer_constants_constraints_test.harc --outdir /tmp/harc-sv-solver
 harc sim --integer-semantics sv --sv tests/dut/top_counter.sv --top Top \
   tests/fixtures/sv_integer_constraint_captures_test.harc --outdir /tmp/harc-sv-captures
+harc sim --integer-semantics sv --sv tests/dut/top_counter.sv --top Top \
+  tests/fixtures/sv_integer_relation_constraints_test.harc --outdir /tmp/harc-sv-relations
 ```
 
 ### Implemented inspection stage
