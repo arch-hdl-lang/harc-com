@@ -1144,18 +1144,28 @@ pub fn diagnostics(files: &[SourceFile]) -> Vec<PrivacyError> {
 }
 fn diagnostics_normalized(files: &[SourceFile]) -> Vec<PrivacyError> {
     let mut errors = Vec::new();
-    let mut model = Model::build(files);
-    let mut global_applies = std::collections::HashSet::new();
+    let model = Model::build(files);
+    let mut file_applies: HashMap<SourceId, Vec<ApplyDecl>> = HashMap::new();
+    let mut test_sources = HashMap::new();
     for file in files {
-        for item in &file.items {
-            if let Item::Apply(apply) = item {
-                model.activate(apply, &mut global_applies);
+        for (i, item) in file.items.iter().enumerate() {
+            match item {
+                Item::Apply(a) => file_applies.entry(file.item_source(i)).or_default().push(a.clone()),
+                Item::Test(t) => { test_sources.insert(t.name.name.clone(), file.item_source(i)); }
+                _ => {}
             }
         }
     }
-    if !model.has_private {
-        return errors;
-    }
+    let scoped_test = |name: &str| {
+        let mut scoped = model.clone();
+        let mut seen = std::collections::HashSet::new();
+        if let Some(source) = test_sources.get(name) {
+            for apply in file_applies.get(source).into_iter().flatten() {
+                scoped.activate(apply, &mut seen);
+            }
+        }
+        scoped.for_test(name, &seen)
+    };
     for file in files {
         for (i, item) in file.items.iter().enumerate() {
             let test_name = match item {
@@ -1166,7 +1176,7 @@ fn diagnostics_normalized(files: &[SourceFile]) -> Vec<PrivacyError> {
                 }
                 _ => None,
             };
-            let scoped = test_name.map(|name| model.for_test(name, &global_applies));
+            let scoped = test_name.map(|name| scoped_test(name));
             let mut w = Walk {
                 model: scoped.as_ref().unwrap_or(&model),
                 owner: None,
@@ -1188,7 +1198,7 @@ fn diagnostics_normalized(files: &[SourceFile]) -> Vec<PrivacyError> {
             let Item::Test(test) = item else {
                 continue;
             };
-            let scoped = model.for_test(&test.name.name, &global_applies);
+            let scoped = scoped_test(&test.name.name);
             let implicit = test.for_testbench.as_ref().map(|n| n.name.clone());
             let mut scope = HashMap::new();
             if let Some(lets) = scoped.test_lets.get(&test.name.name) {

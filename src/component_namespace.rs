@@ -1684,26 +1684,18 @@ pub fn specialize_component_aspects(
     for (i, item) in file.items.iter().enumerate() {
         packages(std::slice::from_ref(item), "", file.item_source(i), &mut pkgs);
     }
-    let mut globals = HashSet::new();
-    let mut global_ext = Vec::new();
-    let mut global_order = Vec::new();
-    for item in &file.items {
+    // File applies belong to the physical source of the test declaration.
+    // SourceFile can be a merged compilation unit with several source IDs.
+    let mut file_applies: HashMap<SourceId, Vec<ApplyDecl>> = HashMap::new();
+    for (i, item) in file.items.iter().enumerate() {
         if let Item::Apply(a) = item {
-            activate(
-                path(&a.path),
-                &pkgs,
-                &mut globals,
-                &mut global_order,
-                &mut global_ext,
-            );
+            file_applies.entry(file.item_source(i)).or_default().push(a.clone());
         }
     }
-    // Component-local activation cannot be represented by a test-wide
-    // specialized type. Keep the diagnostic for these scopes.
+    // Component-local activation remains unsupported.
     for (i, item) in file.items.iter().enumerate() {
         let mut applies = Vec::new();
         match item {
-            Item::Apply(a) => applies.push(a),
             Item::Agent(c) | Item::Env(c) | Item::Scoreboard(c) | Item::Sequencer(c) => {
                 applies.extend(c.items.iter().filter_map(|x| match x {
                     ComponentItem::Apply(a) => Some(a),
@@ -1754,7 +1746,7 @@ pub fn specialize_component_aspects(
             }
         }
     }
-    if !file.items.iter().any(|item| {
+    if file_applies.is_empty() && !file.items.iter().any(|item| {
         matches!(item, Item::Test(test) if test.items.iter().any(|i| matches!(i, TestItem::Apply(_))))
     }) {
         return Ok(());
@@ -1786,9 +1778,12 @@ pub fn specialize_component_aspects(
         let Item::Test(test) = item else {
             continue;
         };
-        let mut seen = globals.clone();
-        let mut extensions = global_ext.clone();
-        let mut key = global_order.clone();
+        let mut seen = HashSet::new();
+        let mut extensions = Vec::new();
+        let mut key = Vec::new();
+        for a in file_applies.get(source).into_iter().flatten() {
+            activate(path(&a.path), &pkgs, &mut seen, &mut key, &mut extensions);
+        }
         for t in &test.items {
             if let TestItem::Apply(a) = t {
                 activate(path(&a.path), &pkgs, &mut seen, &mut key, &mut extensions);
@@ -2062,6 +2057,25 @@ pub fn specialize_component_aspects(
         test.items = keep_items;
         test.item_sources = keep_sources;
     }
+    let mut kept = Vec::new();
+    let mut sources = Vec::new();
+    for (item, source) in std::mem::take(&mut file.items).into_iter().zip(std::mem::take(&mut file.item_sources)) {
+        let consumed = if let Item::Apply(a) = &item {
+            let mut xs = Vec::new();
+            activate(path(&a.path), &pkgs, &mut HashSet::new(), &mut Vec::new(), &mut xs);
+            !xs.is_empty() && xs.iter().all(|(e, _, _)| {
+                e.target.segments.len() == 1 && originals.iter().any(|(i, _)| {
+                    component_name(i).is_some_and(|n| n.name == e.target.segments[0].name)
+                })
+            })
+        } else { false };
+        if !consumed {
+            kept.push(item);
+            sources.push(source);
+        }
+    }
+    file.items = kept;
+    file.item_sources = sources;
     for (item, source) in additions {
         file.items.push(item);
         file.item_sources.push(source);
