@@ -2221,7 +2221,7 @@ fn lower_program_impl(
         return Err(LowerError::Invalid(error.render(std::slice::from_ref(&prepared))));
     }
     crate::component_namespace::fold_associated(&mut prepared);
-    if let Err(error) = crate::component_namespace::specialize_component_aspects(&mut prepared) {
+    if let Err(error) = crate::component_namespace::specialize_component_aspects(&mut prepared, false) {
         return Err(LowerError::Invalid(error.render(std::slice::from_ref(&prepared))));
     }
     let file = &prepared;
