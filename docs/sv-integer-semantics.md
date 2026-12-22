@@ -1,0 +1,150 @@
+# Integral expression contract for #941
+
+**Status: proposed target semantics, not implemented HARC behavior.** This first
+stage establishes the contract and executable SystemVerilog reference cases.
+Passing the SV oracle does not establish HARC conformance. Subsequent compiler
+changes must compare HARC results against these cases before switching defaults.
+
+Issue: https://github.com/arch-hdl-lang/harc-com/issues/941
+
+## Scope and authority
+
+Adopt SystemVerilog integral sizing and signedness for ordinary, supported
+two-state expressions. IEEE 1800 sections 11.6–11.8 define sizing and evaluation;
+section 11.4 defines individual operators. The reference edition for this
+contract is IEEE 1800-2017, available at
+https://rfsoc.mit.edu/6S965/_static/F24/documentation/1800-2017.pdf.
+Four-state X/Z propagation, SV scheduling, and unsupported SV syntax are outside
+this contract. HARC width methods and wrapping arithmetic remain explicit
+extensions. Simulator outputs corroborate the rules; they do not supersede them.
+
+## Resolution algorithm
+
+1. Determine intrinsic operand widths, literal kinds, and signedness bottom-up.
+2. Determine expression width from its operator and applicable surrounding
+   context, including assignment destinations. A narrow destination does not
+   force wider operands to be evaluated narrowly.
+3. Determine expression signedness using the operator rules. Destination
+   signedness does not simply replace expression signedness.
+4. Propagate resolved width and type to context-determined operands, stopping
+   at self-determined boundaries. Extend operands before evaluating operators.
+5. Evaluate at the resolved operation width, then apply the destination
+   conversion. Preserve these decisions explicitly in typed IR.
+
+Parentheses affect grouping, not sizing boundaries. Shift counts do not widen
+the shifted value. A count's declared width must not change a result for the
+same numerical count. Counts must not be truncated before checking overshifts.
+SV treats shift counts as unsigned; a negative signed bit pattern therefore
+denotes a large count, not a shift in the opposite direction.
+
+### Operator rules
+
+`L(x)` denotes intrinsic width; context may enlarge the indicated width where
+the operator is context-determined. Signed below means the resolved expression
+type after the standard's propagation rules, not merely a declaration token.
+
+| Operator family | Intrinsic result width | Signedness and propagation |
+| --- | --- | --- |
+| Ordinary binary arithmetic and bitwise | `max(L(a), L(b))` | Signed iff both operands signed; propagate applicable result context to both |
+| Unary `+`, `-`, `~` | `L(a)` | Operand signedness; propagate applicable context to operand |
+| `<<`, `>>`, `<<<`, `>>>` | `L(a)` | Left operand signedness; propagate context to left operand only; count self-determined |
+| Equality and relational comparisons | 1 | Unsigned result; compare operands at their common width/type; outer Boolean context does not widen them |
+| Logical operators and reductions | 1 | Unsigned result; operands self-determined |
+| Integral conditional `c ? a : b` | `max(L(a), L(b))` | Signed iff both branches signed; condition self-determined; propagate context to branches |
+| Concatenation | Sum of member widths | Unsigned; each member self-determined |
+| Bit/part selects | Selected width | Unsigned; do not propagate destination width into selected source |
+
+This table covers the integral families relevant to HARC; it does not add
+unsupported syntax automatically. Function arguments and returns use their
+formal assignment contexts. Inferred locals have no artificial destination
+width. Known DUT port types supply assignment context; missing type information
+must be diagnosed when required rather than silently assumed to be 64 bits.
+
+### Shift spellings
+
+- `<<` is logical left shift; vacated bits are zero.
+- `>>` is logical right shift, even on signed data; vacated bits are zero.
+- `<<<` is arithmetic left shift, with the same bit behavior as `<<`.
+- `>>>` fills from the sign bit when the resolved expression is signed;
+  otherwise it zero-fills.
+- Logical shifts by at least the effective width yield zero. Signed arithmetic
+  right overshifts yield sign fill. No C++ undefined shift behavior is allowed.
+
+HARC currently has type-dependent signed `>>` behavior. The eventual SV mode
+must add arithmetic-shift syntax and migrate intended signed arithmetic `>>`
+uses to `>>>`; this documentation/test stage does not change the parser.
+
+### Literals and explicit conversions
+
+Ordinary decimal literals follow SV unsized decimal sizing (at least 32 bits)
+and signedness. HARC `0x...` literals map to unsized unsigned based literals,
+also at least 32 bits, with enough bits for their value. Unary minus is an
+operator, not part of the literal. No X/Z or unbased unsized literal syntax is
+introduced by this stage. Literal overflow handling must preserve the value
+needed to resolve its width instead of silently narrowing to a host integer.
+
+`.trunc<N>()`, `.zext<N>()`, and `.sext<N>()` explicitly evaluate their input
+without an outer destination context and produce a fixed-width result. An
+outer expression may then extend that result, but cannot undo bits already
+discarded. Their existing input-domain restrictions remain in force. `as`
+currently has relabel behavior: mapping it to an SV typed cast is a separate
+migration decision and is not authorized implicitly by this contract.
+
+Wrapping `+%`, `-%`, and `*%` preserve their documented HARC width rules,
+including minimum-significant-width literal treatment. They are intentional
+boundaries and must not inherit ordinary SV literal sizing accidentally.
+
+## Required #941 outcomes
+
+With unsigned 8-bit `one = 1`, `m8 = 15`, and `s = 128`, each expression assigned
+directly to an unsigned 64-bit destination must produce:
+
+| Expression | Result |
+| --- | --- |
+| `one << 40` | `0x0000010000000000` |
+| `~m8` | `0xfffffffffffffff0` |
+| `(s << 1) >> 1` | `0x0000000000000080` |
+
+An explicitly stored 8-bit intermediate changes these results: a narrow
+complement widened later is `0xf0`, and a narrow left-shift intermediate loses
+the top bit before a following right shift. Warnings must use effective
+evaluation widths: the direct 64-bit contextual shift by 40 is legitimate.
+
+## ARCH compatibility
+
+ARCH uses operand-width shifts and makes signed `>>` arithmetic. Its SV emitter
+therefore translates signed `>>` to `>>>`. SV-aligned HARC cannot mirror those
+expressions by copying their spelling unchanged. Use `>>>` for ARCH arithmetic
+right shifts and explicit width boundaries for ARCH fixed-width intermediates.
+For a wider ARCH shift, widen the operand before shifting. Neither ARCH's
+compiler nor its semantics are changed by #941.
+The separate ARCH design decision is tracked in
+https://github.com/arch-hdl-lang/arch-com/issues/1199.
+
+## Implementation and migration gates
+
+The subsequent compiler work affects `src/ir/lower/exprs.rs` (typing and context),
+`stmts.rs` and call/return lowering (destination types), `src/ir/mod.rs` (resolved
+types/conversions), `src/ir/lower/mod.rs` (constant folding), and
+`src/ir/display.rs` (typed dumps). `src/codegen/tbir/expr.rs`, `runtime.rs`, and
+`func.rs` must consume those decisions consistently across <=64, 65–128, and
+larger widths. Audit `src/codegen/cpp_tb.rs` shared/legacy paths as applicable.
+Constraint typing in `src/constraints/` and evaluators in `src/solver/` must use
+the same rules in supported integral contexts. Arithmetic-shift syntax requires
+lexer, AST, parser, and pretty-printer changes.
+
+Introduce an explicit migration mode before changing defaults; include it in
+cache keys and generated-artifact provenance. No silent legacy fallback.
+Review changed complements, preserved arithmetic carries, mixed signedness,
+literal widths, constants, and signed shifts. Keep explicit conversion methods
+stable; do not mechanically remove existing conversions. Classify regression
+differences rather than bulk-updating snapshots. Release notes must state the
+semantic break and a concrete legacy-mode retirement schedule.
+
+Before default switch, validate HARC against paired SV cases across assignment,
+argument, return, constant, constraint, and inferred-local contexts. Include
+widths around 32/64/128, signed and unsigned operands, overshifts, literal kinds,
+and self-determined boundaries. Run runtime/constant/solver parity checks and
+scalar undefined-behavior sanitizer checks. The standalone SV oracle introduced
+here establishes reference behavior only; this wider HARC validation remains
+a prerequisite for closing #941.
