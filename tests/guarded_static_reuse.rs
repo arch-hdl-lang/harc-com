@@ -145,20 +145,50 @@ fn tbir_writes_only_active_payloads_using_the_solved_discriminators() {
     let source = r#"
 transaction Packet
     when op == 0
-        a : uint<8> default 40 with [range(3, 3)]
-        when enabled
-            b : uint<8> default 41
-            keep b == 7
+        selector : uint<1> with [range(1, 1)]
+        detail : uint<1>
+        spare : uint<8>
+        when detail == 0
+            when selector == 0
+                when true
+                end when
+            end when
+        end when
+        when selector == 0
+            when spare == 0
+                keep detail == 0
+            end when
+        end when
+        when selector == 1
+            a : uint<8> default 40 with [range(3, 3)]
+            keep detail == 1
+            when detail == 1
+                keep spare == 7
+            end when
+            when detail == 1 && enabled
+                b : uint<8> default 41
+                keep b == 7
+            end when
         end when
     end when
     when op == 1
-        values : list<uint<8>>
-        first : uint<8> default 42
-        keep values.len() == 2
-        keep for op in values
-            op == 9
-        end for
-        keep first == values[0]
+        list_selector : uint<1> with [range(1, 1)]
+        when list_selector == 1
+            values : list<uint<8>>
+            first : uint<8> default 42
+            keep values.len() == 2
+            keep for op in values
+                op == 9
+            end for
+            keep first == values[0]
+        end when
+    end when
+    when true
+        always_selector : uint<1> with [range(1, 1)]
+        when always_selector == 1
+            always_payload : uint<8>
+            keep always_payload == 47
+        end when
     end when
     !enabled : bool
     op : uint<2>
@@ -179,6 +209,11 @@ test Guarded
             randomize(p) with p.op == mode end randomize
             assert p.op == mode
             assert p.a == 3
+            assert p.always_selector == 1
+            assert p.always_payload == 47
+            assert p.selector == 1
+            assert p.detail == 1
+            assert p.spare == 7
             if i == 0
                 assert p.first == 42
                 assert p.values.len() == 0 else fail("inactive list changed")
@@ -200,12 +235,17 @@ end test Guarded
     let program = harc::ir::lower::lower_program(&parsed).unwrap();
     let cpp = harc::codegen::tbir::emit(&program, &parsed, &Default::default()).unwrap();
     let discriminator = cpp.find("auto _when_r = _s.check();").unwrap();
+    let selector_stage = cpp.find("// dependent when discriminator stage 1").unwrap();
+    let detail_stage = cpp.find("// dependent when discriminator stage 2").unwrap();
+    let parent_assertions = cpp.find("guarded_assertions()[_i]").unwrap();
+    assert!(discriminator < parent_assertions && parent_assertions < selector_stage);
+    assert!(selector_stage < detail_stage);
     let foreach = cpp
         .find("_s.add(z3::ule(_z_values_len, _ctx.bv_val((uint64_t)0,")
         .unwrap();
     assert!(
-        discriminator < foreach,
-        "foreach must run after discriminator selection"
+        selector_stage < foreach && foreach < detail_stage,
+        "foreach must run after its discriminator and before the next stage"
     );
     let first_element = cpp[foreach..].lines().next().unwrap();
     assert!(
