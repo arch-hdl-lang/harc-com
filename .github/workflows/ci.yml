@@ -29,11 +29,6 @@ jobs:
       - name: Test fixture sharding
         run: python3 tests/test_fixture_sharding.py
 
-      # Reference SV behavior only; HARC conformance is a later #941 stage.
-      # The container above pins Verilator; missing tools must fail this step.
-      - name: Test SV integer semantics oracle
-        run: python3 scripts/test_sv_integer_semantics.py --simulator verilator
-
       - name: Cache cargo registry + target
         uses: actions/cache@v6
         with:
@@ -46,6 +41,13 @@ jobs:
 
       - name: cargo build
         run: cargo build --release --all-targets
+
+      # The pinned container supplies Verilator for both the SV reference
+      # and HARC simulation. Missing tools fail this step.
+      - name: Test paired HARC and SV integer semantics
+        run: |
+          python3 tests/test_sv_integer_semantics_runner.py
+          python3 scripts/test_sv_integer_semantics.py --simulator verilator --harc ./target/release/harc
 
       - name: Enforce TB-IR retirement invariants
         run: cargo test --release --test tbir_retirement_inventory

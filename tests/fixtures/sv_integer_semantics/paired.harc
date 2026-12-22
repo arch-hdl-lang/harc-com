@@ -1,0 +1,63 @@
+// Procedural counterparts to the named SV oracle cases. Read the computed
+// bits from the logs so the runner can compare them directly.
+testbench SvIntegerPairedTb
+    dut : Top
+end testbench SvIntegerPairedTb
+
+impl SvIntegerPairedTest for SvIntegerPairedTb
+    run
+        let one : uint<8> = 1
+        let m : uint<8> = 15
+        let s : uint<8> = 128
+        let neg : sint<8> = -128
+        let negative_count : sint<8> = -1
+        let one64 : uint<64> = 1
+        let one65 : uint<65> = 1
+        let one128 : uint<128> = 1
+        let arithmetic_wide_input : sint<128> = 128'h80000000000000000000000000000001
+
+        let issue_shift : uint<64> = one << 40
+        let issue_not : uint<64> = ~m
+        let issue_nested : uint<64> = (s << 1) >> 1
+        let narrow_shift : uint<8> = one << 40
+        let narrow_not : uint<8> = ~m
+        let narrow_nested : uint<8> = (s << 1) >> 1
+
+        let signed_logical : uint<8> = neg >> 1
+        let signed_arithmetic : uint<8> = neg >>> 1
+        let unsigned_arithmetic : uint<8> = s >>> 1
+        let signed_negative_count : uint<8> = s >> negative_count
+        let arithmetic_overshift : uint<8> = neg >>> 8
+        let arithmetic_negative_count : uint<8> = neg >>> negative_count
+        let arithmetic_widen : uint<64> = neg >>> 1
+        let arithmetic_wide : uint<128> = arithmetic_wide_input >>> 64
+
+        let count64 : uint<64> = one64 << 64
+        let count65 : uint<65> = one65 << 65
+        let count128 : uint<128> = one128 << 128
+        let edge64 : uint<64> = one64 << 63
+        let edge65 : uint<65> = one65 << 64
+        let edge128 : uint<128> = one128 << 127
+
+        log(info, "CASE issue_shift 64 ${issue_shift:x}")
+        log(info, "CASE issue_not 64 ${issue_not:x}")
+        log(info, "CASE issue_nested 64 ${issue_nested:x}")
+        log(info, "CASE narrow_shift 8 ${narrow_shift:x}")
+        log(info, "CASE narrow_not 8 ${narrow_not:x}")
+        log(info, "CASE narrow_nested 8 ${narrow_nested:x}")
+        log(info, "CASE signed_logical 8 ${signed_logical:x}")
+        log(info, "CASE signed_arithmetic 8 ${signed_arithmetic:x}")
+        log(info, "CASE unsigned_arithmetic 8 ${unsigned_arithmetic:x}")
+        log(info, "CASE signed_negative_count 8 ${signed_negative_count:x}")
+        log(info, "CASE arithmetic_overshift 8 ${arithmetic_overshift:x}")
+        log(info, "CASE arithmetic_negative_count 8 ${arithmetic_negative_count:x}")
+        log(info, "CASE arithmetic_widen 64 ${arithmetic_widen:x}")
+        log(info, "CASE arithmetic_wide 128 ${arithmetic_wide:x}")
+        log(info, "CASE count64 64 ${count64:x}")
+        log(info, "CASE count65 65 ${count65:x}")
+        log(info, "CASE count128 128 ${count128:x}")
+        log(info, "CASE edge64 64 ${edge64:x}")
+        log(info, "CASE edge65 65 ${edge65:x}")
+        log(info, "CASE edge128 128 ${edge128:x}")
+    end run
+end impl SvIntegerPairedTest
