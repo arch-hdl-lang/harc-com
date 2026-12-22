@@ -1117,6 +1117,9 @@ fn expr_cpp_node(cx: &ECx<'_>, e: &Expr) -> Result<String, EmitError> {
             }
         }
         Expr::Binary(op, a, b) => {
+            if *op == BinOp::Ashr {
+                return Err(EmitError("unresolved `>>>` requires SV integer sizing".into()));
+            }
             // Wide-literal == / != routing: when either operand is a
             // > 128-bit literal, compare word-by-word through
             // `harc_eq_words` (v1's special case — `_harc_u128` would
@@ -2220,6 +2223,7 @@ fn bin_op_cpp(op: BinOp) -> &'static str {
         BinOp::BitXor => "^",
         BinOp::Shl => "<<",
         BinOp::Shr => ">>",
+        BinOp::Ashr => ">>>",
     }
 }
 
@@ -2932,7 +2936,7 @@ fn shift_declared_width(cx: &ECx<'_>, e: &Expr) -> Option<u32> {
                 }
             }
         }
-        Expr::Binary(BinOp::Shl | BinOp::Shr, a, _) => shift_declared_width(cx, a),
+        Expr::Binary(BinOp::Shl | BinOp::Shr | BinOp::Ashr, a, _) => shift_declared_width(cx, a),
         Expr::Binary(..) => None,
         Expr::Unary(UnOp::BitNot, inner) => shift_declared_width(cx, inner),
         Expr::Unary(..) => None,
@@ -3122,7 +3126,7 @@ pub(super) fn expr_static_width(cx: &ECx<'_>, e: &Expr) -> Option<u32> {
             | BinOp::Ge
             | BinOp::And
             | BinOp::Or => Some(1),
-            BinOp::Shl | BinOp::Shr => shift_lhs_width(cx, a),
+            BinOp::Shl | BinOp::Shr | BinOp::Ashr => shift_lhs_width(cx, a),
             // A `+ - *` that crosses its operands' carrier tier is computed
             // in its result's carrier (`arch_arithmetic_cpp`), so that is
             // the width its consumers see.
@@ -3372,7 +3376,7 @@ pub(super) fn expr_is_signed(cx: &ECx<'_>, e: &Expr) -> bool {
         }
         Expr::WidthCast { kind, .. } => matches!(kind, WidthCastKind::Sext),
         Expr::Binary(op, lhs, rhs) => match op {
-            BinOp::Shl | BinOp::Shr => expr_is_signed(cx, lhs),
+            BinOp::Shl | BinOp::Shr | BinOp::Ashr => expr_is_signed(cx, lhs),
             BinOp::Div | BinOp::Mod => expr_is_signed(cx, lhs) && expr_is_signed(cx, rhs),
             _ => expr_is_signed(cx, lhs) && expr_is_signed(cx, rhs),
         },

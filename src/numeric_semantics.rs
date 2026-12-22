@@ -30,6 +30,7 @@ pub enum BinaryOp {
     BitXor,
     Shl,
     Shr,
+    Ashr,
     // temporal SVA
     PipeImplies,     // |->
     PipeImpliesNext, // |=>

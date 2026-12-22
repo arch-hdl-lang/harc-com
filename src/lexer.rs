@@ -490,6 +490,8 @@ pub enum TokenKind {
     Shl,
     #[token(">>")]
     Shr,
+    #[token(">>>")]
+    Ashr,
     #[token("::")]
     ColonColon,
     #[token("..")]
@@ -743,6 +745,7 @@ impl fmt::Display for TokenKind {
             Tilde => write!(f, "~"),
             Shl => write!(f, "<<"),
             Shr => write!(f, ">>"),
+            Ashr => write!(f, ">>>"),
             ColonColon => write!(f, "::"),
             DotDot => write!(f, ".."),
             Dot => write!(f, "."),

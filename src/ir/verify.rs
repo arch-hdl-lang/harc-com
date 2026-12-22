@@ -10770,7 +10770,7 @@ pub(crate) fn assignment_expr_type_with(
                 _ => None,
             }
         }
-        Expr::Binary(BinOp::Shl | BinOp::Shr, lhs, _) => {
+        Expr::Binary(BinOp::Shl | BinOp::Shr | BinOp::Ashr, lhs, _) => {
             assignment_expr_type_with(prog, func, lhs, local_type, port_type, leaf_type)
         }
         Expr::Binary(

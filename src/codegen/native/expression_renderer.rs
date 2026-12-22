@@ -599,6 +599,10 @@ impl Emitter {
                 write!(self.out, ")").ok();
             }
             ExprKind::Binary { op, lhs, rhs } => {
+                if *op == BinaryOp::Ashr {
+                    self.errors.push("`>>>` requires --integer-semantics sv".into());
+                    return;
+                }
                 // Wrapping arithmetic (`+% / -% / *%`, harc#473) masks the
                 // result to `max(W(lhs), W(rhs))` bits. v1 used to treat
                 // these as pass-through sugar for `+ - *`, so an
