@@ -320,11 +320,11 @@ impl SuiteScaffold {
         };
         let randomize_snippets = randomize.snippets;
         let randomize_site_states = randomize.site_states;
-        // The runtime metadata table intentionally excludes component-scope
-        // sites. Include detection must follow the source/codegen decision,
-        // not table non-emptiness, or a component-only kept struct emits Z3
-        // calls without the runtime header.
-        let uses_constraint_solver = crate::codegen::randomize::uses_constraint_solver(file);
+        // Lowering can introduce solver sites when folding component extensions
+        // and applied aspects, which the source scan does not see. Keep the
+        // source check for source-driven solver helpers as well.
+        let uses_constraint_solver = !prog.constraint_sites.is_empty()
+            || crate::codegen::randomize::uses_constraint_solver(file);
 
         // Probe reads/forces dereference `dut->rootp->...`, which needs the
         // root struct's full definition (`V<Top>___024root.h`) — the `rootp`

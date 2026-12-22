@@ -156,3 +156,64 @@ fn tbir_captured_boolean_constraints_are_runtime_checked() {
 fn v1_captured_boolean_constraints_are_runtime_checked() {
     check_captured_boolean_constraints("v1");
 }
+
+#[test]
+fn tbir_captured_boolean_constraints_in_component_extensions_compile_and_run() {
+    let root = std::env::temp_dir().join(format!(
+        "harc_component_bool_capture_{}",
+        std::process::id()
+    ));
+    let declarations = r#"transaction Capture
+    flag : bool
+end transaction Capture
+transaction Request
+    value : uint<8>
+end transaction Request
+package Model
+    agent Checker
+        private value : uint<8> default 0
+        function read() -> uint<8>
+            return value
+        end function read
+    end agent Checker
+end package Model
+"#;
+    let extension = r#"extend Model.Checker
+    hookable generate()
+        let capture : Capture
+        capture.flag = true
+        let request : Request
+        blocking randomize(request) with
+            capture.flag
+            request.value == 3
+        end randomize
+        value = request.value
+    end generate
+end extend Model.Checker
+"#;
+    for (name, extension, apply) in [
+        ("direct", extension.to_owned(), ""),
+        (
+            "applied",
+            format!("package WithCapture\n{extension}end package WithCapture\n"),
+            "    apply WithCapture\n",
+        ),
+    ] {
+        let source = format!(
+            r#"{declarations}{extension}test CaptureBoolean
+{apply}    let dut : Top
+    let checker : Model.Checker
+    run
+        checker.generate()
+        assert checker.read() == 3 else fail("component value")
+    end run
+end test CaptureBoolean
+"#,
+        );
+        let output = run_case(&root, "tbir", name, &source);
+        let text = output_text(&output);
+        assert!(output.status.success(), "{name} failed:\n{text}");
+        assert!(text.contains("ALL TESTS PASSED"), "{name} failed:\n{text}");
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
