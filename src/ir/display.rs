@@ -1542,7 +1542,7 @@ pub(crate) fn expr_str(func: &TbFunction, e: &Expr) -> String {
             inner,
         } => {
             let k = match kind {
-                WidthCastKind::Trunc => "trunc",
+                WidthCastKind::Trunc | WidthCastKind::TruncMethod => "trunc",
                 WidthCastKind::Zext => "zext",
                 WidthCastKind::Sext => "sext",
                 WidthCastKind::Resize => "resize",
@@ -1638,7 +1638,7 @@ fn cover_expr_str(e: &Expr) -> String {
             kind, width, inner, ..
         } => {
             let k = match kind {
-                WidthCastKind::Trunc => "trunc",
+                WidthCastKind::Trunc | WidthCastKind::TruncMethod => "trunc",
                 WidthCastKind::Zext => "zext",
                 WidthCastKind::Sext => "sext",
                 WidthCastKind::Resize => "resize",

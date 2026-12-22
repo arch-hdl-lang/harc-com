@@ -307,7 +307,7 @@ fn has_unresolved_arch_width(e: &Expr, widths: &CoverWidths<'_>) -> bool {
         // needing the source's parameter-dependent packed width. Other casts
         // (especially sign extension) still need that width.
         Expr::WidthCast {
-            kind: WidthCastKind::Trunc | WidthCastKind::Resize,
+            kind: WidthCastKind::Trunc | WidthCastKind::TruncMethod | WidthCastKind::Resize,
             ..
         }
         | Expr::BitSlice { .. } => false,
@@ -945,13 +945,11 @@ fn cover_width_cast_cpp(
         let shaped = crate::ir::lower::covergroups::signed_resize(inner.clone(), width, sw);
         return cover_expr_cpp(&shaped, widths);
     }
-    // Lowering runs the direction check whenever it knows the receiver
-    // width; for a receiver only the emitter can size, run it here so
-    // `u.zext<8>()` on a `uint<16>` hook parameter is the same error as in
-    // procedural code instead of a silent truncation.
+    // Lowering already checked known receiver widths. When the width is
+    // only available here, enforce the same rule for source width methods.
     if let (None, Some(sw)) = (src_width, effective_src) {
         if let Some(why) =
-            crate::ir::lower::covergroups::late_extension_direction_violation(kind, width, sw)
+            crate::ir::lower::covergroups::late_width_method_direction_violation(kind, width, sw)
         {
             return Err(EmitError(format!("covergroup coverpoint {why}")));
         }
@@ -959,11 +957,11 @@ fn cover_width_cast_cpp(
     let e = cover_expr_cpp(inner, widths)?;
     let src_width = match kind {
         WidthCastKind::Zext | WidthCastKind::Sext => effective_src,
-        WidthCastKind::Trunc | WidthCastKind::Resize => src_width,
+        WidthCastKind::Trunc | WidthCastKind::TruncMethod | WidthCastKind::Resize => src_width,
     };
     if let Some(words) = super::wide_scalar_words(width) {
         return Ok(match kind {
-            WidthCastKind::Trunc => {
+            WidthCastKind::Trunc | WidthCastKind::TruncMethod => {
                 format!("harc_rt::harc_wide_trunc<{words}>({e}, {width})")
             }
             WidthCastKind::Zext => match src_width {
@@ -1006,7 +1004,7 @@ fn cover_width_cast_cpp(
         None => plain_cast(e),
     };
     Ok(match kind {
-        WidthCastKind::Trunc => trunc_shape(&e),
+        WidthCastKind::Trunc | WidthCastKind::TruncMethod => trunc_shape(&e),
         WidthCastKind::Zext => zext_shape(&e),
         WidthCastKind::Sext => match src_width {
             // `sw == width` is the `as sint<W>` cast: take the low `W` bits
