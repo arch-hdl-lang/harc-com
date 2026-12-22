@@ -1488,7 +1488,7 @@ fn parse_file_source(path: &PathBuf, src: &str) -> Result<harc::ast::SourceFile>
             let line = prefix.bytes().filter(|b| *b == b'\n').count() + 1;
             let column = prefix.rsplit('\n').next().unwrap_or("").chars().count() + 1;
             if sum {
-                eprintln!("{}:{line}:{column}: warning[bare-range]: bare `..` in a constraint sum excludes the upper endpoint; for supported bounds, replace `..` with `..<` to preserve the current sum. Suppress with --allow-bare-ranges.", path.display());
+                eprintln!("{}:{line}:{column}: warning[bare-range]: bare `..` in a constraint sum now includes the upper endpoint. Use `..=` for the current inclusive sum or `..<` for the previous half-open sum. Suppress with --allow-bare-ranges.", path.display());
                 continue;
             }
             eprintln!("{}:{line}:{column}: warning[bare-range]: `..` includes the upper bound (changed from half-open in June 2026); replace `..` with `..=` to preserve endpoint inclusion, or use `..<` to exclude the upper bound. Suppress with --allow-bare-ranges.", path.display());

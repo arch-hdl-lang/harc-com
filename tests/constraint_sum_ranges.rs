@@ -3,7 +3,7 @@ use std::{fs, process::Command};
 
 const PROGRAM: &str = r#"transaction P
     items : list<uint<8>>
-    legacy : uint<16>
+    bare : uint<16>
     half : uint<16>
     inclusive : uint<16>
     singleton : uint<16>
@@ -23,7 +23,7 @@ test T
             p.items[1] == 2
             p.items[2] == 4
             p.items[3] == 8
-            p.legacy == sum(p.items[1..3])
+            p.bare == sum(p.items[1..3])
             p.half == sum(p.items[1..<3])
             p.inclusive == sum(p.items[1..=3])
             p.singleton == sum(p.items[0..=0])
@@ -32,7 +32,7 @@ test T
             p.through_max == sum(p.items[2..=0xffffffffffffffff])
             p.full == sum(p.items[0..<p.items.len()])
         end randomize
-        assert p.legacy == 6
+        assert p.bare == 14
         assert p.half == 6
         assert p.inclusive == 14
         assert p.singleton == 1
@@ -136,7 +136,7 @@ fn sums_and_migration_diagnostic_on_both_backends() {
             "{backend}: {log}"
         );
         assert!(
-            log.contains("replace `..` with `..<` to preserve the current sum"),
+            log.contains("Use `..=` for the current inclusive sum or `..<` for the previous half-open sum"),
             "{log}"
         );
     }
