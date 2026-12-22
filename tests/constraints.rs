@@ -310,10 +310,17 @@ end test SolverPathTest"#,
     let cpp = tbir::emit(&program, &parsed, &cpp_tb::EmitOpts::default())
         .expect("TB-IR emits solver paths");
 
-    assert!(
-        cpp.contains("z3::context _ctx;") && cpp.contains("z3::solver _s(_ctx);"),
-        "keep-backed and with-backed randomize calls should still use the existing Z3 path:\n{cpp}"
-    );
+    for statement in [
+        "HarcZ3ContextLease _harc_ctx_lease(",
+        "auto& _ctx = _harc_ctx_lease.context();",
+        "auto& _s = _harc_ctx_lease.solver();",
+    ] {
+        assert_eq!(
+            cpp.matches(statement).count(),
+            3,
+            "keep, with-body, and relation calls must each lease a context and lease a persistent solver ({statement}):\n{cpp}"
+        );
+    }
     assert!(
         cpp.contains("z3::uge(_z_len") && cpp.contains("z3::ule(_z_len"),
         "transaction keeps should still reach codegen solver constraints:\n{cpp}"

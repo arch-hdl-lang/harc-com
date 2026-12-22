@@ -122,6 +122,7 @@ impl FuncBuilder<'_> {
         let ExprKind::RangeLit {
             lo: Some(lo),
             hi: Some(hi),
+            ..
         } = &*f.iter.kind
         else {
             // v1 emits a C++ range-for over whatever the sequence
@@ -218,6 +219,7 @@ impl FuncBuilder<'_> {
                 self.expr_type(&hi_operand),
                 Some(IrType::UInt(_) | IrType::Unknown)
             );
+        let range_cmp = if f.range_end == Some(crate::ast::RangeEnd::Exclusive) { BinOp::Lt } else { BinOp::Le };
         let cond = if signed_range && unsigned_upper {
             // A signed lower bound with a known unsigned upper bound needs
             // two domains: every negative induction value is below the
@@ -238,14 +240,14 @@ impl FuncBuilder<'_> {
                 src_width: None,
             };
             let nonnegative = Expr::Binary(
-                BinOp::Le,
+                range_cmp,
                 Box::new(unsigned_var),
                 Box::new(hi_operand.clone()),
             );
             Expr::Binary(BinOp::Or, Box::new(negative), Box::new(nonnegative))
         } else {
             Expr::Binary(
-                BinOp::Le,
+                range_cmp,
                 Box::new(Expr::Local(var)),
                 Box::new(hi_operand.clone()),
             )
@@ -300,14 +302,14 @@ impl FuncBuilder<'_> {
                 BinOp::And,
                 Box::new(nonnegative),
                 Box::new(Expr::Binary(
-                    BinOp::Eq,
+                    if f.range_end.is_some() { BinOp::Ge } else { BinOp::Eq },
                     Box::new(unsigned_var),
                     Box::new(hi_operand.clone()),
                 )),
             )
         } else {
             Expr::Binary(
-                BinOp::Eq,
+                if f.range_end.is_some() { BinOp::Ge } else { BinOp::Eq },
                 Box::new(Expr::Local(var)),
                 Box::new(hi_operand.clone()),
             )
