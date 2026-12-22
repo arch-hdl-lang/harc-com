@@ -8,6 +8,7 @@
 //! silently mis-lowers or redirects users to the retired v1 backend.
 
 pub mod display;
+pub mod integer_semantics;
 pub mod lower;
 pub mod passes;
 pub(crate) mod scalar;

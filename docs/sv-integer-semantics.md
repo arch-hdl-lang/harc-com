@@ -5,6 +5,36 @@ stage establishes the contract and executable SystemVerilog reference cases.
 Passing the SV oracle does not establish HARC conformance. Subsequent compiler
 changes must compare HARC results against these cases before switching defaults.
 
+### Implemented inspection stage
+
+`harc dump-ir --pass sv-integer-sizing <files.harc>` now provides a read-only
+preview for assignments in lowered TB-IR. It resolves supported integral
+expressions in declared helper return contexts with parameter leaves and prints
+operation types and explicit value
+conversions. The ordinary dump and executable IR remain unchanged. This is not
+an SV simulation mode.
+
+Each local assignment is reported as resolved or `UNRESOLVED`; successful command
+exit means the inspection ran, not that all expressions conform. The report counts
+both outcomes. Non-assignment statements, argument contexts, DUT stores, and
+terminators are not analyzed in this stage. Other assignments remain unresolved:
+the IR does not distinguish declared locals from types inferred under legacy
+rules, which must not become fabricated SV assignment contexts. Parameter leaves
+and helper return slots retain declared signature types. Literal and width-cast
+nodes are rejected by this integration because lowering can manufacture them and
+does not retain sufficient source provenance. The resolver API separately accepts
+explicitly supplied sized literals and width conversions, and rejects unknown
+widths and unsupported forms. Port signedness is not guessed. Existing source
+lowering restrictions still apply before this inspection pass, so this command
+cannot yet analyze every source expression that the future contract will admit.
+
+The typed expression representation is separate from executable `Expr` until
+the emitter can consume resolved operations. In this preview existing `Shr`
+means the proposed logical shift, not today's signed runtime behavior. Full
+arithmetic-shift syntax, literal provenance, all use-site contexts, and codegen
+integration remain subsequent steps; the preview must not be used as evidence
+of runtime conformance.
+
 Issue: https://github.com/arch-hdl-lang/harc-com/issues/941
 
 ## Scope and authority
@@ -86,9 +116,10 @@ needed to resolve its width instead of silently narrowing to a host integer.
 `.trunc<N>()`, `.zext<N>()`, and `.sext<N>()` explicitly evaluate their input
 without an outer destination context and produce a fixed-width result. An
 outer expression may then extend that result, but cannot undo bits already
-discarded. Their existing input-domain restrictions remain in force. `as`
-currently has relabel behavior: mapping it to an SV typed cast is a separate
-migration decision and is not authorized implicitly by this contract.
+discarded. Their existing input-domain restrictions remain in force. Current
+lowering materializes width conversions for `as`; its exact mapping to an SV
+typed cast remains a separate migration decision, not an implicit consequence
+of this contract.
 
 Wrapping `+%`, `-%`, and `*%` preserve their documented HARC width rules,
 including minimum-significant-width literal treatment. They are intentional
