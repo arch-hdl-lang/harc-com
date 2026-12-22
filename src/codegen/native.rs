@@ -2743,19 +2743,32 @@ fn type_simple_name(t: Option<&TypeExpr>) -> Option<&str> {
 /// `topo_sort_component_indices` to discover cross-component
 /// hookable calls that don't go through a field-typed receiver — see
 /// arch-com#447 §8.
-fn collect_called_method_names(block: &Block, out: &mut std::collections::HashSet<String>) {
-    fn visit_expr(e: &Expr, out: &mut std::collections::HashSet<String>) {
+pub(crate) fn collect_called_method_names(
+    block: &Block,
+    out: &mut std::collections::HashSet<String>,
+    include_bare: bool,
+) {
+    fn visit_expr(e: &Expr, out: &mut std::collections::HashSet<String>, include_bare: bool) {
         if let ExprKind::Call { callee, args } = &*e.kind {
-            if let ExprKind::Field { name, .. } = &*callee.kind {
-                out.insert(name.name.clone());
+            if let ExprKind::Field { name, target } = &*callee.kind {
+                if !include_bare
+                    || matches!(&*target.kind, ExprKind::Ident(id) if id.name == "self")
+                {
+                    out.insert(name.name.clone());
+                }
             }
-            visit_expr(callee, out);
+            if include_bare {
+                if let ExprKind::Ident(name) = &*callee.kind {
+                    out.insert(name.name.clone());
+                }
+            }
+            visit_expr(callee, out, include_bare);
             for a in args {
                 let arg_expr = match a {
                     CallArg::Expr(ex) => ex,
                     CallArg::Named { value, .. } => value,
                 };
-                visit_expr(arg_expr, out);
+                visit_expr(arg_expr, out, include_bare);
             }
             return;
         }
@@ -2766,40 +2779,40 @@ fn collect_called_method_names(block: &Block, out: &mut std::collections::HashSe
             | ExprKind::HashHash { expr: target, .. }
             | ExprKind::SeqRepeat { expr: target, .. }
             | ExprKind::ForkCall { call: target } => {
-                visit_expr(target, out);
+                visit_expr(target, out, include_bare);
             }
             ExprKind::Index { target, index } => {
-                visit_expr(target, out);
-                visit_expr(index, out);
+                visit_expr(target, out, include_bare);
+                visit_expr(index, out, include_bare);
             }
             ExprKind::BitSlice { target, hi, lo } => {
-                visit_expr(target, out);
-                visit_expr(hi, out);
-                visit_expr(lo, out);
+                visit_expr(target, out, include_bare);
+                visit_expr(hi, out, include_bare);
+                visit_expr(lo, out, include_bare);
             }
             ExprKind::Send { target, value } => {
-                visit_expr(target, out);
-                visit_expr(value, out);
+                visit_expr(target, out, include_bare);
+                visit_expr(value, out, include_bare);
             }
             ExprKind::Binary { lhs, rhs, .. } => {
-                visit_expr(lhs, out);
-                visit_expr(rhs, out);
+                visit_expr(lhs, out, include_bare);
+                visit_expr(rhs, out, include_bare);
             }
             ExprKind::Ternary {
                 cond,
                 then_branch,
                 else_branch,
             } => {
-                visit_expr(cond, out);
-                visit_expr(then_branch, out);
-                visit_expr(else_branch, out);
+                visit_expr(cond, out, include_bare);
+                visit_expr(then_branch, out, include_bare);
+                visit_expr(else_branch, out, include_bare);
             }
             ExprKind::RangeLit { lo, hi, .. } => {
                 if let Some(e) = lo {
-                    visit_expr(e, out);
+                    visit_expr(e, out, include_bare);
                 }
                 if let Some(e) = hi {
-                    visit_expr(e, out);
+                    visit_expr(e, out, include_bare);
                 }
             }
             // Leaf / unsupported-for-our-purposes kinds — no nested
@@ -2808,60 +2821,60 @@ fn collect_called_method_names(block: &Block, out: &mut std::collections::HashSe
             _ => {}
         }
     }
-    fn visit_block(b: &Block, out: &mut std::collections::HashSet<String>) {
+    fn visit_block(b: &Block, out: &mut std::collections::HashSet<String>, include_bare: bool) {
         for s in &b.stmts {
-            visit_stmt(s, out);
+            visit_stmt(s, out, include_bare);
         }
     }
-    fn visit_stmt(s: &Stmt, out: &mut std::collections::HashSet<String>) {
+    fn visit_stmt(s: &Stmt, out: &mut std::collections::HashSet<String>, include_bare: bool) {
         match &s.kind {
             StmtKind::Let(l) => {
                 if let Some(e) = &l.value {
-                    visit_expr(e, out);
+                    visit_expr(e, out, include_bare);
                 }
             }
             StmtKind::Assign { target, value } | StmtKind::Send { target, value } => {
-                visit_expr(target, out);
-                visit_expr(value, out);
+                visit_expr(target, out, include_bare);
+                visit_expr(value, out, include_bare);
             }
             StmtKind::For(f) => {
-                visit_expr(&f.iter, out);
-                visit_block(&f.body, out);
+                visit_expr(&f.iter, out, include_bare);
+                visit_block(&f.body, out, include_bare);
             }
             StmtKind::Repeat(r) => {
-                visit_expr(&r.count, out);
-                visit_block(&r.body, out);
+                visit_expr(&r.count, out, include_bare);
+                visit_block(&r.body, out, include_bare);
             }
-            StmtKind::Loop(b) => visit_block(b, out),
+            StmtKind::Loop(b) => visit_block(b, out, include_bare),
             StmtKind::While { cond, body, .. } => {
-                visit_expr(cond, out);
-                visit_block(body, out);
+                visit_expr(cond, out, include_bare);
+                visit_block(body, out, include_bare);
             }
             StmtKind::If(i) => {
-                visit_expr(&i.cond, out);
-                visit_block(&i.then_block, out);
+                visit_expr(&i.cond, out, include_bare);
+                visit_block(&i.then_block, out, include_bare);
                 for (c, b) in &i.elsifs {
-                    visit_expr(c, out);
-                    visit_block(b, out);
+                    visit_expr(c, out, include_bare);
+                    visit_block(b, out, include_bare);
                 }
                 if let Some(b) = &i.else_block {
-                    visit_block(b, out);
+                    visit_block(b, out, include_bare);
                 }
             }
             StmtKind::Fork(f) => {
                 for b in &f.branches {
-                    visit_block(b, out);
+                    visit_block(b, out, include_bare);
                 }
             }
             StmtKind::Parallel(bs) | StmtKind::Schedule(bs) => {
                 for b in bs {
-                    visit_block(b, out);
+                    visit_block(b, out, include_bare);
                 }
             }
             StmtKind::Select(arms) => {
                 for arm in arms {
-                    visit_expr(&arm.event, out);
-                    visit_block(&arm.action, out);
+                    visit_expr(&arm.event, out, include_bare);
+                    visit_block(&arm.action, out, include_bare);
                 }
             }
             StmtKind::Emit { args, .. }
@@ -2872,35 +2885,35 @@ fn collect_called_method_names(block: &Block, out: &mut std::collections::HashSe
                         CallArg::Expr(ex) => ex,
                         CallArg::Named { value, .. } => value,
                     };
-                    visit_expr(e, out);
+                    visit_expr(e, out, include_bare);
                 }
             }
-            StmtKind::Yield(e) | StmtKind::Release(e) => visit_expr(e, out),
+            StmtKind::Yield(e) | StmtKind::Release(e) => visit_expr(e, out, include_bare),
             StmtKind::Return(opt) => {
                 if let Some(e) = opt {
-                    visit_expr(e, out);
+                    visit_expr(e, out, include_bare);
                 }
             }
             StmtKind::Randomize {
                 target, with_body, ..
             } => {
-                visit_expr(target, out);
+                visit_expr(target, out, include_bare);
                 for e in with_body {
-                    visit_expr(e, out);
+                    visit_expr(e, out, include_bare);
                 }
             }
-            StmtKind::Expr(e) => visit_expr(e, out),
+            StmtKind::Expr(e) => visit_expr(e, out, include_bare),
             StmtKind::After { duration, body, .. } => {
-                visit_expr(duration, out);
-                visit_block(body, out);
+                visit_expr(duration, out, include_bare);
+                visit_block(body, out, include_bare);
             }
             StmtKind::Assert(v) | StmtKind::Assume(v) | StmtKind::Cover(v) => {
                 if let Some(e) = &v.expr {
-                    visit_expr(e, out);
+                    visit_expr(e, out, include_bare);
                 }
             }
             StmtKind::On(h) => {
-                visit_block(&h.body, out);
+                visit_block(&h.body, out, include_bare);
             }
             // `JoinAll`, `Break`, `Continue`, `Apply` have no Expr/Block
             // children we need to visit for call discovery; ditto for
@@ -2910,7 +2923,7 @@ fn collect_called_method_names(block: &Block, out: &mut std::collections::HashSe
             _ => {}
         }
     }
-    visit_block(block, out);
+    visit_block(block, out, include_bare);
 }
 
 /// Topologically sort the indices of `file.items` that hold a
@@ -3048,19 +3061,19 @@ pub fn topo_sort_component_indices(file: &SourceFile) -> Vec<usize> {
                     record(&f.ty, &mut entry);
                 }
                 ComponentItem::Hookable(h) => {
-                    collect_called_method_names(&h.body, &mut called_methods);
+                    collect_called_method_names(&h.body, &mut called_methods, false);
                 }
                 ComponentItem::OnHandler(h) => {
-                    collect_called_method_names(&h.body, &mut called_methods);
+                    collect_called_method_names(&h.body, &mut called_methods, false);
                 }
                 ComponentItem::TargetTlmThread(t) => {
-                    collect_called_method_names(&t.body, &mut called_methods);
+                    collect_called_method_names(&t.body, &mut called_methods, false);
                 }
                 ComponentItem::Lifecycle(_phase, body) => {
-                    collect_called_method_names(body, &mut called_methods);
+                    collect_called_method_names(body, &mut called_methods, false);
                 }
                 ComponentItem::Watchdog(w) => {
-                    collect_called_method_names(&w.body, &mut called_methods);
+                    collect_called_method_names(&w.body, &mut called_methods, false);
                 }
                 ComponentItem::Connect(_) | ComponentItem::Apply(_) => {}
             }

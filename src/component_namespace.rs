@@ -1463,6 +1463,158 @@ pub fn fold_associated(file: &mut SourceFile) {
 /// Materialize a component graph for each distinct test activation set.
 /// Run only after source-level privacy validation and associated folding.
 pub fn specialize_component_aspects(file: &mut SourceFile) -> Result<(), NamespaceError> {
+    // Lower type-wide aspect hooks into the specialized receiver's methods.
+    // Separate helpers give hook bodies their own lexical scope, so method
+    // locals cannot shadow the hook's parameters or component members.
+    fn install_type_hooks(
+        owner: &str,
+        items: &mut Vec<ComponentItem>,
+        hooks: Vec<OnHandler>,
+        source: SourceId,
+    ) -> Result<(), NamespaceError> {
+        let mut by_method: HashMap<String, Vec<(HookSide, HookableMethod)>> = HashMap::new();
+        for (index, h) in hooks.into_iter().enumerate() {
+            let hook_source = h.body.stmt_sources.first().copied().unwrap_or(source);
+            let parts = Rewrite::expr_path(&h.event).unwrap_or_default();
+            let valid = parts.len() == 2 && parts[0].name == owner;
+            if !valid || h.hook.is_none() {
+                return Err(NamespaceError {
+                    source: hook_source,
+                    span: h.span,
+                    message:
+                        "scoped type hook must name a hookable method on its own component type"
+                            .into(),
+                });
+            }
+            let method = &parts[1].name;
+            let Some(m) = items.iter().find_map(|item| match item {
+                ComponentItem::Hookable(m) if m.name.name == *method && m.is_hookable => Some(m),
+                _ => None,
+            }) else {
+                return Err(NamespaceError {
+                    source: hook_source,
+                    span: h.span,
+                    message: format!("scoped type hook names no hookable method `{method}`"),
+                });
+            };
+            let helper = HookableMethod {
+                visibility: MemberVisibility::Private,
+                name: Ident {
+                    name: encode(&format!("$aspect-hook:{index}")),
+                    span: h.span,
+                },
+                params: m.params.clone(),
+                return_ty: None,
+                body: h.body,
+                span: h.span,
+                is_hookable: false,
+            };
+            by_method
+                .entry(method.clone())
+                .or_default()
+                .push((h.hook.unwrap(), helper));
+        }
+        let mut helpers = Vec::new();
+        for item in items.iter_mut() {
+            let ComponentItem::Hookable(m) = item else {
+                continue;
+            };
+            let Some(hooks) = by_method.remove(&m.name.name) else {
+                continue;
+            };
+            let span = m.span;
+            let call = |name: &str, args: &[Ident]| {
+                let callee = Expr::new(
+                    ExprKind::Ident(Ident {
+                        name: name.into(),
+                        span,
+                    }),
+                    span,
+                );
+                let args = args
+                    .iter()
+                    .map(|a| CallArg::Expr(Expr::new(ExprKind::Ident(a.clone()), span)))
+                    .collect();
+                Stmt {
+                    span,
+                    kind: StmtKind::Expr(Expr::new(ExprKind::Call { callee, args }, span)),
+                }
+            };
+            let args: Vec<_> = m.params.iter().map(|p| p.name.clone()).collect();
+            let mut prefix = Vec::new();
+            let mut suffix = Vec::new();
+            for (side, helper) in hooks {
+                let stmt = call(&helper.name.name, &args);
+                if side == HookSide::Pre {
+                    prefix.push(stmt);
+                } else {
+                    suffix.push(stmt);
+                }
+                helpers.push(ComponentItem::Hookable(helper));
+            }
+            let mut stmts = prefix;
+            let mut sources = vec![source; stmts.len()];
+            // Scope body locals separately from the hook arguments. Assignments
+            // to parameters still reach the enclosing method scope, while
+            // explicit returns continue to bypass post hooks.
+            stmts.push(Stmt {
+                span,
+                kind: StmtKind::If(IfStmt {
+                    cond: Expr::new(ExprKind::Bool(true), span),
+                    then_block: m.body.clone(),
+                    elsifs: vec![],
+                    else_block: None,
+                    span,
+                }),
+            });
+            sources.push(source);
+            sources.extend(vec![source; suffix.len()]);
+            stmts.extend(suffix);
+            m.body = Block::with_sources(stmts, sources, m.body.span);
+        }
+        items.extend(helpers);
+        // Native component methods are emitted as lambdas in declaration
+        // order. Sort the specialized methods so hooks can call existing
+        // component methods and existing methods can call hooked methods.
+        let mut methods: Vec<_> = items
+            .iter()
+            .filter_map(|item| match item {
+                ComponentItem::Hookable(m) => Some(m.clone()),
+                _ => None,
+            })
+            .collect();
+        let names: HashSet<_> = methods.iter().map(|m| m.name.name.clone()).collect();
+        let mut emitted = HashSet::new();
+        let mut ordered = Vec::new();
+        while !methods.is_empty() {
+            let next = methods.iter().position(|m| {
+                let mut calls = HashSet::new();
+                crate::codegen::native::collect_called_method_names(&m.body, &mut calls, true);
+                calls
+                    .intersection(&names)
+                    .all(|name| emitted.contains(name))
+            });
+            let Some(next) = next else {
+                return Err(NamespaceError {
+                    source,
+                    span: methods[0].span,
+                    message:
+                        "scoped type hooks with cyclic component method calls are not supported"
+                            .into(),
+                });
+            };
+            let method = methods.remove(next);
+            emitted.insert(method.name.name.clone());
+            ordered.push(method);
+        }
+        let mut ordered = ordered.into_iter();
+        for item in items.iter_mut() {
+            if matches!(item, ComponentItem::Hookable(_)) {
+                *item = ComponentItem::Hookable(ordered.next().unwrap());
+            }
+        }
+        Ok(())
+    }
     fn path(p: &Path) -> String {
         p.segments
             .iter()
@@ -1635,13 +1787,27 @@ pub fn specialize_component_aspects(file: &mut SourceFile) -> Result<(), Namespa
                     continue;
                 }
                 let unsupported = match &e.body {
-                    ExtendBody::Component(xs) => xs.iter().any(|x| matches!(x, ComponentItem::OnHandler(h) if h.hook.is_some())),
-                    ExtendBody::Test(xs) => xs.iter().any(|x| !matches!(x, TestItem::Stmt(Stmt { kind: StmtKind::On(h), .. }) if h.hook.is_none())),
+                    ExtendBody::Component(_) => false,
+                    ExtendBody::Test(xs) => xs.iter().any(|x| {
+                        !matches!(
+                            x,
+                            TestItem::Stmt(Stmt {
+                                kind: StmtKind::On(_),
+                                ..
+                            })
+                        )
+                    }),
                     _ => false,
                 };
                 if unsupported {
-                    return Err(NamespaceError { source: test.item_source(j), span: a.span,
-                        message: format!("component aspect `{}` contains a hook registration or unsupported member; scoped hook registration is not lowered by the code generators", path(&a.path)) });
+                    return Err(NamespaceError {
+                        source: test.item_source(j),
+                        span: a.span,
+                        message: format!(
+                            "component aspect `{}` contains an unsupported member",
+                            path(&a.path)
+                        ),
+                    });
                 }
             }
         }
@@ -1674,6 +1840,7 @@ pub fn specialize_component_aspects(file: &mut SourceFile) -> Result<(), Namespa
                 let mut cloned = original.clone();
                 let old = component_name(&cloned).unwrap().name.clone();
                 let mut members = Vec::new();
+                let mut hooks = Vec::new();
                 for ext in &extensions {
                     if ext.target.segments[0].name == old {
                         match &ext.body {
@@ -1693,6 +1860,15 @@ pub fn specialize_component_aspects(file: &mut SourceFile) -> Result<(), Namespa
                         }
                     }
                 }
+                members.retain(|member| {
+                    if let ComponentItem::OnHandler(h) = member {
+                        if h.hook.is_some() {
+                            hooks.push(h.clone());
+                            return false;
+                        }
+                    }
+                    true
+                });
                 let (name, items) = match &mut cloned {
                     Item::Agent(c) | Item::Env(c) | Item::Scoreboard(c) | Item::Sequencer(c) => {
                         (&mut c.name, &mut c.items)
@@ -1702,6 +1878,9 @@ pub fn specialize_component_aspects(file: &mut SourceFile) -> Result<(), Namespa
                 };
                 name.name = registry.names[&old].clone();
                 items.extend(members);
+                if !hooks.is_empty() {
+                    install_type_hooks(&old, items, hooks, *src)?;
+                }
                 registry.members.insert(
                     name.name.clone(),
                     items
@@ -1714,13 +1893,15 @@ pub fn specialize_component_aspects(file: &mut SourceFile) -> Result<(), Namespa
                         .collect(),
                 );
                 if let Item::Transactor(t) = &cloned {
-                    registry.members.entry(t.name.name.clone()).or_default().extend(
-                        t.when_active.iter().flatten().filter_map(|m| match m {
+                    registry
+                        .members
+                        .entry(t.name.name.clone())
+                        .or_default()
+                        .extend(t.when_active.iter().flatten().filter_map(|m| match m {
                             ComponentItem::Field(f) => Some(f.name.name.clone()),
                             ComponentItem::Hookable(f) => Some(f.name.name.clone()),
                             _ => None,
-                        }),
-                    );
+                        }));
                 }
                 generated.push((cloned, *src));
             }

@@ -613,7 +613,7 @@ end impl Plain
 }
 
 #[test]
-fn scoped_type_hook_registration_reports_unsupported() {
+fn scoped_type_hook_registration_lowers() {
     let source = r#"
 package Aspect
     extend P.Vault
@@ -626,6 +626,9 @@ test Example
     apply Aspect
     let dut : Top
     let p : P.Vault
+    run
+        assert p.read_value() == 1
+    end run
 end test Example
 "#;
     let merged = harc::codegen::merge::merge_for_sim(
@@ -633,14 +636,145 @@ end test Example
         None,
     )
     .unwrap();
-    let err = harc::ir::lower::lower_program(&merged).unwrap_err();
-    assert!(
-        format!("{err:?}").contains("scoped hook registration"),
-        "{err:?}"
-    );
-    let err = harc::codegen::cpp_tb::emit(&merged).unwrap_err();
-    assert!(
-        err.to_string().contains("scoped hook registration"),
-        "{err}"
-    );
+    harc::ir::lower::lower_program(&merged).unwrap();
+    harc::codegen::cpp_tb::emit(&merged).unwrap();
+}
+
+#[test]
+fn scoped_type_hooks_are_isolated_across_instances_and_tests() {
+    let available = std::process::Command::new("verilator")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    assert!(available || std::env::var_os("HARC_REQUIRE_VERILATOR").is_none());
+    if !available {
+        return;
+    }
+    let types = r#"
+domain SysDomain
+    freq_mhz: 100
+end domain SysDomain
+package P
+    agent Vault
+        private value : uint<32> default 1
+        hookable set(v: uint<8>)
+            if v == 0
+                return
+            end if
+            v = (v + 1).trunc<8>()
+            value = (value * 10 + v).trunc<32>()
+        end set
+        hookable result(v: uint<8>) -> uint<8>
+            return v
+        end result
+        function read_value() -> uint<32>
+            return value
+        end function read_value
+    end agent Vault
+end package P
+package Q
+    agent Vault
+        private value : uint<32> default 2
+        hookable set(v: uint<8>)
+            value = v.resize<32>()
+        end set
+        function read_value() -> uint<32>
+            return value
+        end function read_value
+    end agent Vault
+end package Q
+"#;
+    let uses = r#"
+package Aspect
+    extend P.Vault
+        on P.Vault.set pre
+            value = (read_value() * 10 + 3).trunc<32>()
+        end on
+        on P.Vault.result pre
+            value = (value + 1).trunc<32>()
+        end on
+        on P.Vault.result post
+            value = (value + 100).trunc<32>()
+        end on
+        on P.Vault.set post
+            value = (value * 10 + v).trunc<32>()
+        end on
+    end extend P.Vault
+end package Aspect
+testbench Bench
+    dut : Top
+    a : P.Vault
+    b : P.Vault
+    q : Q.Vault
+end testbench Bench
+impl Active for Bench
+    apply Aspect
+    run
+        a.set(2)
+        b.set(4)
+        q.set(6)
+        assert a.read_value() == 1333 else fail("a hook")
+        assert b.read_value() == 1355 else fail("b hook")
+        assert q.read_value() == 6 else fail("other type")
+        a.set(0)
+        assert a.read_value() == 13333 else fail("early return")
+        assert a.result(7) == 7 else fail("return value")
+        assert a.read_value() == 13334 else fail("return skips post")
+        log(info, "ACTIVE PASSED")
+    end run
+end impl Active
+impl Plain for Bench
+    run
+        a.set(2)
+        b.set(4)
+        assert a.read_value() == 13 else fail("plain a")
+        assert b.read_value() == 15 else fail("plain b")
+        log(info, "PLAIN PASSED")
+    end run
+end impl Plain
+"#;
+    let dir = std::env::temp_dir().join(format!("harc-scoped-type-hooks-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let t = dir.join("types.harc");
+    let u = dir.join("use.harc");
+    std::fs::write(&t, types).unwrap();
+    std::fs::write(&u, uses).unwrap();
+    for (backend, layout) in [
+        ("v1", "self-contained"),
+        ("v1", "common"),
+        ("tbir", "self-contained"),
+        ("tbir", "common"),
+    ] {
+        for (test, expected) in [("Active", "ACTIVE PASSED"), ("Plain", "PLAIN PASSED")] {
+            let out = std::process::Command::new(env!("CARGO_BIN_EXE_harc"))
+                .args([
+                    "sim",
+                    "--codegen",
+                    backend,
+                    "--cpp-split",
+                    "tests",
+                    "--cpp-split-layout",
+                    layout,
+                    "--sv",
+                ])
+                .arg(
+                    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("tests/dut/top_counter.sv"),
+                )
+                .args(["--top", "Top", "--outdir"])
+                .arg(dir.join(format!("{backend}-{layout}")))
+                .args(["--test", test])
+                .arg(&t)
+                .arg(&u)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                out.status.success() && (stdout.contains(expected) || stderr.contains(expected)),
+                "{backend} {layout} {test}: {stdout}\n{stderr}"
+            );
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
