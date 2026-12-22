@@ -18385,7 +18385,7 @@ end test WhenTest
 }
 
 #[test]
-fn guarded_randomize_rejects_discriminators_that_cannot_be_pinned_first() {
+fn guarded_randomize_rejects_invalid_discriminator_dependencies() {
     let test = r#"
 test Staged
     let dut : Top
@@ -18401,11 +18401,21 @@ end test Staged
             r#"
     mode : uint<1>
     when mode == 0
-        selector : uint<1> with [range(1, 1)]
+        selector : uint<1>
+    end when
+    when mode == 1
         when selector == 1
             value : uint<8>
             keep value == 3
         end when
+    end when
+"#,
+            "selector",
+        ),
+        (
+            r#"
+    when selector == 1
+        selector : uint<1>
     end when
 "#,
             "selector",
@@ -18430,6 +18440,40 @@ end test Staged
         let error = harc::codegen::tbir::emit(&program, &input, &Default::default()).unwrap_err();
         assert!(error.to_string().contains(&format!("`when` discriminator `{field}`")), "{error}");
     }
+}
+
+#[test]
+fn guarded_randomize_rejects_cyclic_discriminator_stage_order() {
+    let input = merged_src(r#"
+transaction Packet
+    !mode : uint<1>
+    when mode == 0
+        left : uint<1>
+        right : uint<1>
+        when left == 0
+            when right == 0
+                keep true
+            end when
+        end when
+        when right == 1
+            when left == 1
+                keep true
+            end when
+        end when
+    end when
+end transaction Packet
+test Staged
+    let dut : Top
+    run
+        let p : Packet
+        randomize(p)
+        wait 1 cycle
+    end run
+end test Staged
+"#);
+    let program = lower::lower_program(&input).unwrap();
+    let error = harc::codegen::tbir::emit(&program, &input, &Default::default()).unwrap_err();
+    assert!(error.to_string().contains("cyclic `when` discriminator dependencies"), "{error}");
 }
 
 #[test]

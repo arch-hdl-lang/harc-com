@@ -29,7 +29,10 @@ end transaction Packet
 transaction Complex
     !mode : uint<8>
     when mode == 0
-        left : uint<8> default 12 with [range(2, 2)]
+        selector : uint<1> with [range(1, 1)]
+        when selector == 1
+            left : uint<8> default 12 with [range(2, 2)]
+        end when
     end when
     when mode == 1
         right : uint<8> default 13 with [range(3, 3)]
