@@ -2748,6 +2748,16 @@ pub(crate) fn collect_called_method_names(
     out: &mut std::collections::HashSet<String>,
     include_bare: bool,
 ) {
+    fn visit_count(count: &HashCount, out: &mut std::collections::HashSet<String>, include_bare: bool) {
+        match count {
+            HashCount::Const(expr) => visit_expr(expr, out, include_bare),
+            HashCount::Range { lo, hi } => {
+                visit_expr(lo, out, include_bare);
+                visit_expr(hi, out, include_bare);
+            }
+        }
+    }
+
     fn visit_expr(e: &Expr, out: &mut std::collections::HashSet<String>, include_bare: bool) {
         if let ExprKind::Call { callee, args } = &*e.kind {
             if let ExprKind::Field { name, target } = &*callee.kind {
@@ -2783,12 +2793,25 @@ pub(crate) fn collect_called_method_names(
             ExprKind::Field { target, .. }
             | ExprKind::Cast { expr: target, .. }
             | ExprKind::Unary { expr: target, .. }
-            | ExprKind::HashHash { expr: target, .. }
-            | ExprKind::SeqRepeat { expr: target, .. }
+            | ExprKind::Ref(target)
+            | ExprKind::Paren(target)
+            | ExprKind::NamedArg { value: target, .. }
             | ExprKind::ForkCall { call: target } => {
                 visit_expr(target, out, include_bare);
             }
-            ExprKind::Index { target, index } => {
+            ExprKind::HashHash { count, expr } | ExprKind::SeqRepeat { count, expr } => {
+                visit_count(count, out, include_bare);
+                visit_expr(expr, out, include_bare);
+            }
+            ExprKind::CoverArrow { lhs, rhs, count } => {
+                visit_expr(lhs, out, include_bare);
+                visit_expr(rhs, out, include_bare);
+                if let Some(count) = count {
+                    visit_count(count, out, include_bare);
+                }
+            }
+            ExprKind::Index { target, index }
+            | ExprKind::Membership { expr: target, set: index } => {
                 visit_expr(target, out, include_bare);
                 visit_expr(index, out, include_bare);
             }
@@ -2822,10 +2845,52 @@ pub(crate) fn collect_called_method_names(
                     visit_expr(e, out, include_bare);
                 }
             }
-            // Leaf / unsupported-for-our-purposes kinds — no nested
-            // `Expr` children that could host a call we'd care about,
-            // or non-call shapes (literals, idents, etc.).
-            _ => {}
+            ExprKind::SetLit(exprs)
+            | ExprKind::SystemCall { args: exprs, .. }
+            | ExprKind::SolveOrder { args: exprs } => {
+                for expr in exprs {
+                    visit_expr(expr, out, include_bare);
+                }
+            }
+            ExprKind::Randomize { target, with_body, .. }
+            | ExprKind::ForEachConstraint { iter: target, body: with_body, .. } => {
+                visit_expr(target, out, include_bare);
+                for expr in with_body {
+                    visit_expr(expr, out, include_bare);
+                }
+            }
+            ExprKind::SoftConstraint(c) => {
+                visit_expr(&c.expr, out, include_bare);
+                if let Some(weight) = &c.weight {
+                    visit_expr(weight, out, include_bare);
+                }
+            }
+            ExprKind::DistDirective { target, entries } => {
+                visit_expr(target, out, include_bare);
+                for entry in entries {
+                    visit_expr(&entry.value, out, include_bare);
+                    visit_expr(&entry.weight, out, include_bare);
+                }
+            }
+            ExprKind::DistLit(entries) => {
+                for entry in entries {
+                    visit_expr(&entry.value, out, include_bare);
+                    visit_expr(&entry.weight, out, include_bare);
+                }
+            }
+            ExprKind::StructLit { fields, .. } => {
+                for field in fields {
+                    visit_expr(&field.value, out, include_bare);
+                }
+            }
+            ExprKind::Call { .. } => unreachable!("handled above"),
+            ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::Time(_)
+            | ExprKind::String(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Ident(_)
+            | ExprKind::ImplicitSelf => {}
         }
     }
     fn visit_block(b: &Block, out: &mut std::collections::HashSet<String>, include_bare: bool) {
@@ -2895,7 +2960,10 @@ pub(crate) fn collect_called_method_names(
                     visit_expr(e, out, include_bare);
                 }
             }
-            StmtKind::Yield(e) | StmtKind::Release(e) => visit_expr(e, out, include_bare),
+            StmtKind::Yield(e)
+            | StmtKind::Release(e)
+            | StmtKind::Fail { msg: e, .. }
+            | StmtKind::Wait { duration: e, .. } => visit_expr(e, out, include_bare),
             StmtKind::Return(opt) => {
                 if let Some(e) = opt {
                     visit_expr(e, out, include_bare);
@@ -2915,19 +2983,33 @@ pub(crate) fn collect_called_method_names(
                 visit_block(body, out, include_bare);
             }
             StmtKind::Assert(v) | StmtKind::Assume(v) | StmtKind::Cover(v) => {
-                if let Some(e) = &v.expr {
+                for e in [&v.expr, &v.else_fail].into_iter().flatten() {
                     visit_expr(e, out, include_bare);
                 }
             }
+            StmtKind::WaitUntil { conditions, timeout, .. } => {
+                for condition in conditions {
+                    visit_expr(condition, out, include_bare);
+                }
+                if let Some(timeout) = timeout {
+                    visit_expr(&timeout.cycles, out, include_bare);
+                    if let Some(msg) = &timeout.message {
+                        visit_expr(msg, out, include_bare);
+                    }
+                }
+            }
             StmtKind::On(h) => {
+                // The registration's call-like event/payload binds names; a
+                // non-call trigger can actually evaluate a method expression.
+                if !matches!(&*h.event.kind, ExprKind::Call { .. }) {
+                    visit_expr(&h.event, out, include_bare);
+                }
                 visit_block(&h.body, out, include_bare);
             }
-            // `JoinAll`, `Break`, `Continue`, `Apply` have no Expr/Block
-            // children we need to visit for call discovery; ditto for
-            // any future variant — when a new variant lands the topo
-            // sort safely under-covers it (existing field-type edges
-            // still apply).
-            _ => {}
+            StmtKind::Break { .. }
+            | StmtKind::Continue { .. }
+            | StmtKind::JoinAll { .. }
+            | StmtKind::Apply(_) => {}
         }
     }
     visit_block(block, out, include_bare);

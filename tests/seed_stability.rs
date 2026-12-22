@@ -216,26 +216,79 @@ test Aardvark
     end run
 end test Aardvark
 "#;
-    let site_ids = |inputs: &[&str], pick: Option<&str>| {
-        let files = inputs
-            .iter()
-            .enumerate()
-            .map(|(i, input)| {
-                harc::parser::parse_source_named(format!("seed-{i}.harc"), input).unwrap()
-            })
-            .collect();
-        let mut merged = harc::codegen::merge::merge_for_sim(files, pick).unwrap();
-        if let Some(name) = pick {
-            merged = harc::codegen::merge::filter_tests_for_codegen(&merged, name).unwrap();
-        }
-        let cpp = harc::codegen::cpp_tb::emit(&merged).unwrap();
-        cpp.lines()
-            .filter(|line| line.contains("HarcRuntimeCallSite ") && line.contains("_call_site = "))
-            .map(|line| line.split_once(" = ").unwrap().1.to_owned())
-            .collect::<std::collections::BTreeSet<_>>()
-    };
-    let original = site_ids(&[source], None);
+    let original = v1_site_ids(&[source], None);
     assert_eq!(original.len(), 1);
-    assert_eq!(original, site_ids(&[source, other], None));
-    assert_eq!(original, site_ids(&[source, other], Some("Stable")));
+    assert_eq!(original, v1_site_ids(&[source, other], None));
+    assert_eq!(original, v1_site_ids(&[source, other], Some("Stable")));
+}
+
+fn v1_site_ids(inputs: &[&str], pick: Option<&str>) -> std::collections::BTreeSet<String> {
+    let files = inputs
+        .iter()
+        .enumerate()
+        .map(|(i, input)| {
+            harc::parser::parse_source_named(format!("seed-{i}.harc"), input).unwrap()
+        })
+        .collect();
+    let mut merged = harc::codegen::merge::merge_for_sim(files, pick).unwrap();
+    if let Some(name) = pick {
+        merged = harc::codegen::merge::filter_tests_for_codegen(&merged, name).unwrap();
+    }
+    let cpp = harc::codegen::cpp_tb::emit(&merged).unwrap();
+    cpp.lines()
+        .filter(|line| line.contains("HarcRuntimeCallSite ") && line.contains("_call_site = "))
+        .map(|line| line.split_once(" = ").unwrap().1.to_owned())
+        .collect::<std::collections::BTreeSet<_>>()
+}
+
+#[test]
+fn prepending_an_unrelated_aspect_preserves_scoped_hook_seed_ids() {
+    let source = r#"
+transaction Sample
+    value : uint<16>
+end transaction Sample
+package P
+    agent Draws
+        hookable draw()
+        end draw
+        hookable unrelated()
+        end unrelated
+    end agent Draws
+end package P
+package First
+    extend P.Draws
+        on P.Draws.draw pre
+            let sample : Sample
+            blocking randomize(sample) with
+                sample.value > 3
+            end randomize
+        end on
+        on P.Draws.draw post
+            let sample : Sample
+            blocking randomize(sample) with
+                sample.value > 3
+            end randomize
+        end on
+    end extend P.Draws
+end package First
+package Other
+    extend P.Draws
+        on P.Draws.unrelated pre
+            log(info, "unrelated")
+        end on
+    end extend P.Draws
+end package Other
+test Stable
+    apply First
+    let dut : Top
+    let draws : P.Draws
+    run
+        draws.draw()
+    end run
+end test Stable
+"#;
+    let baseline = v1_site_ids(&[source], None);
+    assert_eq!(baseline.len(), 2, "pre and post must have distinct sites");
+    let edited = source.replace("    apply First", "    apply Other\n    apply First");
+    assert_eq!(baseline, v1_site_ids(&[&edited], None));
 }

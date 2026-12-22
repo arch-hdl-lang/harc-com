@@ -742,7 +742,7 @@ end package Q
 package Aspect
     extend P.Vault
         on P.Vault.set pre
-            log(info, "before ${read_value()}")
+            assert value > 0 else fail("before ${read_value()}")
             value = (value * 10 + 3).trunc<32>()
         end on
         on P.Vault.result pre
