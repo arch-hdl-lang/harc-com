@@ -39,9 +39,10 @@ Calls remain outside the source adapter. Direct whole scalar DUT ports of
 1–128 bits support reads, writes, predicates and hexadecimal diagnostics. The elaborated
 interface catalog supplies width, signedness and direction; missing/unresolved
 metadata and writes to outputs fail explicitly. Packed lane selections and zero-based unpacked element accesses support
-constant and dynamic indices. Packed storage is limited to 128 bits; the current
-SV interface reader supports unpacked elements up to 64 bits. Unnamed packed selections are unsigned; elements of a named signed type and
-unpacked elements retain their declared signedness.
+constant and dynamic indices. Packed storage is limited to 128 bits, and each
+indexed packed lane or unpacked element is limited to 64 bits. Unnamed packed
+selections are unsigned. Elements of a named signed type and unpacked elements
+retain their declared signedness.
 Nonzero-based unpacked ranges, ascending/nonzero-based packed ranges, probes
 and aggregate member paths are explicitly rejected. Ordinary local reads stay
 sampled across waits; later DUT changes do not change the saved local.
