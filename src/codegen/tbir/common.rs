@@ -4785,6 +4785,7 @@ fn validate_expr(
         } => {
             match kind {
                 ir::WidthCastKind::Trunc
+                | ir::WidthCastKind::TruncMethod
                 | ir::WidthCastKind::Zext
                 | ir::WidthCastKind::Sext
                 | ir::WidthCastKind::Resize => {}

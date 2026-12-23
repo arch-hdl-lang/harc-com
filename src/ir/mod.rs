@@ -8,6 +8,7 @@
 //! silently mis-lowers or redirects users to the retired v1 backend.
 
 pub mod display;
+pub mod integer_semantics;
 pub mod lower;
 pub mod passes;
 pub(crate) mod scalar;
@@ -3757,6 +3758,9 @@ pub enum IdleKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WidthCastKind {
     Trunc,
+    /// A coverpoint `.trunc<N>()` whose receiver width must be checked once
+    /// the emitter has bound it. Bare casts and masks use `Trunc`.
+    TruncMethod,
     Zext,
     Sext,
     Resize,
