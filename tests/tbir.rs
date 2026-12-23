@@ -13257,17 +13257,16 @@ end test T
     );
 }
 
-/// `apply` and a lifecycle block shared one arm on three transactor
-/// paths, and only one of them can ever reach it.
-///
-/// A lifecycle block is refused by the PARSER in any component that is
-/// not a `testbench`, so neither backend ever sees one on a transactor
-/// — the arm was promising `--codegen v1` for a program that does not
-/// parse anywhere. `apply` does reach it, and v1 does not implement it:
-/// `ComponentItem::Apply(_) => {}` in `cpp_tb`, so v1 emits the file
-/// with no trace of the aspect and without resolving its name.
+fn assert_component_apply_rejected(src: &str, expected: &str) {
+    let msg = assert_invalid(&lower_src(src).expect_err("TB-IR rejects the apply"));
+    assert!(msg.contains(expected), "{msg}");
+
+    let error = cpp_tb::emit(&merged_src(src)).expect_err("v1 rejects the apply");
+    assert!(error.0.contains(expected), "{error}");
+}
+
 #[test]
-fn a_transactor_apply_is_dropped_by_v1_and_a_lifecycle_block_never_parses() {
+fn bound_transactors_reject_unknown_aspects_and_lifecycle_blocks() {
     let target = |item: &str| {
         format!(
             r#"
@@ -13299,8 +13298,7 @@ end impl T
 "#
         )
     };
-    // Initiator side: `hookable` methods instead of a `thread`, bound
-    // `active`. Two more copies of the same arm live on this path.
+    // The active initiator has a hookable method instead of a target thread.
     let initiator = |item: &str| {
         target(item)
             .replace(
@@ -13324,24 +13322,12 @@ end impl T
         lower_src(&prog("")).unwrap_or_else(|e| panic!("{label} control lowers: {e}"));
         cpp_tb::emit(&merged_src(&prog(""))).expect("v1 emits the control");
 
-        let src = prog(
-            "    apply Whatever
-",
-        );
-        let err = lower_src(&src).unwrap_err();
-        let msg = assert_not_implemented(&err, lower::V1Status::SilentlyMisLowers);
-        assert!(msg.contains("`apply` items"), "{label}: {msg}");
-        // v1 emits, and the aspect is nowhere in the output — it is not
-        // even resolved, so a name that exists nowhere emits clean.
-        let v1 = cpp_tb::emit(&merged_src(&src)).expect("v1 emits it");
-        assert!(
-            !v1.contains("Whatever"),
-            "{label}: the aspect is dropped without a word"
+        assert_component_apply_rejected(
+            &prog("    apply Whatever\n"),
+            "unknown aspect package `Whatever`",
         );
     }
 
-    // The lifecycle half cannot reach that arm at all: the parser
-    // rejects the block before any backend runs.
     for kw in ["setup", "check", "teardown"] {
         let src = target(&format!(
             "    {kw}
@@ -13358,9 +13344,8 @@ end impl T
     }
 }
 
-/// Test-scope `apply` reaches a separate lowering arm from component and
-/// transactor items, but v1 gives every reachable spelling the same semantics:
-/// it drops the item without even resolving the aspect name.
+/// An unresolved test-scope `apply` reaches the legacy test lowering arm.
+/// v1 drops that item without resolving the aspect name.
 #[test]
 fn a_test_scope_apply_is_dropped_by_v1_without_a_false_escape_hatch() {
     let control = r#"test T
@@ -13384,12 +13369,8 @@ end test T
     assert!(!apply_cpp.contains("Missing"));
 }
 
-/// Component-scope `apply` reaches the shared component-schema builder rather
-/// than the test or bound-transactor arms, but v1 gives it the same semantics:
-/// the aspect name is never resolved and the emitted component is byte-for-byte
-/// identical to the control.
 #[test]
-fn a_component_scope_apply_is_dropped_by_v1_without_a_false_escape_hatch() {
+fn agents_and_envs_reject_unknown_aspect_packages() {
     for keyword in ["agent", "env"] {
         let control = format!(
             r#"{keyword} Worker
@@ -13413,16 +13394,8 @@ end test T
         );
 
         lower_src(&control).unwrap_or_else(|err| panic!("{keyword} control lowers: {err}"));
-        let err = lower_src(&with_apply)
-            .err()
-            .unwrap_or_else(|| panic!("{keyword} apply must remain rejected"));
-        let msg = assert_not_implemented(&err, lower::V1Status::SilentlyMisLowers);
-        assert!(msg.contains("`apply` item in component `Worker`"), "{msg}");
-
-        let control_cpp = cpp_tb::emit(&merged_src(&control)).expect("v1 emits control");
-        let apply_cpp = cpp_tb::emit(&merged_src(&with_apply)).expect("v1 emits apply");
-        assert_eq!(apply_cpp, control_cpp, "v1 drops {keyword}-scope apply");
-        assert!(!apply_cpp.contains("Missing"));
+        cpp_tb::emit(&merged_src(&control)).expect("v1 emits control");
+        assert_component_apply_rejected(&with_apply, "unknown aspect package `Missing.Policy`");
     }
 }
 
@@ -17714,11 +17687,8 @@ fn addrmap_bind_requires_a_declared_transactor_helper() {
 
 /// The unbound-transactor item arms, from BOTH declaration positions.
 ///
-/// These were two copies of the same 120-line match — the always-on
-/// walk and the `when active` walk — differing in one expression, so
-/// five of the rejections were the same rejection written twice. Every
-/// one said "re-run with `--codegen v1`"; only one of the six shapes
-/// they cover is something v1 gets right.
+/// Always-on and `when active` fields share a lowering path. The
+/// component-local `apply` restrictions depend on declaration position.
 ///
 /// | item | v1 emits | verdict |
 /// |---|---|---|
@@ -17726,7 +17696,6 @@ fn addrmap_bind_requires_a_declared_transactor_helper() {
 /// | `p : in uint<8>` / `out uint<8>` | `uint64_t p;` — the direction is dropped | `SilentlyMisLowers` |
 /// | `dut : Top default 1` | `VTop* dut = 1;` — "invalid conversion from 'int' to 'VTop*'" | `EmitsUncompilable` |
 /// | a second module-typed field | `_tb.drv.dut = dut; _tb.drv.other = dut;` — both bound, both driven | a real escape hatch |
-/// | `apply Some.Policy` | nothing at all | `SilentlyMisLowers` |
 ///
 /// Every row is asserted in both positions, because that is the
 /// property the merge is for.
@@ -17924,22 +17893,14 @@ end impl T"#
         }
     }
 
-    // `apply` leaves no trace whatsoever.
-    for src in both("    apply Some.Policy") {
-        assert_not_implemented(
-            &lower_src(&src).unwrap_err(),
-            lower::V1Status::SilentlyMisLowers,
-        );
-    }
-    assert_eq!(
-        cpp_tb::emit(&merged_src(&drv(
-            "    dut : Top\n    apply Some.Policy",
-            "",
-            poke
-        )))
-        .expect("v1 emits"),
-        cpp_tb::emit(&merged_src(&drv("    dut : Top", "", poke))).expect("v1 emits"),
-        "the `apply` item leaves v1's output byte-identical"
+    let outer_apply = drv("    dut : Top\n    apply Some.Policy", "", poke);
+    assert_component_apply_rejected(&outer_apply, "unknown aspect package `Some.Policy`");
+
+    let active_apply = drv("    dut : Top", "        apply Known", poke);
+    let active_apply = format!("package Known\nend package Known\n{active_apply}");
+    assert_component_apply_rejected(
+        &active_apply,
+        "component-local apply inside `when active` is not supported",
     );
 
     // A second module-typed field remains unsupported independently of

@@ -295,3 +295,53 @@ end test Stable
     let edited = source.replace("    apply First", "    apply Other\n    apply First");
     assert_eq!(baseline, v1_site_ids(&[&edited], None));
 }
+
+#[test]
+fn earlier_test_does_not_change_component_local_aspect_seed_ids() {
+    let source = r#"
+transaction Sample
+    value : uint<16>
+end transaction Sample
+agent Draw
+    hookable run_draw()
+        let sample : Sample
+        blocking randomize(sample) with
+            sample.value > 3
+        end randomize
+    end run_draw
+end agent Draw
+package First
+    extend Draw
+        function marker()
+        end function marker
+    end extend Draw
+end package First
+agent Branch
+    apply First
+    draw : Draw
+end agent Branch
+test Stable
+    let dut : Top
+    let branch : Branch
+    run
+        branch.draw.marker()
+        branch.draw.run_draw()
+    end run
+end test Stable
+"#;
+    let unrelated = r#"
+agent Other
+end agent Other
+test Aardvark
+    let dut : Top
+    let other : Other
+    run
+        log(info, "unrelated")
+    end run
+end test Aardvark
+"#;
+    let baseline = v1_site_ids(&[source], None);
+    assert_eq!(baseline.len(), 1);
+    assert_eq!(baseline, v1_site_ids(&[source, unrelated], None));
+    assert_eq!(baseline, v1_site_ids(&[source, unrelated], Some("Stable")));
+}
