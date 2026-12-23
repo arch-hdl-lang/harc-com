@@ -6,7 +6,7 @@ use crate::ir::lower::{
     ConstFoldErr, ConstVal, LowerDiagnosticRecorder,
 };
 use crate::{ast::*, lexer::Span};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 mod covergroups;
 mod numeric;
 
@@ -385,8 +385,9 @@ fn check_internal(files: &[SourceFile], specialize: bool) -> Vec<Diagnostic> {
     }));
     c.errors
         .sort_by_key(|d| (d.site.source_id, d.site.span.start));
+    let mut emitted = HashSet::new();
     c.errors
-        .dedup_by(|a, b| a.site == b.site && a.code == b.code && a.message == b.message);
+        .retain(|d| emitted.insert((d.site, d.code, d.message.clone())));
     c.errors
 }
 pub(crate) fn check_variant_types(file: &SourceFile) -> Option<Diagnostic> {
