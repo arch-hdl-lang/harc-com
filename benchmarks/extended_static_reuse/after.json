@@ -1,0 +1,69 @@
+{
+  "label": "extended-static-stable-fallback",
+  "platform": "macOS-26.6.2-arm64-arm-64bit-Mach-O",
+  "seed": 7,
+  "draws": 5000,
+  "draws_per_process": 500,
+  "repetitions": 10,
+  "compiler": "harc 0.3.0 (git a1b1c36873a7+dirty)",
+  "z3": "4.15.4.0",
+  "cases": {
+    "lists": {
+      "samples_seconds": [
+        0.8245676248334348,
+        0.8189311251044273,
+        0.8457800000905991,
+        0.8917190004140139,
+        0.8612682088278234
+      ],
+      "median_seconds": 0.8457800000905991,
+      "median_ms_per_draw": 0.1691560000181198,
+      "checksum": [
+        "[cycle:0 INFO] CHECKSUM 2242"
+      ]
+    },
+    "pinned": {
+      "samples_seconds": [
+        0.8456258750520647,
+        0.8969929171726108,
+        0.9134075827896595,
+        0.8550482080318034,
+        1.0115329171530902
+      ],
+      "median_seconds": 0.8969929171726108,
+      "median_ms_per_draw": 0.17939858343452214,
+      "checksum": [
+        "[cycle:0 INFO] CHECKSUM 1816"
+      ]
+    },
+    "guarded": {
+      "samples_seconds": [
+        1.2705089589580894,
+        1.5094090411439538,
+        1.12571541685611,
+        1.201221375260502,
+        1.0745886671356857
+      ],
+      "median_seconds": 1.201221375260502,
+      "median_ms_per_draw": 0.24024427505210041,
+      "checksum": [
+        "[cycle:0 INFO] CHECKSUM 3531"
+      ]
+    },
+    "guarded_fields": {
+      "samples_seconds": [
+        0.7827443340793252,
+        0.8714518751949072,
+        0.7884848341345787,
+        0.7817873330786824,
+        1.010012541897595
+      ],
+      "median_seconds": 0.7884848341345787,
+      "median_ms_per_draw": 0.15769696682691575,
+      "checksum": [
+        "[cycle:0 INFO] CHECKSUM 2500"
+      ]
+    }
+  },
+  "measurement": "paired samples, alternating before/after order"
+}

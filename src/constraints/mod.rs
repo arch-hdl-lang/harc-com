@@ -929,7 +929,8 @@ fn prefix_record_keep_expr(
                 .map(|e| prefix_record_keep_expr(e, prefix, field_names))
                 .collect(),
         ),
-        ExprKind::RangeLit { lo, hi } => ExprKind::RangeLit {
+        ExprKind::RangeLit { lo, hi, end } => ExprKind::RangeLit {
+            end: *end,
             lo: lo
                 .as_ref()
                 .map(|e| prefix_record_keep_expr(e, prefix, field_names)),
@@ -1437,7 +1438,7 @@ fn lower_constraint_expr_inner(expr: &Expr) -> Result<ConstraintExpr, String> {
             expr: Box::new(lower_constraint_expr_inner(expr)?),
             set: Box::new(lower_constraint_expr_inner(set)?),
         }),
-        ExprKind::RangeLit { lo, hi } => Ok(ConstraintExpr::Range {
+        ExprKind::RangeLit { lo, hi, .. } => Ok(ConstraintExpr::Range {
             lo: lo
                 .as_ref()
                 .map(|e| lower_constraint_expr_inner(e).map(Box::new))

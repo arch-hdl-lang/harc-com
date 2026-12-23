@@ -66,3 +66,39 @@ pub(crate) fn emit_preference_setup<'a>(
         writeln!(out, "{pad}if (_harc_preferences_rejected) harc_rt::random::harc_auto_cov_defer_selected(_auto_cov_plan_{cache_tag}, {state}, _auto_cov_selection_{cache_tag});").unwrap();
     }
 }
+
+/// Conservative static-assertion classifier. Unrecognized forms stay call-local;
+/// leaves must resolve to solver variables or compile-time constants, never captures.
+pub(crate) fn solver_static_expr(
+    expr: &crate::ast::Expr,
+    leaf: &dyn Fn(&crate::ast::Expr) -> bool,
+) -> bool {
+    use crate::ast::ExprKind;
+    let recur = |e| solver_static_expr(e, leaf);
+    match &*expr.kind {
+        ExprKind::Int(_) | ExprKind::Bool(_) => true,
+        ExprKind::Ident(_) | ExprKind::Field { .. } | ExprKind::Call { .. } => leaf(expr),
+        ExprKind::Index { target, index } => recur(target) && recur(index),
+        ExprKind::ForEachConstraint { var, iter, body } => {
+            recur(iter)
+                && body.iter().all(|clause| {
+                    solver_static_expr(clause, &|e| {
+                        matches!(&*e.kind, ExprKind::Ident(id) if id.name == var.name) || leaf(e)
+                    })
+                })
+        }
+        ExprKind::Unary { expr, .. } | ExprKind::Paren(expr) => recur(expr),
+        ExprKind::Binary { lhs, rhs, .. } => recur(lhs) && recur(rhs),
+        ExprKind::Ternary {
+            cond,
+            then_branch,
+            else_branch,
+        } => recur(cond) && recur(then_branch) && recur(else_branch),
+        ExprKind::Membership { expr, set } => recur(expr) && recur(set),
+        ExprKind::RangeLit { lo, hi, .. } => {
+            lo.as_ref().is_none_or(recur) && hi.as_ref().is_none_or(recur)
+        }
+        ExprKind::SetLit(items) => items.iter().all(recur),
+        _ => false,
+    }
+}

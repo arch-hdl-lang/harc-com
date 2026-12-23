@@ -13,6 +13,7 @@
 
 pub mod common;
 mod covergroup;
+pub(crate) use covergroup::{hook_field_key, source_coverpoint_shape};
 mod expr;
 mod func;
 mod runtime;
@@ -322,11 +323,11 @@ impl SuiteScaffold {
         };
         let randomize_snippets = randomize.snippets;
         let randomize_site_states = randomize.site_states;
-        // The runtime metadata table intentionally excludes component-scope
-        // sites. Include detection must follow the source/codegen decision,
-        // not table non-emptiness, or a component-only kept struct emits Z3
-        // calls without the runtime header.
-        let uses_constraint_solver = crate::codegen::randomize::uses_constraint_solver(file);
+        // Lowering can introduce solver sites when folding component extensions
+        // and applied aspects, which the source scan does not see. Keep the
+        // source check for source-driven solver helpers as well.
+        let uses_constraint_solver = !prog.constraint_sites.is_empty()
+            || crate::codegen::randomize::uses_constraint_solver(file);
 
         // Probe reads/forces dereference `dut->rootp->...`, which needs the
         // root struct's full definition (`V<Top>___024root.h`) — the `rootp`
@@ -1251,7 +1252,7 @@ fn program_has_probes(prog: &TbProgram) -> bool {
                 for value in &bin.values {
                     let has_probe = match value {
                         ir::CovBinValue::Eq(ir::CovBinBound::Runtime(expr)) => expr_has_probe(expr),
-                        ir::CovBinValue::Range { lo, hi } => {
+                        ir::CovBinValue::Range { lo, hi, .. } => {
                             [lo, hi].into_iter().flatten().any(|bound| match bound {
                                 ir::CovBinBound::Runtime(expr) => expr_has_probe(expr),
                                 ir::CovBinBound::Const(_) | ir::CovBinBound::ConstSigned(_) => false,
@@ -3770,7 +3771,6 @@ fn emit_test(
                     outofline_lifecycle: Some(outofline_lifecycle),
                     durable_capture: false,
                     async_scheduler: "sched",
-                    async_slots: "_harc_callback_slots",
                 },
             )?;
         }
