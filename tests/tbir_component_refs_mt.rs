@@ -100,3 +100,24 @@ fn shared_handles_in_two_actor_schedulers() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+
+// The queued driver observes bindings at dispatch, while the cooperative
+// driver observes them at emit. A mode-independent check cannot diagnose
+// from only one of those states when the binding changes between them.
+#[test]
+fn queued_binding_analysis_preserves_valid_timing() {
+    use harc::codegen::merge::merge_for_sim;
+    use harc::ir::lower::lower_program;
+    use harc::parser::parse_source;
+
+    let prefix = SOURCE.split("    run\n").next().unwrap();
+    for body in [
+        "        first.ticker = ref ticker\n        emit first.req(10)\n        wait 0 cycles\n        first.board = ref board\n        wait 2 cycles",
+        "        first.ticker = ref ticker\n        first.board = ref board\n        emit first.req(10)\n        first = second\n        wait 2 cycles",
+    ] {
+        let source = format!("{prefix}    run\n{body}\n    end run\nend test SharedHandles\n");
+        let file = merge_for_sim(vec![parse_source(&source).unwrap()], None).unwrap();
+        lower_program(&file).expect(body);
+    }
+}

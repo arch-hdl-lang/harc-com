@@ -6,13 +6,49 @@
 //! Scheduled callbacks and recursive calls have no single static invocation
 //! point. Their remaining accesses retain the runtime null guard.
 
-use super::visit::{try_visit_stmt_exprs, try_visit_terminator_exprs, try_walk_expr};
+use super::visit::{try_visit_expr_children, try_visit_stmt_exprs, try_visit_terminator_exprs};
 use super::*;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 type Path = Vec<String>;
 type State = BTreeMap<Path, Path>;
+
+// Only reason about small, nonnegative scalar literals. Their comparison
+// is the same in the signed and unsigned carriers used by the loop header.
+type Constants = BTreeMap<u32, u64>;
+
+fn constant(expr: &Expr, locals: &Constants) -> Option<u64> {
+    match expr {
+        Expr::Literal {
+            value,
+            ty: IrType::Bool | IrType::UInt(_) | IrType::Unknown,
+        } if *value <= u32::MAX as u64 => Some(*value),
+        Expr::Local(local) => locals.get(&local.0).copied(),
+        Expr::Unary(UnOp::Not, inner) => Some(u64::from(constant(inner, locals)? == 0)),
+        Expr::Binary(op, lhs, rhs) => {
+            let lhs = constant(lhs, locals)?;
+            if matches!(op, BinOp::And) && lhs == 0 {
+                return Some(0);
+            }
+            if matches!(op, BinOp::Or) && lhs != 0 {
+                return Some(1);
+            }
+            let rhs = constant(rhs, locals)?;
+            Some(u64::from(match op {
+                BinOp::Eq => lhs == rhs,
+                BinOp::Ne => lhs != rhs,
+                BinOp::Lt => lhs < rhs,
+                BinOp::Le => lhs <= rhs,
+                BinOp::Gt => lhs > rhs,
+                BinOp::Ge => lhs >= rhs,
+                BinOp::And | BinOp::Or => rhs != 0,
+                _ => return None,
+            }))
+        }
+        _ => None,
+    }
+}
 
 fn unknown() -> Path {
     vec!["@unknown".into()]
@@ -107,10 +143,24 @@ impl Analysis<'_> {
                     return Ok(None);
                 }
                 if target.is_none() || target.is_some_and(|t| t == &null()) {
-                    let mut label = path[..=i].join(".");
-                    if label.starts_with('@') {
-                        label = format!("{}.{}", cx.function.name, segment);
-                    }
+                    let root_name = path[0]
+                        .strip_prefix('@')
+                        .and_then(|root| root.split_once(':'))
+                        .and_then(|(function, local)| {
+                            let function: usize = function.parse().ok()?;
+                            let local: usize = local.parse().ok()?;
+                            Some(
+                                self.program
+                                    .functions
+                                    .get(function)?
+                                    .locals
+                                    .get(local)?
+                                    .name
+                                    .as_str(),
+                            )
+                        })
+                        .unwrap_or(&path[0]);
+                    let label = format!("{root_name}.{}", path[1..=i].join("."));
                     return Err(format!("unbound component ref `{segment}` at `{label}`; bind it with `ref <target>` before use"));
                 }
                 actual = target.unwrap().clone();
@@ -223,26 +273,47 @@ impl Analysis<'_> {
         }
     }
 
-    fn expr(&self, cx: &Context<'_>, state: &State, expr: &Expr) -> Result<(), String> {
-        try_walk_expr(expr, &mut |e| {
-            match e {
-                Expr::ComponentField { base, .. }
-                | Expr::ComponentVecElement { base, .. }
-                | Expr::ComponentValue { base }
-                | Expr::ComponentQueueQuery { base, .. }
-                | Expr::ComponentIdle { base, .. } => {
-                    self.base(cx, state, base)?;
+    fn expr(
+        &self,
+        cx: &Context<'_>,
+        state: &State,
+        constants: &Constants,
+        expr: &Expr,
+    ) -> Result<(), String> {
+        match expr {
+            Expr::Binary(op @ (BinOp::And | BinOp::Or), lhs, rhs) => {
+                self.expr(cx, state, constants, lhs)?;
+                if matches!((op, constant(lhs, constants)), (BinOp::And, Some(0)))
+                    || matches!((op, constant(lhs, constants)), (BinOp::Or, Some(v)) if v != 0)
+                {
+                    return Ok(());
                 }
-                Expr::ScoreboardQuery {
-                    nested_path: Some(path),
-                    ..
-                } => {
-                    self.resolve(cx, state, path)?;
-                }
-                _ => {}
+                return self.expr(cx, state, constants, rhs);
             }
-            Ok(())
-        })
+            Expr::Ternary(cond, lhs, rhs) => {
+                self.expr(cx, state, constants, cond)?;
+                if let Some(cond) = constant(cond, constants) {
+                    return self.expr(cx, state, constants, if cond != 0 { lhs } else { rhs });
+                }
+                self.expr(cx, state, constants, lhs)?;
+                return self.expr(cx, state, constants, rhs);
+            }
+            Expr::ComponentField { base, .. }
+            | Expr::ComponentVecElement { base, .. }
+            | Expr::ComponentValue { base }
+            | Expr::ComponentQueueQuery { base, .. }
+            | Expr::ComponentIdle { base, .. } => {
+                self.base(cx, state, base)?;
+            }
+            Expr::ScoreboardQuery {
+                nested_path: Some(path),
+                ..
+            } => {
+                self.resolve(cx, state, path)?;
+            }
+            _ => {}
+        }
+        try_visit_expr_children(expr, &mut |child| self.expr(cx, state, constants, child))
     }
 
     fn stmt(
@@ -250,9 +321,10 @@ impl Analysis<'_> {
         cx: &Context<'_>,
         state: &mut State,
         stmt: &Stmt,
+        constants: &Constants,
         stack: &mut Vec<FunctionId>,
     ) -> Result<(), String> {
-        try_visit_stmt_exprs(stmt, &mut |e| self.expr(cx, state, e))?;
+        try_visit_stmt_exprs(stmt, &mut |e| self.expr(cx, state, constants, e))?;
         match stmt {
             Stmt::ComponentFieldWrite { base, .. }
             | Stmt::ComponentVecElementWrite { base, .. }
@@ -269,21 +341,7 @@ impl Analysis<'_> {
                 if let Some(mut path) = self.base_path(cx, base) {
                     path.extend_from_slice(subpath);
                     if let Some(receiver) = self.resolve(cx, state, &path)? {
-                        // Bound drivers can enqueue under --mt. Defer their
-                        // handler until the next scheduler wait, when its
-                        // binding state is known. Other component events
-                        // dispatch synchronously.
-                        if self.active(&receiver)
-                            && self.schema(cx, &receiver).is_some_and(|id| {
-                                self.program.components[id.index()].bound_bus.is_some()
-                            })
-                        {
-                            let mut pending = vec!["@pending".into(), event.clone()];
-                            pending.extend(receiver);
-                            state.insert(pending, Vec::new());
-                        } else {
-                            self.emit(&receiver, event, args, cx, state, stack)?;
-                        }
+                        self.emit(&receiver, event, args, cx, state, stack)?;
                     }
                 }
             }
@@ -297,7 +355,13 @@ impl Analysis<'_> {
                 local, component, ..
             } => {
                 let root = vec![Self::local_name(cx.function.id, *local)];
-                state.retain(|p, _| !p.starts_with(&root));
+                state.retain(|p, _| {
+                    !p.starts_with(&root)
+                        && !(p.first().is_some_and(|key| key == "@event_sub")
+                            && p.get(3..).is_some_and(|p| p.starts_with(&root)))
+                        && !(p.first().is_some_and(|key| key == "@method_sub")
+                            && p.get(4..).is_some_and(|p| p.starts_with(&root)))
+                });
                 self.initialize(state, *component, &root);
             }
             Stmt::ComponentSubAssign {
@@ -306,6 +370,7 @@ impl Analysis<'_> {
                 src,
                 is_ref,
             } => {
+                state.retain(|path, _| path[0] != "@pending");
                 let Some(dst) = self.base(cx, state, dst)? else {
                     return Ok(());
                 };
@@ -321,6 +386,7 @@ impl Analysis<'_> {
                 }
             }
             Stmt::ComponentAssign { dst, src } => {
+                state.retain(|path, _| path[0] != "@pending");
                 let dst = self.base(cx, state, dst)?;
                 let src = self.base(cx, state, src)?;
                 if let (Some(dst), Some(src)) = (dst, src) {
@@ -430,30 +496,9 @@ impl Analysis<'_> {
             return Ok(());
         };
         let schema = &self.program.components[component.index()];
-        for handler in &schema.on_handlers {
-            if handler.event == event
-                && (handler.activation == Activation::Always || self.active(receiver))
-            {
-                self.call(
-                    handler.function,
-                    Some(receiver.clone()),
-                    args,
-                    cx,
-                    state,
-                    stack,
-                )?;
-            }
-        }
-        let subscribers: Vec<_> = state
-            .keys()
-            .filter_map(|p| {
-                (p.len() >= 4 && p[0] == "@event_sub" && p[1] == event && p[3..] == receiver[..])
-                    .then(|| p[2].parse::<u32>().ok())
-                    .flatten()
-            })
-            .collect();
-        for id in subscribers {
-            self.call(FunctionId(id), None, args, cx, state, stack)?;
+        let local = receiver[0].starts_with('@');
+        if local {
+            self.emit_handlers(receiver, event, args, cx, state, stack)?;
         }
         // Connect edges are installed on the owning component (or on the
         // testbench). Match only the actual source instance that fired.
@@ -503,6 +548,55 @@ impl Analysis<'_> {
                         self.hooks(&sink, method, crate::ast::HookSide::Post, cx, state, stack)?;
                     }
                 }
+            }
+        }
+        if receiver.len() == 1 && self.active(receiver) && schema.bound_bus.is_some() {
+            // MT queues the top-level bound driver handlers. The other
+            // listeners on this event still run at the emit.
+            let mut pending = vec!["@pending".into(), event.into()];
+            pending.extend_from_slice(receiver);
+            state.insert(pending, Vec::new());
+        } else if !local {
+            self.emit_handlers(receiver, event, args, cx, state, stack)?;
+        }
+        let subscribers: Vec<_> = state
+            .keys()
+            .filter_map(|p| {
+                (p.len() >= 4 && p[0] == "@event_sub" && p[1] == event && p[3..] == receiver[..])
+                    .then(|| p[2].parse::<u32>().ok())
+                    .flatten()
+            })
+            .collect();
+        for id in subscribers {
+            self.call(FunctionId(id), None, args, cx, state, stack)?;
+        }
+        Ok(())
+    }
+
+    fn emit_handlers(
+        &self,
+        receiver: &[String],
+        event: &str,
+        args: &[Expr],
+        cx: &Context<'_>,
+        state: &mut State,
+        stack: &mut Vec<FunctionId>,
+    ) -> Result<(), String> {
+        let Some(component) = self.schema(cx, receiver) else {
+            return Ok(());
+        };
+        for handler in &self.program.components[component.index()].on_handlers {
+            if handler.event == event
+                && (handler.activation == Activation::Always || self.active(receiver))
+            {
+                self.call(
+                    handler.function,
+                    Some(receiver.to_vec()),
+                    args,
+                    cx,
+                    state,
+                    stack,
+                )?;
             }
         }
         Ok(())
@@ -557,7 +651,7 @@ impl Analysis<'_> {
         for p in pending {
             state.remove(&p);
             if p.len() >= 3 {
-                self.emit(&p[2..].to_vec(), &p[1], &[], cx, state, stack)?;
+                self.emit_handlers(&p[2..], &p[1], &[], cx, state, stack)?;
             }
         }
         Ok(())
@@ -639,16 +733,16 @@ impl Analysis<'_> {
     ) -> Result<Vec<State>, String> {
         stack.push(cx.function.id);
         let result = (|| {
-            let mut work = VecDeque::from([(cx.function.entry, initial)]);
+            let mut work = VecDeque::from([(cx.function.entry, initial, Constants::new())]);
             let mut seen = BTreeSet::new();
             let mut exits = BTreeSet::new();
-            while let Some((block, mut state)) = work.pop_front() {
+            while let Some((block, mut state, mut constants)) = work.pop_front() {
                 if self.steps.get() >= 50_000 || seen.len() >= 4096 {
                     forget(&mut state);
                     return Ok(vec![state]);
                 }
                 self.steps.set(self.steps.get() + 1);
-                if !seen.insert((block, state.clone())) {
+                if !seen.insert((block, state.clone(), constants.clone())) {
                     continue;
                 }
                 // Bound pathological programs; the runtime guard remains in
@@ -657,48 +751,84 @@ impl Analysis<'_> {
                     continue;
                 };
                 for stmt in &block.stmts {
-                    self.stmt(cx, &mut state, stmt, stack)?;
+                    self.stmt(cx, &mut state, stmt, &constants, stack)?;
+                    if let Stmt::Assign(local, expr) = stmt {
+                        let ty = &cx.function.locals[local.index()].ty;
+                        // Only retain values which fit the local unchanged.
+                        let bits = match ty {
+                            IrType::Unknown | IrType::UInt(None) => 64,
+                            IrType::UInt(Some(bits)) => *bits,
+                            IrType::Bool => 1,
+                            _ => 0,
+                        };
+                        match constant(expr, &constants)
+                            .filter(|v| bits != 0 && (bits >= 64 || *v < 1_u64 << bits))
+                        {
+                            Some(value) => {
+                                constants.insert(local.0, value);
+                            }
+                            None => {
+                                constants.remove(&local.0);
+                            }
+                        }
+                    } else {
+                        // Other instructions can define locals, including
+                        // output slots written by calls and queue pops.
+                        constants.clear();
+                    }
                 }
-                try_visit_terminator_exprs(&block.terminator, &mut |e| self.expr(cx, &state, e))?;
-                if matches!(
-                    block.terminator,
+                try_visit_terminator_exprs(&block.terminator, &mut |e| {
+                    self.expr(cx, &state, &constants, e)
+                })?;
+                match &block.terminator {
+                    Terminator::WaitCycles(cycles, _, _)
+                    | Terminator::WaitCyclesSync(cycles, _)
+                        if constant(cycles, &constants) == Some(0) => {}
+                    Terminator::WaitCycles(cycles, _, _)
+                        if constant(cycles, &constants).is_some_and(|cycles| cycles != 0) =>
+                    {
+                        self.wait(cx, &mut state, stack)?;
+                    }
+                    Terminator::WaitUntil { .. } => self.wait(cx, &mut state, stack)?,
                     Terminator::WaitCycles(..)
-                        | Terminator::WaitCyclesSync(..)
-                        | Terminator::WaitTimePs(..)
-                        | Terminator::WaitUntil { .. }
-                        | Terminator::WaitUntilTimeout { .. }
-                ) {
-                    self.wait(cx, &mut state, stack)?;
+                    | Terminator::WaitCyclesSync(..)
+                    | Terminator::WaitTimePs(..)
+                    | Terminator::WaitUntilTimeout { .. }
+                        if self.callbacks_may_change_refs =>
+                    {
+                        forget(&mut state);
+                    }
+                    _ => {}
                 }
                 match &block.terminator {
-                    Terminator::Jump(next)
-                    | Terminator::WaitCycles(_, _, next)
+                    Terminator::Jump(next) => work.push_back((*next, state, constants)),
+                    Terminator::WaitCycles(_, _, next)
                     | Terminator::WaitCyclesSync(_, next)
                     | Terminator::WaitTimePs(_, next)
                     | Terminator::WaitUntil { succ: next, .. }
-                    | Terminator::Randomize { succ: next, .. } => work.push_back((*next, state)),
+                    | Terminator::Randomize { succ: next, .. } => {
+                        work.push_back((*next, state, Constants::new()))
+                    }
                     Terminator::TbLifecycleCall { function, succ } => {
                         self.call(*function, None, &[], cx, &mut state, stack)?;
-                        work.push_back((*succ, state));
+                        work.push_back((*succ, state, Constants::new()));
                     }
-                    Terminator::Branch(
-                        Expr::Literal {
-                            value,
-                            ty: IrType::Bool,
-                        },
-                        yes,
-                        no,
-                    ) => {
-                        work.push_back((if *value != 0 { *yes } else { *no }, state));
-                    }
-                    Terminator::Branch(_, yes, no)
-                    | Terminator::WaitUntilTimeout {
-                        on_fire: yes,
-                        on_timeout: no,
+                    Terminator::Branch(cond, yes, no) => match constant(cond, &constants) {
+                        Some(cond) => {
+                            work.push_back((if cond != 0 { *yes } else { *no }, state, constants))
+                        }
+                        None => {
+                            work.push_back((*yes, state.clone(), constants.clone()));
+                            work.push_back((*no, state, constants));
+                        }
+                    },
+                    Terminator::WaitUntilTimeout {
+                        on_fire,
+                        on_timeout,
                         ..
                     } => {
-                        work.push_back((*yes, state.clone()));
-                        work.push_back((*no, state));
+                        work.push_back((*on_fire, state.clone(), Constants::new()));
+                        work.push_back((*on_timeout, state, Constants::new()));
                     }
                     Terminator::Return => {
                         exits.insert(state);
@@ -741,11 +871,18 @@ pub fn validate(program: &TbProgram) -> Result<(), String> {
                 }
             }
         }
-        let modes = tb
+        let mut modes: BTreeMap<_, _> = tb
             .component_fields
             .iter()
             .map(|f| (f.field.clone(), f.mode))
             .collect();
+        for function in &program.functions {
+            for stmt in function.blocks.iter().flat_map(|block| &block.stmts) {
+                if let Stmt::ComponentInit { local, mode, .. } = stmt {
+                    modes.insert(Analysis::local_name(function.id, *local), *mode);
+                }
+            }
+        }
         let callbacks_may_change_refs = program.functions.iter().any(|f| {
             !matches!(f.kind, FunctionKind::TestBody { .. })
                 && f.blocks.iter().any(|b| {

@@ -1693,16 +1693,18 @@ fn validate_component_bindings(file: &harc::ast::SourceFile) -> Result<()> {
     // Binding analysis uses resolved component paths and the same CFG as
     // simulation. Check only its diagnostic here: check also accepts
     // declarations and constructs outside the simulator subset.
-    let has_component_refs = file.items.iter().any(|item| {
-        use harc::ast::{ComponentItem, Item};
+    fn declares_component_ref(item: &harc::ast::Item) -> bool {
+        use harc::ast::{ComponentItem, ExtendBody, Item};
         let is_ref = |item: &ComponentItem| matches!(item, ComponentItem::Field(f) if f.is_ref);
         match item {
             Item::Agent(c) | Item::Env(c) | Item::Scoreboard(c) | Item::Sequencer(c) => c.items.iter().any(is_ref),
             Item::Transactor(c) => c.items.iter().any(is_ref) || c.when_active.as_ref().is_some_and(|items| items.iter().any(is_ref)),
+            Item::Package(p) => p.items.iter().any(declares_component_ref),
+            Item::Extend(e) => matches!(&e.body, ExtendBody::Component(items) if items.iter().any(is_ref)),
             _ => false,
         }
-    });
-    if has_component_refs && file.items.iter().any(|i| matches!(i, harc::ast::Item::Test(_))) {
+    }
+    if file.items.iter().any(declares_component_ref) && file.items.iter().any(|i| matches!(i, harc::ast::Item::Test(_))) {
         if let Err(harc::ir::lower::LowerError::UnboundComponentRef(message)) =
             harc::ir::lower::lower_program(file)
         {
