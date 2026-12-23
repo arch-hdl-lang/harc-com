@@ -130,6 +130,7 @@ struct Checker {
     extensions: BTreeMap<String, Vec<(Vec<ComponentItem>, SourceId)>>,
     packages: BTreeMap<String, Vec<(Item, SourceId)>>,
     active_packages: std::collections::BTreeSet<String>,
+    file_applies: BTreeMap<SourceId, Vec<ApplyDecl>>,
     constants: HashMap<String, ConstVal>,
     return_type: Option<Ty>,
     functions: HashMap<String, FunctionDecl>,
@@ -217,10 +218,24 @@ pub fn check(files: &[SourceFile]) -> Vec<Diagnostic> {
     for file in files {
         for (i, item) in file.items.iter().enumerate() {
             if let Item::Apply(apply) = item {
-                c.source = file.item_source(i);
-                c.activate(apply);
+                c.file_applies.entry(file.item_source(i)).or_default().push(apply.clone());
             }
         }
+    }
+    // Validate file applies even when their source has no test. Activation
+    // here is temporary and cannot affect declarations in another source.
+    let test_sources: std::collections::HashSet<_> = files.iter().flat_map(|f|
+        f.items.iter().enumerate().filter_map(|(i, item)|
+            matches!(item, Item::Test(_)).then_some(f.item_source(i))
+        )
+    ).collect();
+    for (source, applies) in c.file_applies.clone() {
+        if test_sources.contains(&source) { continue; }
+        let saved = (c.globals.clone(), c.calls.clone(), c.members.clone(),
+            c.extensions.clone(), c.active_packages.clone());
+        c.source = source;
+        for apply in applies { c.activate(&apply); }
+        (c.globals, c.calls, c.members, c.extensions, c.active_packages) = saved;
     }
     for file in files {
         for (i, item) in file.items.iter().enumerate() {
@@ -730,6 +745,9 @@ impl Checker {
                 self.extensions.clone(),
                 self.active_packages.clone(),
             );
+            for apply in self.file_applies.get(&self.source).cloned().unwrap_or_default() {
+                self.activate(&apply);
+            }
             for (i, item) in t.items.iter().enumerate() {
                 if let TestItem::Apply(apply) = item {
                     let source = self.source;

@@ -46,11 +46,16 @@ access.
 
 Package-contained extensions are scoped aspects, activated with `apply`.
 Source checking uses the extended component's rights within the extension
-body only. A test's `apply` activates the package's component extensions for
-that test. Other tests retain their own component implementations. Both code
-generators support test-scope activation. Component-local and file-scope
-activation of package component extensions remains unsupported and reports
-an error.
+body only. Both code generators support test-scope and file-scope activation
+of package component extensions. A test inherits the file applies from the
+source containing its base declaration. This includes execution through a
+bound testbench, even if the bench is declared in another file. A test
+extension contributes its explicit test-local applies. A file-scope apply
+in the extension file does not change the base test's activation set.
+Importing a file or combining inputs does not grant its file applies to
+other tests. File applies run before test-local applies, and each package
+is activated once. Standalone helper declarations do not inherit file
+applies. Component-local activation remains unsupported.
 
 A test-applied component extension can add `on Type.method pre/post`
 handlers for its own type's hookable methods. Each handler runs on the
