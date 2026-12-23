@@ -493,6 +493,9 @@ mod tests {
             sv_assignments: None,
             condition_sources: Vec::new(),
             sv_conditions: None,
+            write_sources: Vec::new(),
+            port_snapshots: std::collections::BTreeSet::new(),
+            sv_writes: None,
             }],
             ..Default::default()
         }
@@ -683,6 +686,9 @@ mod tests {
             sv_assignments: None,
             condition_sources: Vec::new(),
             sv_conditions: None,
+            write_sources: Vec::new(),
+            port_snapshots: std::collections::BTreeSet::new(),
+            sv_writes: None,
         });
         let meta = run(&prog).expect("tags");
         assert!(meta.state_enum.contains_key(&FunctionId(0)));

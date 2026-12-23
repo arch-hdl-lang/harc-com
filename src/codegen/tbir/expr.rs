@@ -2451,6 +2451,15 @@ fn truthy_cpp(cx: &ECx<'_>, expr: &Expr, rendered: String) -> String {
     }
 }
 
+/// Typed SV trees consume raw port bit patterns; signed interpretation belongs
+/// to their explicit conversions, not the backend host carrier.
+pub(super) fn sv_leaf_cpp(cx: &ECx<'_>, expr: &Expr) -> Result<String, EmitError> {
+    match expr {
+        Expr::Port(port) if port.lane.is_none() => Ok(format!("harc_rt::harc_read({})", port_signal(cx, port)?)),
+        _ => expr_cpp(cx, expr),
+    }
+}
+
 pub(super) fn truthy_expr_cpp(cx: &ECx<'_>, expr: &Expr) -> Result<String, EmitError> {
     if let Some(conditions) = &cx.func.sv_conditions {
         for condition in conditions {
@@ -2467,7 +2476,7 @@ pub(super) fn truthy_expr_cpp(cx: &ECx<'_>, expr: &Expr) -> Result<String, EmitE
             };
             if original.is_some_and(|original| std::ptr::eq(original, expr)) {
                 let value =
-                    super::sv_integer::render(&condition.expression, &|leaf| expr_cpp(cx, leaf))?;
+                    super::sv_integer::render(&condition.expression, &|leaf| sv_leaf_cpp(cx, leaf))?;
                 return Ok(format!("(({value}) != 0ULL)"));
             }
         }
@@ -3808,6 +3817,9 @@ mod render_binding_tests {
             sv_assignments: None,
             condition_sources: Vec::new(),
             sv_conditions: None,
+            write_sources: Vec::new(),
+            port_snapshots: std::collections::BTreeSet::new(),
+            sv_writes: None,
         }
     }
 

@@ -838,6 +838,9 @@ mod tests {
             sv_assignments: None,
             condition_sources: Vec::new(),
             sv_conditions: None,
+            write_sources: Vec::new(),
+            port_snapshots: std::collections::BTreeSet::new(),
+            sv_writes: None,
             }],
             ..Default::default()
         }
@@ -1028,6 +1031,9 @@ mod tests {
             sv_assignments: None,
             condition_sources: Vec::new(),
             sv_conditions: None,
+            write_sources: Vec::new(),
+            port_snapshots: std::collections::BTreeSet::new(),
+            sv_writes: None,
         });
         let table = run(&prog, &TargetProfile::single_site());
         assert!(table.blocks.contains_key(&(FunctionId(0), BlockId(0))));

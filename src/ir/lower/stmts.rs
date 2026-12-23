@@ -193,6 +193,11 @@ impl FuncBuilder<'_> {
                     names(then_branch, out);
                     names(else_branch, out);
                 }
+                ExprKind::Call { callee, args } => {
+                    names(callee, out);
+                    for arg in args { if let crate::ast::CallArg::Expr(e) = arg { names(e, out); } }
+                }
+                ExprKind::Field { target, .. } => names(target, out),
                 _ => {}
             }
         }
@@ -202,6 +207,28 @@ impl FuncBuilder<'_> {
             .into_iter()
             .filter_map(|name| self.lookup(&name).map(|id| (name, id)))
             .collect()
+    }
+
+    pub(crate) fn source_ports(&self, expression: &AstExpr) -> std::collections::BTreeMap<String, crate::ir::PortRef> {
+        fn walk(b: &FuncBuilder<'_>, e: &AstExpr, out: &mut std::collections::BTreeMap<String, crate::ir::PortRef>) {
+            if let Ok(Some(port)) = b.as_port_ref(e) {
+                if let Some(key) = crate::ir::integer_source::port_key(e) { out.insert(key, port); }
+                return;
+            }
+            match e.kind.as_ref() {
+                ExprKind::Paren(e) | ExprKind::Unary { expr:e, .. } | ExprKind::Cast { expr:e, .. } => walk(b,e,out),
+                ExprKind::Binary { lhs,rhs,.. } => { walk(b,lhs,out); walk(b,rhs,out); }
+                ExprKind::Ternary { cond,then_branch,else_branch } => { walk(b,cond,out); walk(b,then_branch,out); walk(b,else_branch,out); }
+                ExprKind::Call { callee,args } => {
+                    if let ExprKind::Field { target,.. } = callee.kind.as_ref() { walk(b,target,out); }
+                    for arg in args { if let crate::ast::CallArg::Expr(e) = arg { walk(b,e,out); } }
+                }
+                _ => {}
+            }
+        }
+        let mut out = std::collections::BTreeMap::new();
+        walk(self, expression, &mut out);
+        out
     }
 
     pub(crate) fn lower_stmt(&mut self, s: &AstStmt) -> Result<(), LowerError> {
@@ -225,13 +252,19 @@ impl FuncBuilder<'_> {
                 .map(|id| (Some(value.clone()), None, Some(id), None)),
             _ => None,
         };
+        let write_source = match &s.kind {
+            StmtKind::Assign { target, value } if self.as_port_ref(target)?.is_some() =>
+                Some((value.clone(), self.source_bindings(value), self.source_ports(value))),
+            _ => None,
+        };
+        let ports = source.as_ref().and_then(|(e,..)| e.as_ref()).map(|e| self.source_ports(e)).unwrap_or_default();
         let bindings = source.as_ref().map(|(expression, ..)| {
             expression
                 .as_ref()
                 .map(|e| self.source_bindings(e))
                 .unwrap_or_default()
         });
-        let old_lengths: Vec<_> = if source.is_some() {
+        let old_lengths: Vec<_> = if source.is_some() || write_source.is_some() {
             self.blocks.iter().map(|b| b.stmts.len()).collect()
         } else {
             Vec::new()
@@ -252,7 +285,7 @@ impl FuncBuilder<'_> {
                             .enumerate()
                             .skip(old_lengths.get(block).copied().unwrap_or(0))
                         {
-                            if matches!(stmt, Stmt::Assign(id, _) if *id == destination) {
+                            if matches!(stmt, Stmt::Assign(id, _) | Stmt::DutRead(id, _) if *id == destination) {
                                 sites.push((block, statement));
                             }
                         }
@@ -261,6 +294,7 @@ impl FuncBuilder<'_> {
                     // not guess which one corresponds to the source expression.
                     if let [(block, statement)] = sites.as_slice() {
                         self.assignment_sources.push(crate::ir::AssignmentSource {
+                            ports,
                             block: crate::ir::BlockId(*block as u32),
                             statement: *statement,
                             destination,
@@ -269,6 +303,21 @@ impl FuncBuilder<'_> {
                             declaration,
                         });
                     }
+                }
+            }
+        }
+        if result.is_ok() {
+            if let Some((expression, bindings, ports)) = write_source {
+                let mut sites = Vec::new();
+                for (block, body) in self.blocks.iter().enumerate() {
+                    for (statement, stmt) in body.stmts.iter().enumerate().skip(old_lengths.get(block).copied().unwrap_or(0)) {
+                        if matches!(stmt, Stmt::DutWrite(..)) { sites.push((block,statement)); }
+                    }
+                }
+                if let [(block,statement)] = sites.as_slice() {
+                    self.write_sources.push(crate::ir::ConditionSource {
+                        block: crate::ir::BlockId(*block as u32), statement:Some(*statement), expression, bindings, ports,
+                    });
                 }
             }
         }
@@ -7177,6 +7226,7 @@ impl FuncBuilder<'_> {
         // Ports stay inline (lazy eval, like an immediate assert); a
         // transactor call edge hoists ahead of the check.
         let bindings = self.source_bindings(expr);
+        let ports = self.source_ports(expr);
         let cond = self.lower_expr(expr)?;
         let cond = self.hoist_transactor_calls(cond);
         self.validate_truth_expr(&cond, "assume condition")?;
@@ -7184,7 +7234,7 @@ impl FuncBuilder<'_> {
             Some(e) => self.else_fail_literal(e)?,
             None => "assumption failed".to_string(),
         };
-        self.lower_immediate_check(cond, &msg, true, expr, bindings)
+        self.lower_immediate_check(cond, &msg, true, expr, bindings, ports)
     }
 
     /// A destination for a queue `pop` whose value is discarded
@@ -7236,6 +7286,7 @@ impl FuncBuilder<'_> {
         // preceding `Stmt::TransactorCall` (the seam rule, and the call may
         // advance simulated time). `(helper.read(0) & 1) == 1`.
         let bindings = self.source_bindings(expr);
+        let ports = self.source_ports(expr);
         let cond = self.lower_expr(expr)?; // ports allowed in assert conditions
         let cond = self.hoist_transactor_calls(cond);
         self.validate_truth_expr(&cond, "assert condition")?;
@@ -7243,7 +7294,7 @@ impl FuncBuilder<'_> {
             Some(e) => self.else_fail_literal(e)?,
             None => "assertion failed".to_string(),
         };
-        self.lower_immediate_check(cond, &msg, false, expr, bindings)
+        self.lower_immediate_check(cond, &msg, false, expr, bindings, ports)
     }
 
     /// Lower an immediate assert/assume while preserving lazy diagnostic
@@ -7261,6 +7312,7 @@ impl FuncBuilder<'_> {
         assume: bool,
         source: &AstExpr,
         bindings: std::collections::BTreeMap<String, crate::ir::LocalId>,
+        ports: std::collections::BTreeMap<String, crate::ir::PortRef>,
     ) -> Result<(), LowerError> {
         // Decide with an AST-only probe. Calling `lower_fmt` as the probe is
         // not safe: lowering a call under `&&`/`||` or `?:` can create blocks,
@@ -7269,6 +7321,7 @@ impl FuncBuilder<'_> {
         if !self.fmt_requires_statement_materialization(msg)? {
             let on_fail = self.lower_fmt(msg)?;
             self.condition_sources.push(crate::ir::ConditionSource {
+                ports,
                 block: crate::ir::BlockId(self.current as u32),
                 statement: Some(self.blocks[self.current].stmts.len()),
                 expression: source.clone(),

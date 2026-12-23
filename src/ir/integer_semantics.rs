@@ -170,6 +170,10 @@ fn intrinsic(
                 return Err(SizingError("zero-width conversion"));
             }
             match kind {
+                WidthCastKind::Resize => IntegralType {
+                    width: *width,
+                    signed: src.signed,
+                },
                 WidthCastKind::Trunc if *width <= src.width => IntegralType {
                     width: *width,
                     signed: false,
@@ -277,7 +281,8 @@ fn build(
         },
         Expr::WidthCast { kind, inner, .. } => {
             let input = build(inner, leaf, None)?;
-            let signed = matches!(kind, WidthCastKind::Sext);
+            let signed = matches!(kind, WidthCastKind::Sext)
+                || (matches!(kind, WidthCastKind::Resize) && input.ty.signed);
             let before = IntegralType { signed, ..input.ty };
             convert(convert(input, before), natural)
         }

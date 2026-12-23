@@ -3073,7 +3073,7 @@ fn emit_stmt(
                     && row.statement == location.1 && row.destination == *l)
                     .ok_or_else(|| EmitError("SV assignment has no resolved expression".into()))?;
                 let name = local_cpp_name(cx, *l)?;
-                let value = super::sv_integer::render_sink(&row.expression, &|leaf| expr_cpp(cx, leaf))?;
+                let value = super::sv_integer::render_sink(&row.expression, &|leaf| super::expr::sv_leaf_cpp(cx, leaf))?;
                 writeln!(out, "{pad}{name} = {value};").ok();
                 return Ok(());
             }
@@ -3802,6 +3802,13 @@ fn emit_stmt(
         }
         Stmt::DutWrite(p, e) => {
             let sig = port_signal(cx, p)?;
+            if let Some(rows) = &func.sv_writes {
+                let row = rows.iter().find(|row| row.statement.is_some_and(|i| std::ptr::eq(&func.blocks[row.block.index()].stmts[i], s)))
+                    .ok_or_else(|| EmitError("SV DUT write has no resolved expression".into()))?;
+                let value = super::sv_integer::render(&row.expression, &|leaf| super::expr::sv_leaf_cpp(cx, leaf))?;
+                writeln!(out, "{pad}harc_rt::harc_assign({sig}, {value});").ok();
+                return Ok(());
+            }
             match &p.lane {
                 // Packed multi-lane port: bit-deposit through the
                 // runtime helper; unpacked-array port: raw subscript
@@ -3856,6 +3863,13 @@ fn emit_stmt(
         }
         Stmt::DutRead(l, p) => {
             let name = &names[l.index()];
+            if let Some(rows) = &func.sv_assignments {
+                let row = rows.iter().find(|row| std::ptr::eq(&func.blocks[row.block.index()].stmts[row.statement], s))
+                    .ok_or_else(|| EmitError("SV DUT read has no resolved expression".into()))?;
+                let value = super::sv_integer::render_sink(&row.expression, &|leaf| super::expr::sv_leaf_cpp(cx, leaf))?;
+                writeln!(out, "{pad}{name} = {value};").ok();
+                return Ok(());
+            }
             if matches!(cx.func.locals[l.index()].ty, IrType::PortSnapshot) {
                 let sampled = if snapshot_preserves_port_shape(cx.func, *l) {
                     format!("harc_rt::harc_port_snapshot({})", port_signal(cx, p)?)
@@ -9171,6 +9185,9 @@ mod lifecycle_classifier_tests {
             sv_assignments: None,
             condition_sources: Vec::new(),
             sv_conditions: None,
+            write_sources: Vec::new(),
+            port_snapshots: std::collections::BTreeSet::new(),
+            sv_writes: None,
             testbench_record_locals: vec![],
         }
     }

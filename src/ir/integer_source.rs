@@ -1,7 +1,7 @@
 //! Recover SV sizing input from retained source, never from folded legacy literals.
 use crate::ast::{BinaryOp, Expr as AstExpr, ExprKind, UnaryOp};
 use crate::ir::integer_semantics::SizingError;
-use crate::ir::{BinOp, Expr, IrType, LocalId, UnOp};
+use crate::ir::{BinOp, Expr, IrType, LocalId, PortRef, UnOp, WidthCastKind};
 
 fn literal(text: &str) -> Result<Expr, SizingError> {
     let text = text.replace('_', "");
@@ -82,7 +82,51 @@ pub fn lower(
     expr: &AstExpr,
     local: &impl Fn(&str) -> Option<LocalId>,
 ) -> Result<Expr, SizingError> {
-    let child = |e| lower(e, local).map(Box::new);
+    lower_typed(expr, local, &|_| None, &|_| None)
+}
+
+/// Source path identity, not a generated C++ signal spelling.
+pub fn port_key(expr: &AstExpr) -> Option<String> {
+    match expr.kind.as_ref() {
+        ExprKind::Ident(id) => Some(id.name.clone()),
+        ExprKind::Field { target, name } => Some(format!("{}.{}", port_key(target)?, name.name)),
+        ExprKind::Paren(e) => port_key(e),
+        _ => None,
+    }
+}
+
+fn width_arg(expr: &AstExpr) -> Result<u32, SizingError> {
+    let ExprKind::Int(text) = expr.kind.as_ref() else {
+        return Err(SizingError(
+            "SV width conversion requires a positive literal width",
+        ));
+    };
+    let Expr::Literal { value, .. } = literal(text)? else {
+        unreachable!()
+    };
+    if !(1..=1024).contains(&value) {
+        return Err(SizingError("SV width conversion width must be in 1..=1024"));
+    }
+    Ok(value as u32)
+}
+
+pub fn lower_typed(
+    expr: &AstExpr,
+    local: &impl Fn(&str) -> Option<LocalId>,
+    port: &impl Fn(&str) -> Option<PortRef>,
+    leaf: &impl Fn(&Expr) -> Option<IrType>,
+) -> Result<Expr, SizingError> {
+    let lower_child = |e| lower_typed(e, local, port, leaf);
+    let child = |e| lower_child(e).map(Box::new);
+    let conversion = |inner: Expr, kind, width| -> Result<Expr, SizingError> {
+        let source = crate::ir::integer_semantics::resolve(&inner, leaf, None)?;
+        Ok(Expr::WidthCast {
+            kind,
+            width,
+            src_width: Some(source.ty.width),
+            inner: Box::new(inner),
+        })
+    };
     Ok(match &*expr.kind {
         ExprKind::Int(text) => literal(text)?,
         ExprKind::Bool(value) => Expr::Literal {
@@ -92,7 +136,63 @@ pub fn lower(
         ExprKind::Ident(name) => Expr::Local(local(&name.name).ok_or(SizingError(
             "source identifier has no captured local binding",
         ))?),
-        ExprKind::Paren(inner) => lower(inner, local)?,
+        ExprKind::Paren(inner) => lower_child(inner)?,
+        ExprKind::Field { .. } => Expr::Port(
+            port(&port_key(expr).ok_or(SizingError("unsupported DUT path"))?)
+                .ok_or(SizingError("source DUT reference has no captured binding"))?,
+        ),
+        ExprKind::Call { callee, args } => {
+            let ExprKind::Field { target, name } = callee.kind.as_ref() else {
+                return Err(SizingError("SV sizing does not support function calls"));
+            };
+            let kind = match name.name.as_str() {
+                "trunc" => WidthCastKind::Trunc,
+                "zext" => WidthCastKind::Zext,
+                "sext" => WidthCastKind::Sext,
+                "resize" => WidthCastKind::Resize,
+                _ => return Err(SizingError("SV sizing does not support this method")),
+            };
+            let [crate::ast::CallArg::Expr(width)] = args.as_slice() else {
+                return Err(SizingError(
+                    "SV width conversion requires one width argument",
+                ));
+            };
+            let inner = lower_child(target)?;
+            let width = width_arg(width)?;
+            let source = crate::ir::integer_semantics::resolve(&inner, leaf, None)?;
+            if kind == WidthCastKind::Trunc && width >= source.ty.width {
+                return Err(SizingError("trunc requires a strictly narrower width"));
+            }
+            conversion(inner, kind, width)?
+        }
+        ExprKind::Cast { expr, ty } => {
+            let crate::ast::TypeExpr::Builtin { name, args, .. } = ty else {
+                return Err(SizingError("SV cast requires a scalar integer type"));
+            };
+            let signed = match name {
+                crate::ast::BuiltinTy::UInt
+                | crate::ast::BuiltinTy::UIntCap
+                | crate::ast::BuiltinTy::Bits => false,
+                crate::ast::BuiltinTy::SInt | crate::ast::BuiltinTy::SIntCap => true,
+                _ => return Err(SizingError("SV cast requires uint/sint/bits")),
+            };
+            let [crate::ast::TypeArg::Expr(width)] = args.as_slice() else {
+                return Err(SizingError("SV cast requires an explicit literal width"));
+            };
+            let width = width_arg(width)?;
+            // Resize the self-determined source preserving its signedness,
+            // then reinterpret the result at the explicitly requested type.
+            let resized = conversion(lower_child(expr)?, WidthCastKind::Resize, width)?;
+            conversion(
+                resized,
+                if signed {
+                    WidthCastKind::Sext
+                } else {
+                    WidthCastKind::Trunc
+                },
+                width,
+            )?
+        }
         ExprKind::Unary { op, expr } => Expr::Unary(
             match op {
                 UnaryOp::Neg => UnOp::Neg,
