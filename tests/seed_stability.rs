@@ -71,8 +71,8 @@ test Stable
             c.mode = (i % 2).trunc<8>()
             let n : uint<8> = (i % 3 + 1).trunc<8>()
             randomize(c) with c.items.len() == n end randomize
-            assert (c.mode == 0 && c.left == 2 && c.right == 13) || (c.mode == 1 && c.left == 12 && c.right == 3)
-            log(info, "SAMPLE complex mode=${c.mode} left=${c.left} right=${c.right} first=${c.first}")
+            assert (c.mode == 0 && c.selector == 1 && c.left == 2 && c.right == 13) || (c.mode == 1 && c.selector == 0 && c.left == 12 && c.right == 3)
+            log(info, "SAMPLE complex mode=${c.mode} selector=${c.selector} left=${c.left} right=${c.right} first=${c.first}")
         end for
         wait 1 cycle
     end run

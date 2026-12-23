@@ -240,6 +240,14 @@ end test Guarded
     let parent_assertions = cpp.find("guarded_assertions()[_i]").unwrap();
     assert!(discriminator < parent_assertions && parent_assertions < selector_stage);
     assert!(selector_stage < detail_stage);
+    let skipped_stage = &cpp[detail_stage..];
+    let gate = skipped_stage.lines().nth(1).unwrap();
+    assert!(
+        gate.contains("_when_possible(") && gate.contains(") && _s.check()"),
+        "{gate}"
+    );
+    assert!(cpp[discriminator..selector_stage].contains("_when_vars.push_back(_z_op)"));
+    assert!(cpp[selector_stage..detail_stage].contains("_when_vars.push_back(_z_selector)"));
     let foreach = cpp
         .find("_s.add(z3::ule(_z_values_len, _ctx.bv_val((uint64_t)0,")
         .unwrap();

@@ -1,0 +1,703 @@
+{
+  "compiler": {
+    "before": "harc 0.3.0 (git 1bdf570d3f17)",
+    "after": "harc 0.3.0 (git 1bdf570d3f17+dirty)"
+  },
+  "platform": "macOS-26.6.2-arm64-arm-64bit-Mach-O",
+  "z3": "4.15.4.0",
+  "verilator": "Verilator 5.048 2026-04-26 rev vUNKNOWN-built20260426",
+  "draws_per_process": 3500,
+  "seeds": [
+    7,
+    19,
+    73
+  ],
+  "cases": {
+    "1-active": {
+      "samples": [
+        {
+          "seed": 7,
+          "before": 180.86414285714287,
+          "after": 181.37004771428573
+        },
+        {
+          "seed": 19,
+          "after": 182.97765485714285,
+          "before": 196.37619057142857
+        },
+        {
+          "seed": 73,
+          "before": 196.29165485714285,
+          "after": 183.09386914285716
+        },
+        {
+          "seed": 7,
+          "after": 178.00125,
+          "before": 174.8055357142857
+        },
+        {
+          "seed": 19,
+          "before": 179.59946428571428,
+          "after": 176.3064642857143
+        },
+        {
+          "seed": 73,
+          "after": 181.61625,
+          "before": 180.34711914285714
+        },
+        {
+          "seed": 7,
+          "before": 175.6417857142857,
+          "after": 179.3603214285714
+        }
+      ],
+      "counts": {
+        "7": {
+          "before": {
+            "check": 14000,
+            "check_assumptions": 0,
+            "total_per_draw": 4.0
+          },
+          "after": {
+            "check": 14000,
+            "check_assumptions": 0,
+            "total_per_draw": 4.0
+          }
+        },
+        "19": {
+          "before": {
+            "check": 14000,
+            "check_assumptions": 0,
+            "total_per_draw": 4.0
+          },
+          "after": {
+            "check": 14000,
+            "check_assumptions": 0,
+            "total_per_draw": 4.0
+          }
+        },
+        "73": {
+          "before": {
+            "check": 14000,
+            "check_assumptions": 0,
+            "total_per_draw": 4.0
+          },
+          "after": {
+            "check": 14000,
+            "check_assumptions": 0,
+            "total_per_draw": 4.0
+          }
+        }
+      },
+      "replay": {
+        "7": {
+          "sha256": "43eed87edbf59415b6d32214c30784cfea2bcfcae0b480e59653a21b8b2263b3",
+          "draws": 3500,
+          "matches_baseline": true
+        },
+        "19": {
+          "sha256": "3bf8802ead8629e0407c70a95fbd86908911097939316fda79c7bf9392fdd08d",
+          "draws": 3500,
+          "matches_baseline": true
+        },
+        "73": {
+          "sha256": "3d93bf765f6f034fd78e0f7c53555063e99305d06db8e0e469378d265314d2b0",
+          "draws": 3500,
+          "matches_baseline": true
+        }
+      },
+      "median_us_per_draw": {
+        "before": 180.34711914285714,
+        "after": 181.37004771428573
+      }
+    },
+    "1-inactive": {
+      "samples": [
+        {
+          "seed": 7,
+          "before": 154.62157142857143,
+          "after": 154.26229771428572
+        },
+        {
+          "seed": 19,
+          "after": 158.14598800000002,
+          "before": 156.85239285714286
+        },
+        {
+          "seed": 73,
+          "before": 152.96070228571426,
+          "after": 154.06713085714284
+        },
+        {
+          "seed": 7,
+          "after": 154.116,
+          "before": 154.953012
+        },
+        {
+          "seed": 19,
+          "before": 155.01519057142858,
+          "after": 154.19219028571428
+        },
+        {
+          "seed": 73,
+          "after": 153.396774,
+          "before": 155.2572382857143
+        },
+        {
+          "seed": 7,
+          "before": 152.97321428571428,
+          "after": 156.4575237142857
+        }
+      ],
+      "counts": {
+        "7": {
+          "before": {
+            "check": 14000,
+            "check_assumptions": 0,
+            "total_per_draw": 4.0
+          },
+          "after": {
+            "check": 14000,
+            "check_assumptions": 0,
+            "total_per_draw": 4.0
+          }
+        },
+        "19": {
+          "before": {
+            "check": 14000,
+            "check_assumptions": 0,
+            "total_per_draw": 4.0
+          },
+          "after": {
+            "check": 14000,
+            "check_assumptions": 0,
+            "total_per_draw": 4.0
+          }
+        },
+        "73": {
+          "before": {
+            "check": 14000,
+            "check_assumptions": 0,
+            "total_per_draw": 4.0
+          },
+          "after": {
+            "check": 14000,
+            "check_assumptions": 0,
+            "total_per_draw": 4.0
+          }
+        }
+      },
+      "replay": {
+        "7": {
+          "sha256": "d871b9fc94bba4a6e2c6989a05643cda72c47b30c5a737b1da142c8fd421b55f",
+          "draws": 3500,
+          "matches_baseline": true
+        },
+        "19": {
+          "sha256": "72d881190df51d4f17eff02d7194ccd5946e730c90ec77ebe39a5053cf53bfa5",
+          "draws": 3500,
+          "matches_baseline": true
+        },
+        "73": {
+          "sha256": "98b74df5cf149aafedf3df3778a4d5eaa3a127512ca555010d300d0829a953a6",
+          "draws": 3500,
+          "matches_baseline": true
+        }
+      },
+      "median_us_per_draw": {
+        "before": 154.953012,
+        "after": 154.19219028571428
+      }
+    },
+    "2-active": {
+      "samples": [
+        {
+          "seed": 7,
+          "before": 237.72389285714286,
+          "after": 237.36440457142857
+        },
+        {
+          "seed": 19,
+          "after": 236.07332142857143,
+          "before": 234.2810237142857
+        },
+        {
+          "seed": 73,
+          "before": 235.8197025714286,
+          "after": 233.30907142857143
+        },
+        {
+          "seed": 7,
+          "after": 233.30338114285715,
+          "before": 228.69139285714286
+        },
+        {
+          "seed": 19,
+          "before": 231.29153571428571,
+          "after": 235.31165485714286
+        },
+        {
+          "seed": 73,
+          "after": 235.43894057142856,
+          "before": 227.40734514285714
+        },
+        {
+          "seed": 7,
+          "before": 228.98790485714287,
+          "after": 234.2249402857143
+        }
+      ],
+      "counts": {
+        "7": {
+          "before": {
+            "check": 17500,
+            "check_assumptions": 0,
+            "total_per_draw": 5.0
+          },
+          "after": {
+            "check": 17500,
+            "check_assumptions": 0,
+            "total_per_draw": 5.0
+          }
+        },
+        "19": {
+          "before": {
+            "check": 17500,
+            "check_assumptions": 0,
+            "total_per_draw": 5.0
+          },
+          "after": {
+            "check": 17500,
+            "check_assumptions": 0,
+            "total_per_draw": 5.0
+          }
+        },
+        "73": {
+          "before": {
+            "check": 17500,
+            "check_assumptions": 0,
+            "total_per_draw": 5.0
+          },
+          "after": {
+            "check": 17500,
+            "check_assumptions": 0,
+            "total_per_draw": 5.0
+          }
+        }
+      },
+      "replay": {
+        "7": {
+          "sha256": "3f78f4dbfe04d1267899f1215e4736bb3aa3f9dc44de741229a66c90680ce219",
+          "draws": 3500,
+          "matches_baseline": true
+        },
+        "19": {
+          "sha256": "a499c8f31f200b974743da934c08b9ebd199ad2a134f2bf6166b5d2399fae453",
+          "draws": 3500,
+          "matches_baseline": true
+        },
+        "73": {
+          "sha256": "95daf0212b4a67a206cd4ee231efb71ee0f55c8fdad69d4d67fe8494628a3361",
+          "draws": 3500,
+          "matches_baseline": true
+        }
+      },
+      "median_us_per_draw": {
+        "before": 231.29153571428571,
+        "after": 235.31165485714286
+      }
+    },
+    "2-inactive": {
+      "samples": [
+        {
+          "seed": 7,
+          "before": 198.19797599999998,
+          "after": 162.65765457142857
+        },
+        {
+          "seed": 19,
+          "after": 159.2414642857143,
+          "before": 196.018262
+        },
+        {
+          "seed": 73,
+          "before": 200.31845228571427,
+          "after": 158.97465457142857
+        },
+        {
+          "seed": 7,
+          "after": 161.41505942857142,
+          "before": 198.32666657142858
+        },
+        {
+          "seed": 19,
+          "before": 199.03067857142858,
+          "after": 159.325274
+        },
+        {
+          "seed": 73,
+          "after": 159.66715485714286,
+          "before": 196.14969057142858
+        },
+        {
+          "seed": 7,
+          "before": 196.55775,
+          "after": 161.57955942857143
+        }
+      ],
+      "counts": {
+        "7": {
+          "before": {
+            "check": 17500,
+            "check_assumptions": 0,
+            "total_per_draw": 5.0
+          },
+          "after": {
+            "check": 14000,
+            "check_assumptions": 0,
+            "total_per_draw": 4.0
+          }
+        },
+        "19": {
+          "before": {
+            "check": 17500,
+            "check_assumptions": 0,
+            "total_per_draw": 5.0
+          },
+          "after": {
+            "check": 14000,
+            "check_assumptions": 0,
+            "total_per_draw": 4.0
+          }
+        },
+        "73": {
+          "before": {
+            "check": 17500,
+            "check_assumptions": 0,
+            "total_per_draw": 5.0
+          },
+          "after": {
+            "check": 14000,
+            "check_assumptions": 0,
+            "total_per_draw": 4.0
+          }
+        }
+      },
+      "replay": {
+        "7": {
+          "sha256": "62f142022472fdb478de092bb9c2f334c69e61694f90b6d389de58a5adfcc39d",
+          "draws": 3500,
+          "matches_baseline": false
+        },
+        "19": {
+          "sha256": "29622dbb89c3cce8002b61e849f808facf99a46acf4b6d5f799f1d590fcf9b70",
+          "draws": 3500,
+          "matches_baseline": false
+        },
+        "73": {
+          "sha256": "71da7857cea9dacdc71b2cff3f92787b5220eb41048966135ebb861fb8589835",
+          "draws": 3500,
+          "matches_baseline": false
+        }
+      },
+      "median_us_per_draw": {
+        "before": 198.19797599999998,
+        "after": 159.66715485714286
+      }
+    },
+    "3-active": {
+      "samples": [
+        {
+          "seed": 7,
+          "before": 281.41214285714284,
+          "after": 287.55235714285715
+        },
+        {
+          "seed": 19,
+          "after": 289.6413334285714,
+          "before": 282.9711785714286
+        },
+        {
+          "seed": 73,
+          "before": 282.07410714285714,
+          "after": 288.09909514285715
+        },
+        {
+          "seed": 7,
+          "after": 286.12489285714287,
+          "before": 287.81536885714286
+        },
+        {
+          "seed": 19,
+          "before": 282.3008571428572,
+          "after": 295.37585714285717
+        },
+        {
+          "seed": 73,
+          "after": 288.5968808571429,
+          "before": 287.79808342857143
+        },
+        {
+          "seed": 7,
+          "before": 283.68786885714286,
+          "after": 292.79727371428567
+        }
+      ],
+      "counts": {
+        "7": {
+          "before": {
+            "check": 21000,
+            "check_assumptions": 0,
+            "total_per_draw": 6.0
+          },
+          "after": {
+            "check": 21000,
+            "check_assumptions": 0,
+            "total_per_draw": 6.0
+          }
+        },
+        "19": {
+          "before": {
+            "check": 21000,
+            "check_assumptions": 0,
+            "total_per_draw": 6.0
+          },
+          "after": {
+            "check": 21000,
+            "check_assumptions": 0,
+            "total_per_draw": 6.0
+          }
+        },
+        "73": {
+          "before": {
+            "check": 21000,
+            "check_assumptions": 0,
+            "total_per_draw": 6.0
+          },
+          "after": {
+            "check": 21000,
+            "check_assumptions": 0,
+            "total_per_draw": 6.0
+          }
+        }
+      },
+      "replay": {
+        "7": {
+          "sha256": "b638fba2b00f056fa281a980c4eb5befdc760ee8f7da464ac96392e92208402a",
+          "draws": 3500,
+          "matches_baseline": true
+        },
+        "19": {
+          "sha256": "071ba42c7202b7d4081b401ffc9ea37b0486caa0808a6c093cc93dc7f87826b4",
+          "draws": 3500,
+          "matches_baseline": true
+        },
+        "73": {
+          "sha256": "7f2250e6e45e57d8871218edc1ab2abbe65b789689e526dd8d38bc98c54d5167",
+          "draws": 3500,
+          "matches_baseline": true
+        }
+      },
+      "median_us_per_draw": {
+        "before": 282.9711785714286,
+        "after": 288.5968808571429
+      }
+    },
+    "3-inactive": {
+      "samples": [
+        {
+          "seed": 7,
+          "before": 236.61496428571428,
+          "after": 169.21410714285713
+        },
+        {
+          "seed": 19,
+          "after": 162.34285714285713,
+          "before": 238.96014285714287
+        },
+        {
+          "seed": 73,
+          "before": 239.58992857142857,
+          "after": 163.16416685714285
+        },
+        {
+          "seed": 7,
+          "after": 163.70585714285713,
+          "before": 238.87614285714287
+        },
+        {
+          "seed": 19,
+          "before": 242.57254742857143,
+          "after": 163.13583314285717
+        },
+        {
+          "seed": 73,
+          "after": 166.09065485714285,
+          "before": 241.15513085714286
+        },
+        {
+          "seed": 7,
+          "before": 240.1802142857143,
+          "after": 166.07166657142855
+        }
+      ],
+      "counts": {
+        "7": {
+          "before": {
+            "check": 21000,
+            "check_assumptions": 0,
+            "total_per_draw": 6.0
+          },
+          "after": {
+            "check": 14000,
+            "check_assumptions": 0,
+            "total_per_draw": 4.0
+          }
+        },
+        "19": {
+          "before": {
+            "check": 21000,
+            "check_assumptions": 0,
+            "total_per_draw": 6.0
+          },
+          "after": {
+            "check": 14000,
+            "check_assumptions": 0,
+            "total_per_draw": 4.0
+          }
+        },
+        "73": {
+          "before": {
+            "check": 21000,
+            "check_assumptions": 0,
+            "total_per_draw": 6.0
+          },
+          "after": {
+            "check": 14000,
+            "check_assumptions": 0,
+            "total_per_draw": 4.0
+          }
+        }
+      },
+      "replay": {
+        "7": {
+          "sha256": "fdc6586612fa0c284394b7157b5fd88699d346be850ef27c595dc88091c74346",
+          "draws": 3500,
+          "matches_baseline": false
+        },
+        "19": {
+          "sha256": "1c82fd6cd792abc47f5e0dd8ade096935a472d0d5532b1f47110f894a8efd37d",
+          "draws": 3500,
+          "matches_baseline": false
+        },
+        "73": {
+          "sha256": "26c32e6e57944b78495cc44135c1ccdbb192676d61632e44bc0eedf7bab33af0",
+          "draws": 3500,
+          "matches_baseline": false
+        }
+      },
+      "median_us_per_draw": {
+        "before": 239.58992857142857,
+        "after": 163.70585714285713
+      }
+    },
+    "3-mixed": {
+      "samples": [
+        {
+          "seed": 7,
+          "before": 270.3446902857143,
+          "after": 231.70744057142858
+        },
+        {
+          "seed": 19,
+          "after": 244.27113085714285,
+          "before": 270.9672022857143
+        },
+        {
+          "seed": 73,
+          "before": 275.1232382857143,
+          "after": 234.917274
+        },
+        {
+          "seed": 7,
+          "after": 226.18805942857142,
+          "before": 268.49086914285715
+        },
+        {
+          "seed": 19,
+          "before": 259.7116785714286,
+          "after": 228.16684514285714
+        },
+        {
+          "seed": 73,
+          "after": 246.38525,
+          "before": 261.4719045714286
+        },
+        {
+          "seed": 7,
+          "before": 267.0211428571428,
+          "after": 230.70579771428572
+        }
+      ],
+      "counts": {
+        "7": {
+          "before": {
+            "check": 21000,
+            "check_assumptions": 0,
+            "total_per_draw": 6.0
+          },
+          "after": {
+            "check": 17500,
+            "check_assumptions": 0,
+            "total_per_draw": 5.0
+          }
+        },
+        "19": {
+          "before": {
+            "check": 21000,
+            "check_assumptions": 0,
+            "total_per_draw": 6.0
+          },
+          "after": {
+            "check": 17500,
+            "check_assumptions": 0,
+            "total_per_draw": 5.0
+          }
+        },
+        "73": {
+          "before": {
+            "check": 21000,
+            "check_assumptions": 0,
+            "total_per_draw": 6.0
+          },
+          "after": {
+            "check": 17500,
+            "check_assumptions": 0,
+            "total_per_draw": 5.0
+          }
+        }
+      },
+      "replay": {
+        "7": {
+          "sha256": "4c0fbc0368894a9158834052363a8b08b42cbe8c54ac770a65fe0684a027faaa",
+          "draws": 3500,
+          "matches_baseline": false
+        },
+        "19": {
+          "sha256": "4399f19dc4a2b6719b4bdfc896da42cd52cac26055e164b9a2fde1ac6c8fae52",
+          "draws": 3500,
+          "matches_baseline": false
+        },
+        "73": {
+          "sha256": "feca268c9c10b9689dbe1fe21e1efbb72c8079a67b71b6c3c881e235544e355c",
+          "draws": 3500,
+          "matches_baseline": false
+        }
+      },
+      "median_us_per_draw": {
+        "before": 268.49086914285715,
+        "after": 231.70744057142858
+      }
+    }
+  }
+}
