@@ -718,19 +718,29 @@ fn lower_ident(ctx: &mut LowerCtx<'_>, name: &str, span: Span) -> CTypedExpr {
     // 3. File-scope integer constant?
     if let Some(constant) = ctx.elab.consts.get(name) {
         if constant.is_bool {
-            return CTypedExpr::new(CExprKind::BoolLit(constant.value != 0), CType::Bool, span);
+            return CTypedExpr::new(CExprKind::BoolLit(!constant.exact.is_zero()), CType::Bool, span);
         }
+        let Ok(magnitude) = constant.literal.trim_start_matches('-').parse::<u128>() else {
+            // The typed IR's literal carrier is u128. Leave larger
+            // constants to the compatibility renderer, which uses Z3's
+            // arbitrary-precision numeral API.
+            ctx.record_error(LowerError::UnsupportedV1 {
+                feature: "integer constant magnitude exceeds the typed IR's 128-bit literal carrier",
+                span,
+            });
+            return ctx.bottom(span, CExprKind::BvLit { value: 0 });
+        };
         let ty = match (constant.width, constant.signedness) {
             (Some(width), crate::constraints::Signedness::Signed) => CType::sint(width),
             (Some(width), crate::constraints::Signedness::Unsigned) => CType::uint(width),
-            (None, crate::constraints::Signedness::Signed) => CType::sint(64),
-            _ => CType::uint(default_unsigned_width(constant.value as u128)),
+            (None, crate::constraints::Signedness::Signed) => {
+                CType::sint(constant.operand_width().max(64))
+            }
+            _ => CType::uint(default_unsigned_width(magnitude)),
         };
-        if constant.signedness == crate::constraints::Signedness::Signed
-            && (constant.value as i64) < 0
-        {
-            let magnitude = constant.value.wrapping_neg() as u128;
-            let inner = CTypedExpr::new(CExprKind::BvLit { value: magnitude }, ty.clone(), span);
+        let value = CExprKind::BvLit { value: magnitude };
+        if constant.exact.is_negative() {
+            let inner = CTypedExpr::new(value, ty.clone(), span);
             return CTypedExpr::new(
                 CExprKind::Unary {
                     op: CUnaryOp::Neg,
@@ -740,13 +750,7 @@ fn lower_ident(ctx: &mut LowerCtx<'_>, name: &str, span: Span) -> CTypedExpr {
                 span,
             );
         }
-        return CTypedExpr::new(
-            CExprKind::BvLit {
-                value: constant.value as u128,
-            },
-            ty,
-            span,
-        );
+        return CTypedExpr::new(value, ty, span);
     }
     // 4. Bare field of the target record?
     let path = FieldPath::single(name);

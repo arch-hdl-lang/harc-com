@@ -4,6 +4,7 @@
 //! legacy C++ solver rendering while that backend seam is incrementally retired.
 
 use super::*;
+use crate::codegen::randomize_renderer::{named_constant_solver_shape, solver_named_integer_cpp};
 
 impl Emitter {
     fn emit_solver_range_constraint(
@@ -350,95 +351,6 @@ impl Emitter {
         Expr::new(new_kind, span)
     }
 
-    fn enum_variants_as_ints(&self, expr: &Expr) -> Expr {
-        let span = expr.span;
-        if let ExprKind::Ident(id) = &*expr.kind {
-            if let Some(constant) = self.consts.get(&id.name) {
-                if !constant.is_bool {
-                    return Expr::new(ExprKind::Int(constant.literal.clone()), span);
-                }
-            }
-            if let Some(idx) = self.enum_variants.get(&id.name).copied() {
-                return Expr::new(ExprKind::Int(idx.to_string()), span);
-            }
-        }
-        let kind = match &*expr.kind {
-            ExprKind::Field { target, name } => ExprKind::Field {
-                target: self.enum_variants_as_ints(target),
-                name: name.clone(),
-            },
-            ExprKind::Index { target, index } => ExprKind::Index {
-                target: self.enum_variants_as_ints(target),
-                index: self.enum_variants_as_ints(index),
-            },
-            ExprKind::BitSlice { target, hi, lo } => ExprKind::BitSlice {
-                target: self.enum_variants_as_ints(target),
-                hi: self.enum_variants_as_ints(hi),
-                lo: self.enum_variants_as_ints(lo),
-            },
-            ExprKind::Call { callee, args } => ExprKind::Call {
-                callee: self.enum_variants_as_ints(callee),
-                args: args
-                    .iter()
-                    .map(|arg| match arg {
-                        CallArg::Expr(e) => CallArg::Expr(self.enum_variants_as_ints(e)),
-                        CallArg::Named { name, value } => CallArg::Named {
-                            name: name.clone(),
-                            value: self.enum_variants_as_ints(value),
-                        },
-                    })
-                    .collect(),
-            },
-            ExprKind::Cast { expr, ty } => ExprKind::Cast {
-                expr: self.enum_variants_as_ints(expr),
-                ty: ty.clone(),
-            },
-            ExprKind::Unary { op, expr } => ExprKind::Unary {
-                op: *op,
-                expr: self.enum_variants_as_ints(expr),
-            },
-            ExprKind::Binary { op, lhs, rhs } => ExprKind::Binary {
-                op: *op,
-                lhs: self.enum_variants_as_ints(lhs),
-                rhs: self.enum_variants_as_ints(rhs),
-            },
-            ExprKind::Ternary {
-                cond,
-                then_branch,
-                else_branch,
-            } => ExprKind::Ternary {
-                cond: self.enum_variants_as_ints(cond),
-                then_branch: self.enum_variants_as_ints(then_branch),
-                else_branch: self.enum_variants_as_ints(else_branch),
-            },
-            ExprKind::Paren(inner) => ExprKind::Paren(self.enum_variants_as_ints(inner)),
-            ExprKind::Membership { expr, set } => ExprKind::Membership {
-                expr: self.enum_variants_as_ints(expr),
-                set: self.enum_variants_as_ints(set),
-            },
-            ExprKind::SoftConstraint(sc) => ExprKind::SoftConstraint(SoftConstraint {
-                expr: self.enum_variants_as_ints(&sc.expr),
-                weight: sc
-                    .weight
-                    .as_ref()
-                    .map(|weight| self.enum_variants_as_ints(weight)),
-            }),
-            ExprKind::SetLit(items) => ExprKind::SetLit(
-                items
-                    .iter()
-                    .map(|item| self.enum_variants_as_ints(item))
-                    .collect(),
-            ),
-            ExprKind::RangeLit { lo, hi, end } => ExprKind::RangeLit {
-                end: *end,
-                lo: lo.as_ref().map(|e| self.enum_variants_as_ints(e)),
-                hi: hi.as_ref().map(|e| self.enum_variants_as_ints(e)),
-            },
-            other => other.clone(),
-        };
-        Expr::new(kind, span)
-    }
-
     /// Emit an inline Z3 solver block for `randomize(t) with { ... }`.
     /// Each call builds a fresh Z3 context, declares one bitvector variable
     /// per field at its declared width, translates the constraint
@@ -617,18 +529,44 @@ impl Emitter {
                 ));
             }
         }
-        let solver_width = fields
+        let (const_width, reserve_sign_bit) = named_constant_solver_shape(
+            with_body
+                .iter()
+                .chain(fields.iter().filter_map(|field| field.when_guard.as_ref()))
+                .chain(
+                    fields
+                        .iter()
+                        .filter_map(field_attr_range)
+                        .flat_map(|(lo, hi)| [lo, hi]),
+                ),
+            &|name| {
+                if field_info.contains_key(name) {
+                    (0, false)
+                } else {
+                    self.consts
+                        .get(name)
+                        .map(|constant| constant.solver_value_shape())
+                        .unwrap_or_default()
+                }
+            },
+        );
+        let value_width = fields
             .iter()
             .map(txn_field_solver_width)
             .max()
             .unwrap_or(64)
+            .max(const_width)
             .max(64);
-        if solver_width > 1024 {
+        if value_width > 1024 {
             self.errors.push(format!(
-                "randomize({ty}): constraint solver supports vector fields up to 1024 bits, got {} bits",
-                solver_width
+                "randomize({ty}): constraint solver supports bit vectors up to 1024 bits, got {} bits",
+                value_width
             ));
+            return;
         }
+        // The extra sign bit is internal to the solver, so a 1024-bit
+        // unsigned constant can also take part in a signed expression.
+        let solver_width = value_width.max(const_width + u32::from(reserve_sign_bit));
 
         self.pad(depth);
         writeln!(
@@ -2001,10 +1939,8 @@ impl Emitter {
         writeln!(self.out, "if (_r == z3::sat) {{").ok();
         self.pad(depth + 2);
         writeln!(self.out, "z3::model _m = _s.get_model();").ok();
-        let field_root_names: std::collections::HashSet<String> = field_info
-            .keys()
-            .filter_map(|name| name.split('.').next().map(str::to_string))
-            .collect();
+        // Evaluate guards in the same bit-vector model as the constraints,
+        // without re-encoding constants as C++ literals for writeback.
         for f in &fields {
             let c_name = c_ident(&f.name);
             if f.non_random {
@@ -2012,23 +1948,19 @@ impl Emitter {
             }
             if let Some(list) = &f.list {
                 let max_len = list_unroll_bounds.get(&f.name).copied().unwrap_or(0);
-                let guard_expr = f.when_guard.as_ref().map(|guard| {
-                    self.enum_variants_as_ints(&prefix_record_keep_expr(
-                        guard,
-                        target,
-                        &field_root_names,
-                    ))
-                });
+                let guard_expr = f.when_guard.as_ref();
                 let list_depth = if guard_expr.is_some() {
                     depth + 3
                 } else {
                     depth + 2
                 };
-                if let Some(guard) = &guard_expr {
+                if let Some(guard) = guard_expr {
                     self.pad(depth + 2);
-                    write!(self.out, "if (").ok();
-                    self.emit_expr(guard);
-                    writeln!(self.out, ") {{   // active when-subtype field {}", f.name).ok();
+                    write!(self.out, "if (_m.eval(").ok();
+                    self.emit_constraint_bool_expr_w(
+                        guard, &field_info, solver_width, target_root, blocking, &list_unroll_bounds,
+                    );
+                    writeln!(self.out, ", true).is_true()) {{   // active when-subtype field {}", f.name).ok();
                 }
                 self.pad(list_depth);
                 writeln!(
@@ -2132,23 +2064,19 @@ impl Emitter {
             if f.width == 0 {
                 continue;
             }
-            let guard_expr = f.when_guard.as_ref().map(|guard| {
-                self.enum_variants_as_ints(&prefix_record_keep_expr(
-                    guard,
-                    target,
-                    &field_root_names,
-                ))
-            });
+            let guard_expr = f.when_guard.as_ref();
             let scalar_depth = if guard_expr.is_some() {
                 depth + 3
             } else {
                 depth + 2
             };
-            if let Some(guard) = &guard_expr {
+            if let Some(guard) = guard_expr {
                 self.pad(depth + 2);
-                write!(self.out, "if (").ok();
-                self.emit_expr(guard);
-                writeln!(self.out, ") {{   // active when-subtype field {}", f.name).ok();
+                write!(self.out, "if (_m.eval(").ok();
+                self.emit_constraint_bool_expr_w(
+                    guard, &field_info, solver_width, target_root, blocking, &list_unroll_bounds,
+                );
+                writeln!(self.out, ", true).is_true()) {{   // active when-subtype field {}", f.name).ok();
             }
             // Every declared field is assigned from the model — equality-
             // pinned fields take their constrained value; free fields take
@@ -2465,8 +2393,8 @@ impl Emitter {
                 })
                 .or_else(|| {
                     self.consts.get(&id.name).map(|c| match c.signedness {
-                        crate::constraints::Signedness::Signed
-                            if c.width.is_none() && !c.literal.starts_with('-') =>
+                        crate::constraints::Signedness::Signed | crate::constraints::Signedness::Unsigned
+                            if c.width.is_none() && !c.exact.is_negative() =>
                         {
                             ConstraintOperandSignedness::UntypedLiteral
                         }
@@ -2915,7 +2843,7 @@ impl Emitter {
                         write!(
                             self.out,
                             "_ctx.bool_val({})",
-                            if constant.value != 0 { "true" } else { "false" }
+                            if constant.exact.is_zero() { "false" } else { "true" }
                         )
                         .ok();
                     } else {
@@ -3201,9 +3129,10 @@ impl Emitter {
                 "1" => Some(true),
                 _ => None,
             },
-            ExprKind::Ident(id) => self.consts.get(&id.name).and_then(|c| {
-                if c.is_bool { None } else { (c.value == 0).then_some(false).or_else(|| (c.value == 1).then_some(true)) }
-            }),
+            ExprKind::Ident(id) => self
+                .consts
+                .get(&id.name)
+                .and_then(|constant| constant.numeric_bool_value()),
             _ => None,
         }
     }
@@ -3478,24 +3407,8 @@ impl Emitter {
                     } else {
                         write!(self.out, "_z_{}", c_ident(&id.name)).ok();
                     }
-                } else if let Some(constant) = self.consts.get(&id.name).cloned() {
-                    if width <= 64 {
-                        write!(
-                            self.out,
-                            "_ctx.bv_val((uint64_t){}, {})",
-                            c_int_literal(&constant.literal),
-                            width
-                        )
-                        .ok();
-                    } else {
-                        write!(
-                            self.out,
-                            "harc_z3_bv_value(_ctx, {}, {})",
-                            c_int_literal(&constant.literal),
-                            width
-                        )
-                        .ok();
-                    }
+                } else if let Some(constant) = self.consts.get(&id.name) {
+                    self.out.push_str(&solver_named_integer_cpp(constant, width));
                 } else if let Some(idx) = self.enum_variants.get(&id.name).copied() {
                     if width <= 64 {
                         write!(self.out, "_ctx.bv_val((uint64_t){}, {})", idx, width).ok();

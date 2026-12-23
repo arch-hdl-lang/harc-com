@@ -106,7 +106,7 @@ use crate::codegen::source_transform::{
     and_join, collect_record_keeps, collect_temporal_occurrences, const_usize_expr,
     expr_source_str, fixed_vec_type_args, is_concurrent_assertion, is_list_type,
     list_elem_random_kind, list_elem_type, list_type_args, normalize_vec_record_elem_fields,
-    prefix_record_keep_expr, process_interp, property_label, record_type_name,
+    process_interp, property_label, record_type_name,
     string_value_literal_cpp, txn_all_fields, txn_direct_fields, type_arg_const_usize, InterpCap,
     ScalarLeafKind,
 };
@@ -2128,12 +2128,7 @@ fn prepare_suite<'a>(
         std::collections::HashMap::new();
     let const_widths: std::collections::HashMap<String, u32> = consts
         .iter()
-        .filter_map(|(name, constant)| {
-            constant
-                .width
-                .or_else(|| literal_operand_bit_width(&constant.literal))
-                .map(|width| (name.clone(), width))
-        })
+        .map(|(name, constant)| (name.clone(), constant.operand_width()))
         .collect();
     for it in &file.items {
         match it {

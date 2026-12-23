@@ -5880,9 +5880,9 @@ end test WhenSubtypeFieldTest"#,
     assert!(
         cpp.contains("uint64_t wdata = 0;")
             && cpp.contains("uint64_t rdata = 0;")
-            && cpp.contains("if (t.op == 0) {   // active when-subtype field rdata")
+            && cpp.contains("if (_m.eval(_z_op == _ctx.bv_val((uint64_t)0, 64), true).is_true()) {   // active when-subtype field rdata")
             && cpp.contains("t.rdata = _val_rdata;")
-            && cpp.contains("if (t.op == 1) {   // active when-subtype field wdata")
+            && cpp.contains("if (_m.eval(_z_op == _ctx.bv_val((uint64_t)1, 64), true).is_true()) {   // active when-subtype field wdata")
             && cpp.contains("t.wdata = _val_wdata;"),
         "when subtype fields should exist but assign only under their active guard; got:\n{cpp}",
     );
@@ -6028,7 +6028,7 @@ end test WhenSubtypeListFieldTest"#,
     let cpp = cpp_tb::emit(&parsed).expect("emit");
     assert!(
         cpp.contains("std::vector<uint64_t> items = {};")
-            && cpp.contains("if (t.enabled) {   // active when-subtype field items")
+            && cpp.contains("if (_m.eval(_z_enabled != _ctx.bv_val((uint64_t)0, 64), true).is_true()) {   // active when-subtype field items")
             && cpp.contains("t.items.resize((size_t)_raw_items_len);")
             && cpp.contains("t.items[0] = (uint64_t)_raw_items_0;"),
         "when subtype list fields should exist but assign only under their active guard; got:\n{cpp}",
@@ -13284,34 +13284,34 @@ end test StableB"#,
     let expected = vec![
         (
             "stable__suite_api.hpp".to_string(),
-            "2da37c603d87e802".to_string(),
+            "1af802dd0efa2231".to_string(),
         ),
         (
             "stable__runtime.cpp".to_string(),
-            "b9e9777af2cbfaf7".to_string(),
+            "6edac2d5797f6c82".to_string(),
         ),
         (
             "stable__test_StableA.cpp".to_string(),
-            "e6da464f4d3b6263".to_string(),
+            "d4b3995d2ad2dccb".to_string(),
         ),
         (
             "stable__test_StableB.cpp".to_string(),
-            "a06a5b9a006e48d1".to_string(),
+            "036683b22864f169".to_string(),
         ),
         (
             "stable__registry.cpp".to_string(),
-            "98304c8de1a24ab4".to_string(),
+            "521fafab324920d8".to_string(),
         ),
     ];
     assert_eq!(actual, expected);
-    assert_eq!(output.interface_abi, "aa9424e6a64ef057");
+    assert_eq!(output.interface_abi, "963413040f707db9");
     assert_eq!(output.build_profile, "f11cada50936fa42");
     assert_eq!(
         output
             .artifact_plan
             .render_manifest(&output.interface_abi, &output.build_profile)
             .expect("render stable manifest"),
-        "{\"schema_version\":1,\"interface_abi\":\"aa9424e6a64ef057\",\"build_profile\":\"f11cada50936fa42\",\"tests\":[\"StableA\",\"StableB\"],\"artifacts\":[\"stable__suite_api.hpp\",\"stable__runtime.cpp\",\"stable__test_StableA.cpp\",\"stable__test_StableB.cpp\",\"stable__registry.cpp\",\"harc_thread_rt.h\",\"harc_random_rt.h\",\"harc_queue_rt.h\",\"harc_trace_rt.h\",\"harc_log_rt.h\",\"harc_z3_rt.h\"]}\n"
+        "{\"schema_version\":1,\"interface_abi\":\"963413040f707db9\",\"build_profile\":\"f11cada50936fa42\",\"tests\":[\"StableA\",\"StableB\"],\"artifacts\":[\"stable__suite_api.hpp\",\"stable__runtime.cpp\",\"stable__test_StableA.cpp\",\"stable__test_StableB.cpp\",\"stable__registry.cpp\",\"harc_thread_rt.h\",\"harc_random_rt.h\",\"harc_queue_rt.h\",\"harc_trace_rt.h\",\"harc_log_rt.h\",\"harc_z3_rt.h\"]}\n"
     );
 }
 

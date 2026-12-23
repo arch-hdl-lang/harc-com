@@ -29,11 +29,36 @@ pub struct ConstraintElaboration {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IntegerConstSchema {
+    /// Low 64 bits of the value's two's-complement representation.
     pub value: u64,
+    /// Exact decimal literal, including the sign when negative.
     pub literal: String,
+    pub(crate) exact: crate::exact_int::ExactInt,
     pub width: Option<u32>,
     pub signedness: Signedness,
     pub is_bool: bool,
+}
+
+impl IntegerConstSchema {
+    pub(crate) fn operand_width(&self) -> u32 {
+        self.width.unwrap_or_else(|| self.exact.literal_width())
+    }
+
+    /// Significant bits and whether the solver must reserve a zero sign bit.
+    /// A positive untyped constant adapts to a signed operand.
+    pub(crate) fn solver_value_shape(&self) -> (u32, bool) {
+        let needs_sign_bit = !self.exact.is_negative()
+            && (self.width.is_none() || self.signedness == Signedness::Signed);
+        (self.exact.literal_width(), needs_sign_bit)
+    }
+
+    pub(crate) fn numeric_bool_value(&self) -> Option<bool> {
+        match (self.is_bool, self.literal.as_str()) {
+            (false, "0") => Some(false),
+            (false, "1") => Some(true),
+            _ => None,
+        }
+    }
 }
 
 impl ConstraintElaboration {
@@ -414,9 +439,10 @@ fn collect_integer_consts(file: &SourceFile) -> BTreeMap<String, IntegerConstSch
     for item in &file.items {
         match item {
             Item::Const(c) => {
-                // The exact value (constants fold at their ARCH width); the
-                // schema below records its 64-bit carrier view.
-                let Ok(value) = crate::ir::lower::fold_const_exact(&c.value, &values, &c.name.name)
+                // Constants fold at their ARCH width. Keep the exact value
+                // for constraint typing and solver literal emission.
+                let initializer = crate::ir::lower::sized_literals_as_values(&c.value);
+                let Ok(value) = crate::ir::lower::fold_const_exact(&initializer, &values, &c.name.name)
                     .and_then(|value| {
                         crate::ir::lower::check_const_decl_type(c.ty.as_ref(), value)
                             .map_err(crate::ir::lower::ConstFoldErr::Invalid)
@@ -461,18 +487,12 @@ fn collect_integer_consts(file: &SourceFile) -> BTreeMap<String, IntegerConstSch
                     ),
                     _ => (None, Signedness::Unknown, false),
                 };
-                let literal = if is_bool {
-                    if value.bits == 0 { "0" } else { "1" }.to_string()
-                } else if value.signed {
-                    (value.bits as i64).to_string()
-                } else {
-                    value.bits.to_string()
-                };
                 consts.insert(
                     c.name.name.clone(),
                     IntegerConstSchema {
                         value: value.bits,
-                        literal,
+                        literal: value.exact.to_string(),
+                        exact: value.exact.clone(),
                         width,
                         signedness,
                         is_bool,

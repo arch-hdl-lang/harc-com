@@ -9289,7 +9289,7 @@ pub(crate) fn fold_signed_const(
 /// A copy of the constant-expression `e` with every sized integer literal
 /// that fits 64 bits (`8'h3`) replaced by its plain decimal value. Only the
 /// node kinds the constant folder evaluates are descended into.
-fn sized_literals_as_values(e: &crate::ast::Expr) -> crate::ast::Expr {
+pub(crate) fn sized_literals_as_values(e: &crate::ast::Expr) -> crate::ast::Expr {
     let kind = match &*e.kind {
         ExprKind::Int(lit) if lit.contains('\'') => match exprs::parse_sized_int_literal(lit) {
             Some(value) => ExprKind::Int(value.to_string()),
