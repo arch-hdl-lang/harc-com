@@ -35,6 +35,11 @@ module sv_integer_semantics;
   logic [128:0] r_edge129;
   logic r_truth_high, r_predicate_shift, r_predicate_not, r_predicate_ternary;
   logic [7:0] control_count = 0, control_sum = 0;
+  typedef logic [63:0] u64_t;
+  logic [15:0] conv_zero, conv_sign, conv_resize, conv_cast_unsigned, conv_cast_signed;
+  logic [3:0] conv_trunc;
+  logic [7:0] conv_boundary8, cast_boundary8;
+  logic [63:0] conv_boundary, cast_boundary, typed_cast_context;
   initial begin
     r_issue_shift = one << 40;
     $display("CASE issue_shift 64 %h", r_issue_shift);
@@ -100,6 +105,26 @@ module sv_integer_semantics;
     $display("CASE predicate_ternary 1 %h", r_predicate_ternary);
     $display("CASE control_count 8 %h", control_count);
     $display("CASE control_sum 8 %h", control_sum);
+    conv_zero = $unsigned(neg);
+    conv_sign = $signed(s);
+    conv_resize = 16'(neg);
+    conv_cast_unsigned = neg;
+    conv_cast_signed = s;
+    conv_trunc = s[3:0];
+    conv_boundary8 = ~s;
+    conv_boundary = conv_boundary8;
+    cast_boundary8 = one << 40;
+    cast_boundary = cast_boundary8;
+    typed_cast_context = u64_t'(one << 40);
+    $display("CASE conv_zero 16 %h", conv_zero);
+    $display("CASE conv_sign 16 %h", conv_sign);
+    $display("CASE conv_resize 16 %h", conv_resize);
+    $display("CASE conv_cast_unsigned 16 %h", conv_cast_unsigned);
+    $display("CASE conv_cast_signed 16 %h", conv_cast_signed);
+    $display("CASE conv_trunc 4 %h", conv_trunc);
+    $display("CASE conv_boundary 64 %h", conv_boundary);
+    $display("CASE cast_boundary 64 %h", cast_boundary);
+    $display("CASE typed_cast_context 64 %h", typed_cast_context);
     $finish;
   end
 endmodule

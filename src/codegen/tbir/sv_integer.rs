@@ -35,7 +35,7 @@ pub(super) fn render(
     let recurse = |e: &TypedExpr| render(e, leaf);
     let value = match &expr.kind {
         TypedExprKind::Leaf(Expr::Literal { value, .. }) => format!("{value}ULL"),
-        TypedExprKind::Leaf(e @ Expr::Local(_)) => leaf(e)?,
+        TypedExprKind::Leaf(e @ (Expr::Local(_) | Expr::Port(_))) => leaf(e)?,
         TypedExprKind::Leaf(_) => return Err(EmitError("unsupported SV integer leaf".into())),
         TypedExprKind::Convert(kind, inner) => {
             let value = recurse(inner)?;

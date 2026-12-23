@@ -3796,6 +3796,7 @@ impl FuncBuilder<'_> {
                 } else if exact_untyped_ports {
                     self.set_local_type(t, IrType::PortSnapshot);
                 }
+                self.port_snapshots.insert(t);
                 self.push(Stmt::DutRead(t, p));
                 Expr::Local(t)
             }
@@ -6432,7 +6433,7 @@ impl FuncBuilder<'_> {
             (Some(s), Some(a)) => Some(s.max(a)),
             (s, a) => s.or(a),
         };
-        if let Some(why) = width_method_violation(kind_name, width, checked_width) {
+        if let Some(why) = width_method_violation(kind_name, width, if self.ctx.sv_semantics { None } else { checked_width }) {
             return Err(LowerError::Invalid(why));
         }
         // The cast sees the receiver's ARCH width, carry included:
