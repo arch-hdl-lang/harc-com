@@ -6095,9 +6095,16 @@ impl Checker<'_> {
                         let resolved = self.func.sv_assignments.as_ref().and_then(|rows| rows.iter().find(|row| {
                             row.block == self.bid && self.func.blocks[row.block.index()].stmts.get(row.statement)
                                 .is_some_and(|stmt| std::ptr::eq(stmt, s))
-                        })).map(|row| if row.expression.ty.signed {
-                            IrType::SInt(Some(row.expression.ty.width))
-                        } else { IrType::UInt(Some(row.expression.ty.width)) });
+                        })).map(|row| {
+                            let ty = row.expression.ty;
+                            if ty.signed {
+                                IrType::SInt(Some(ty.width))
+                            } else if *expected == IrType::Bool && ty.width == 1 {
+                                IrType::Bool
+                            } else {
+                                IrType::UInt(Some(ty.width))
+                            }
+                        });
                         if let Some(actual) = resolved.or_else(|| expr_type(self.prog, self.func, e)) {
                             // SV-lowered scalar stores still await source-aware
                             // conversion checking; structural and noninteger

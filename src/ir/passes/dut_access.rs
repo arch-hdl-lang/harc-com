@@ -1143,9 +1143,7 @@ fn analyze_impl(
                     if expression.ty.signed { IrType::SInt(Some(expression.ty.width)) }
                     else { IrType::UInt(Some(expression.ty.width)) }
                 };
-                let sv_write_type = function.sv_writes.as_ref().and_then(|rows| rows.iter().find(|row| {
-                    row.block.index() == block_index && row.statement == Some(statement)
-                })).map(|row| resolved_type(&row.expression));
+                let sv_write_type = prepared_sv_write_type(function, block_index, statement);
                 match stmt {
                     Stmt::DutWrite(port, value) => record_use(
                         prog,
@@ -1575,6 +1573,22 @@ fn propagate_inferred_local_types(
     }
 }
 
+fn prepared_sv_write_type(
+    function: &crate::ir::TbFunction,
+    block: usize,
+    statement: usize,
+) -> Option<IrType> {
+    let row = function.sv_writes.as_ref()?.iter().find(|row| {
+        row.block.index() == block && row.statement == Some(statement)
+    })?;
+    let ty = row.expression.ty;
+    Some(if ty.signed {
+        IrType::SInt(Some(ty.width))
+    } else {
+        IrType::UInt(Some(ty.width))
+    })
+}
+
 fn validate_resolved_scalar_uses(
     prog: &TbProgram,
     interface: &DutInterfaceCatalog,
@@ -1626,7 +1640,7 @@ fn validate_resolved_scalar_uses(
     }
     for function in &prog.functions {
         for (block_index, block) in function.blocks.iter().enumerate() {
-            for stmt in &block.stmts {
+            for (statement, stmt) in block.stmts.iter().enumerate() {
                 validate_resolved_statement_sinks(
                     prog,
                     function,
@@ -1671,24 +1685,42 @@ fn validate_resolved_scalar_uses(
                                     "has no resolved scalar destination type",
                                 )
                             })?;
-                        validate_contextual_scalar_value(
-                            prog,
-                            function,
-                            value,
-                            &destination,
-                            interface,
-                            entries,
-                            inferred,
-                        )
-                        .map_err(|detail| {
-                            use_error(
-                                function.id,
-                                &function.name,
-                                block_index,
-                                port,
-                                &format!("has incompatible written value: {detail}"),
+                        if let Some(actual) =
+                            prepared_sv_write_type(function, block_index, statement)
+                        {
+                            if actual != destination
+                                && !(destination == IrType::Bool && actual == IrType::UInt(Some(1)))
+                            {
+                                return Err(use_error(
+                                    function.id,
+                                    &function.name,
+                                    block_index,
+                                    port,
+                                    &format!(
+                                        "SV write conversion type {actual:?} does not match destination type {destination:?}"
+                                    ),
+                                ));
+                            }
+                        } else {
+                            validate_contextual_scalar_value(
+                                prog,
+                                function,
+                                value,
+                                &destination,
+                                interface,
+                                entries,
+                                inferred,
                             )
-                        })?;
+                            .map_err(|detail| {
+                                use_error(
+                                    function.id,
+                                    &function.name,
+                                    block_index,
+                                    port,
+                                    &format!("has incompatible written value: {detail}"),
+                                )
+                            })?;
+                        }
                     }
                     Stmt::ComponentCall {
                         function: target,
