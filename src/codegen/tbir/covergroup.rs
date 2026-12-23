@@ -153,6 +153,11 @@ struct CoverWidths<'a> {
     hook_types: &'a HashMap<String, IrType>,
 }
 
+pub(crate) fn hook_field_key(param: &str, field: &str, indexed: bool) -> String {
+    let suffix = if indexed { "[]" } else { "" };
+    format!("{param}.{field}{suffix}")
+}
+
 fn cover_type_width(ty: &IrType) -> Option<u32> {
     match ty {
         // Widthless scalar types use the compiler's 64-bit host ABI.
@@ -180,9 +185,9 @@ fn cover_expr_width(e: &Expr, widths: &CoverWidths<'_>) -> Option<u32> {
                 .filter(|width| *width != u32::MAX),
         },
         Expr::CovHookArg { param } => widths.hook_types.get(param).and_then(cover_type_width),
-        Expr::CovHookParam { param, field, .. } => widths
+        Expr::CovHookParam { param, field, index } => widths
             .hook_types
-            .get(&format!("{param}.{field}"))
+            .get(&hook_field_key(param, field, index.is_some()))
             .and_then(cover_type_width),
         Expr::Unary(UnOp::Not, _) => Some(1),
         Expr::Unary(UnOp::BitNotHost, _) => None,
@@ -271,12 +276,41 @@ fn cover_expr_signed(e: &Expr, widths: &CoverWidths<'_>) -> bool {
             .hook_types
             .get(param)
             .is_some_and(|ty| matches!(ty, IrType::SInt(_))),
-        Expr::CovHookParam { param, field, .. } => widths
+        Expr::CovHookParam { param, field, index } => widths
             .hook_types
-            .get(&format!("{param}.{field}"))
+            .get(&hook_field_key(param, field, index.is_some()))
             .is_some_and(|ty| matches!(ty, IrType::SInt(_))),
         _ => false,
     }
+}
+
+/// Use the same sampler shape in the source checker and the emitter.
+pub(crate) fn source_coverpoint_shape(
+    target: &Expr,
+    hook_types: &HashMap<String, IrType>,
+) -> Option<(u32, bool)> {
+    if coverpoint_reads_port(target) {
+        return None;
+    }
+    let widths = CoverWidths {
+        prog: &TbProgram::default(),
+        lanes: &HashMap::new(),
+        ports: &HashMap::new(),
+        dut_access: None,
+        hook_types,
+    };
+    Some((
+        cover_expr_width(target, &widths)?,
+        cover_expr_signed(target, &widths),
+    ))
+}
+
+fn coverpoint_reads_port(target: &Expr) -> bool {
+    let mut reads_port = false;
+    crate::ir::visit::walk_expr(target, &mut |expr| {
+        reads_port |= matches!(expr, Expr::Port(_) | Expr::PortSnapshotLane { .. });
+    });
+    reads_port
 }
 
 fn has_unresolved_arch_width(e: &Expr, widths: &CoverWidths<'_>) -> bool {
@@ -1691,11 +1725,7 @@ fn sample_body(
         // A bare DUT-port read is width-erased (its value can exceed its
         // port width once composed, `(dut.en << 1)`), so only a point
         // that reads no port has a declared type to judge against.
-        let mut reads_port = false;
-        crate::ir::visit::walk_expr(&p.target, &mut |e| {
-            reads_port |= matches!(e, Expr::Port(_) | Expr::PortSnapshotLane { .. });
-        });
-        if let Some(width) = target_width.filter(|_| !reads_port) {
+        if let Some(width) = target_width.filter(|_| !coverpoint_reads_port(&p.target)) {
             let signed = cover_expr_signed(&p.target, widths);
             for b in &p.bins {
                 for value in &b.values {
@@ -1704,26 +1734,19 @@ fn sample_body(
                         CovBinValue::Range { lo, hi, .. } => lo.iter().chain(hi.iter()).collect(),
                     };
                     for bound in bounds {
-                        let exact = match bound {
-                            CovBinBound::Const(v) => {
-                                crate::exact_int::ExactInt::from_bits(*v, false)
-                            }
-                            CovBinBound::ConstSigned(v) => {
-                                crate::exact_int::ExactInt::from_bits(*v as u64, true)
-                            }
-                            CovBinBound::Runtime(_) => continue,
+                        let Some(exact) = crate::ir::lower::covergroups::constant_bin_bound(bound)
+                        else {
+                            continue;
                         };
-                        if !exact.fits(width, signed) {
-                            return Err(EmitError(format!(
-                                "covergroup `{}` point `{}` bin `{}`: the bin value {exact} does \
-                                 not fit the coverpoint's type `{}<{width}>`. A bin value is \
-                                 compared with the sample, so it must fit the coverpoint's type \
-                                 (strict fit).",
-                                schema.name,
-                                p.name,
-                                b.name,
-                                if signed { "sint" } else { "uint" },
-                            )));
+                        if let Some(message) = crate::ir::lower::covergroups::bin_fit_error(
+                            &schema.name,
+                            &p.name,
+                            &b.name,
+                            &exact,
+                            width,
+                            signed,
+                        ) {
+                            return Err(EmitError(message));
                         }
                     }
                 }
@@ -1850,7 +1873,10 @@ pub(super) fn hook_sampler_registration(
         hook_types.insert(param.name.clone(), param.ty.clone());
         if let IrType::Record(record) = &param.ty {
             for field in &prog.records[record.index()].fields {
-                hook_types.insert(format!("{}.{}", param.name, field.name), field.ty.clone());
+                hook_types.insert(
+                    hook_field_key(&param.name, &field.name, field.vec_len.is_some()),
+                    field.ty.clone(),
+                );
             }
         }
     }

@@ -196,7 +196,7 @@ pub(crate) fn lower_covergroup(
 /// (`validate_cover_hook_trigger`); the receiver path is resolved later
 /// by the `covergroup_hooks` pass. Returns the field-access path
 /// leading to the method (e.g. `["drv"]` for `drv.send(t)`).
-fn lower_hook_call(group: &str, call: &AstExpr) -> Result<(Vec<String>, String), LowerError> {
+pub(crate) fn lower_hook_call(group: &str, call: &AstExpr) -> Result<(Vec<String>, String), LowerError> {
     let ExprKind::Call { callee, .. } = &*call.kind else {
         // PARSER-GUARDED, so unreachable: `validate_cover_hook_trigger`
         // refuses a non-call trigger first, with "covergroup hook
@@ -283,7 +283,7 @@ fn lower_hook_call(group: &str, call: &AstExpr) -> Result<(Vec<String>, String),
 /// args are bare identifiers, so this is a straightforward extraction;
 /// any non-ident is a parser/lowering invariant break, surfaced as a
 /// clear unsupported error rather than silently dropped.
-fn hook_call_arg_names(group: &str, call: &AstExpr) -> Result<Vec<String>, LowerError> {
+pub(crate) fn hook_call_arg_names(group: &str, call: &AstExpr) -> Result<Vec<String>, LowerError> {
     let ExprKind::Call { args, .. } = &*call.kind else {
         // PARSER-GUARDED, same as the sibling in `lower_hook_call`.
         return Err(LowerError::Invalid(format!(
@@ -448,7 +448,7 @@ fn cover_wrap_operand_width(expr: &AstExpr) -> Option<u32> {
 /// phrase through the nested `cover_const_u32` /
 /// `cover_infer_expr_width` / `cover_width_arg` helpers, which build
 /// their own "point `{point}`" messages.
-fn lower_point_target(
+pub(crate) fn lower_point_target(
     group: &str,
     point: &str,
     target: &AstExpr,
@@ -2444,6 +2444,35 @@ fn relabel_point_as_bin(e: LowerError, bin: &str) -> LowerError {
     }
 }
 
+pub(crate) fn constant_bin_bound(bound: &CovBinBound) -> Option<crate::exact_int::ExactInt> {
+    use crate::exact_int::ExactInt;
+    match bound {
+        CovBinBound::Const(value) => Some(ExactInt::from_bits(*value, false)),
+        CovBinBound::ConstSigned(value) => Some(ExactInt::from_bits(*value as u64, true)),
+        CovBinBound::Runtime(_) => None,
+    }
+}
+
+/// Strict fit depends on the value of a constant bound, irrespective of
+/// how the source spelled it or what width it used to compute the value.
+pub(crate) fn bin_fit_error(
+    group: &str,
+    point: &str,
+    bin: &str,
+    value: &crate::exact_int::ExactInt,
+    width: u32,
+    signed: bool,
+) -> Option<String> {
+    (!value.fits(width, signed)).then(|| {
+        let ty = if signed { "sint" } else { "uint" };
+        format!(
+            "covergroup `{group}` point `{point}` bin `{bin}`: the bin value {value} does \
+             not fit the coverpoint's type `{ty}<{width}>`. A bin value is compared with the \
+             sample, so it must fit the coverpoint's type (strict fit)."
+        )
+    })
+}
+
 /// Lower ONE bin member or range end — the two are the same thing, and
 /// this is the single implementation of both, so `{x}` and `[x .. y]`
 /// accept the same shapes and fail the same way.
@@ -2454,7 +2483,7 @@ fn relabel_point_as_bin(e: LowerError, bin: &str) -> LowerError {
 /// — the same sampler-subset expression lowerer used for point targets —
 /// to `CovBinBound::Runtime`, mirroring v1, which emits the raw
 /// expression per sample.
-fn lower_bin_bound(
+pub(crate) fn lower_bin_bound(
     group: &str,
     bin: &str,
     e: &AstExpr,
