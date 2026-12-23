@@ -640,7 +640,7 @@ fn lower_expr(ctx: &mut LowerCtx<'_>, expr: &Expr) -> CTypedExpr {
 
         ExprKind::Membership { expr, set } => lower_membership(ctx, expr, set, span),
 
-        ExprKind::RangeLit { lo, hi } => lower_range_lit(ctx, lo.as_ref(), hi.as_ref(), span),
+        ExprKind::RangeLit { lo, hi, .. } => lower_range_lit(ctx, lo.as_ref(), hi.as_ref(), span),
 
         ExprKind::SetLit(items) => lower_set_lit(ctx, items, span),
 
@@ -1647,7 +1647,7 @@ fn lower_membership(ctx: &mut LowerCtx<'_>, elem: &Expr, rhs: &Expr, span: Span)
         (ExprKind::SetLit(items), Some(hint)) => {
             lower_set_lit_with_hint(ctx, items, hint, rhs.span)
         }
-        (ExprKind::RangeLit { lo, hi }, Some(hint)) => {
+        (ExprKind::RangeLit { lo, hi, .. }, Some(hint)) => {
             lower_range_lit_with_hint(ctx, lo.as_ref(), hi.as_ref(), hint, rhs.span)
         }
         _ => lower_expr(ctx, rhs),
@@ -2263,7 +2263,8 @@ fn expand_relation_subtree(ctx: &mut LowerCtx<'_>, expr: &Expr, stack: &mut Vec<
                 .map(|e| expand_relation_subtree(ctx, e, stack))
                 .collect(),
         ),
-        ExprKind::RangeLit { lo, hi } => ExprKind::RangeLit {
+        ExprKind::RangeLit { lo, hi, end } => ExprKind::RangeLit {
+            end: *end,
             lo: lo.as_ref().map(|e| expand_relation_subtree(ctx, e, stack)),
             hi: hi.as_ref().map(|e| expand_relation_subtree(ctx, e, stack)),
         },
@@ -2352,7 +2353,8 @@ fn substitute_relation_idents(expr: &Expr, subst: &BTreeMap<String, Expr>) -> Ex
                 .map(|e| substitute_relation_idents(e, subst))
                 .collect(),
         ),
-        ExprKind::RangeLit { lo, hi } => ExprKind::RangeLit {
+        ExprKind::RangeLit { lo, hi, end } => ExprKind::RangeLit {
+            end: *end,
             lo: lo.as_ref().map(|e| substitute_relation_idents(e, subst)),
             hi: hi.as_ref().map(|e| substitute_relation_idents(e, subst)),
         },

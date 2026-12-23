@@ -3811,6 +3811,9 @@ pub enum IdleKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WidthCastKind {
     Trunc,
+    /// A coverpoint `.trunc<N>()` whose receiver width must be checked once
+    /// the emitter has bound it. Bare casts and masks use `Trunc`.
+    TruncMethod,
     Zext,
     Sext,
     Resize,
@@ -4112,7 +4115,7 @@ pub struct CoverBinSchema {
 /// One member of a bin's value set: an exact value (`{3}`) or an
 /// inclusive range (`[a..b]`, with either bound open). A bin spec like
 /// `{[1..3], 7}` lowers to `[Range{1,3}, Eq(7)]`. Range bounds are
-/// inclusive on both ends — v1's hit test is `_v >= lo && _v <= hi`.
+/// lower-inclusive; `upper_exclusive` selects `< hi` instead of `<= hi`.
 ///
 /// BOTH forms carry a [`CovBinBound`]: either a folded compile-time
 /// constant (`{3}`, `[1..3]`, `[LO..HI]` const names) or a genuine
@@ -4126,6 +4129,7 @@ pub struct CoverBinSchema {
 pub enum CovBinValue {
     Eq(CovBinBound),
     Range {
+        upper_exclusive: bool,
         lo: Option<CovBinBound>,
         hi: Option<CovBinBound>,
     },

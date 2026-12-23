@@ -233,7 +233,7 @@ for _ in 1 .. 10
 end for
 ```
 
-A bare `wait N cycles` (§7.4) is the cleaner form when the loop body is *only* the wait. Use a real loop variable name (`for i in 0 .. N`) when the body actually consumes the index; use `_` when the body does not. **The range is inclusive of both endpoints** — `for i in 0 .. N` runs `i = 0, 1, …, N` (that is `N + 1` iterations), matching ARCH's `..` so the two co-authored languages agree. This differs from Rust/Python's half-open `range`. To spin exactly `N` times with an unused index, write `for _ in 1 .. N` (or prefer `wait N cycles`); to walk the `N` zero-based indices of an `N`-element structure, write `for i in 0 .. N - 1`.
+A bare `wait N cycles` (§7.4) is the cleaner form when the loop body is *only* the wait. Use a real loop variable name (`for i in 0 .. N`) when the body actually consumes the index; use `_` when the body does not. **The range is inclusive of both endpoints** — `for i in 0 .. N` runs `i = 0, 1, …, N` (that is `N + 1` iterations), matching ARCH's `..` so the two co-authored languages agree. This differs from Rust/Python's half-open `range`. To spin exactly `N` times with an unused index, write `for _ in 1 .. N` (or prefer `wait N cycles`); to walk the `N` zero-based indices of an `N`-element structure, prefer `for i in 0 ..< N` (also safe when `N` is zero).
 
 **Ternary `cond ? then : else`.** A C/SystemVerilog-style conditional expression. Right-associative; precedence is just above implication (`|->`, `|=>`) and below every other operator, so `a + b ? x : y` parses as `(a + b) ? x : y` and `a ? b : c ? d : e` parses as `a ? b : (c ? d : e)`. There is no `if`-as-expression in HARC; for value selection inside an expression context, use ternary.
 
@@ -867,6 +867,18 @@ There is no class hierarchy. Reuse and parameterization are via composition, ARC
 
 #### `when` subtypes for conditional fields
 
+**TB-IR support.** Directly randomized transactions support guarded scalar and
+bounded scalar-list fields, scalar range attributes, and branch-local keeps
+(including foreach). The solver selects scalar discriminators before it applies
+branch-local constraints. It writes active fields using the solved discriminators
+and retains inactive fields' existing values. Nested `when` blocks can use scalar
+discriminators declared in an enclosing branch. TB-IR applies the constraints
+of the active parent path before pinning a dependent discriminator at its first
+use. Cyclic or out-of-branch dependencies are rejected. Guarded structs, embedded
+guarded transactions, aggregate branch payloads, and branch-specific
+randomization policies such as `[unique]` are outside this subset.
+
+
 Borrowed from Specman e. A discriminator field gates which fields exist in the transaction:
 
 ```
@@ -969,7 +981,7 @@ e applies aspects globally based on file load order, which is the legitimate "wh
 This is a strict win over e: the `use` line tells you the aspect *exists*; the `apply` line tells you where it *takes effect*. Aspects defined in a `use`d package but not `apply`d in any scope have no observable effect.
 
 **Composition rules.**
-- An `apply` activates the named package's `extend` blocks for the lexical extent of the enclosing scope.
+- An `apply` activates the named package's `extend` blocks for the lexical extent of the enclosing scope. For package component extensions, a file-scope apply specializes tests declared in that source file, including their bound testbench execution. Tests in other source files do not inherit it. File applies precede test-local applies and repeated packages activate once. A component-local apply adds component extensions to that component and its owned component subgraph. Nested components inherit the ordered set and may add further applies. Sibling subgraphs retain their own sets. Component-local applies currently support packages of component extensions only. Values with different active aspect sets cannot cross component boundaries. Applies inside `when active` or an extension are unsupported.
 - Multiple `apply` lines in the same scope compose by intersection of constraints (all `keep`s must hold) and union of fields / `when` clauses.
 - Conflicts at the field level (two extensions adding the same field name with different types) are compile errors. Conflicts at the constraint level (unsatisfiable composed constraints) are runtime solver failures with both sources reported.
 - Nested scopes inherit applies from their enclosing scope; nested `apply` adds to the inherited set, never removes.
@@ -1231,6 +1243,20 @@ keep all_writes.count_of(.burst == FIXED) <= 8        // bound on FIXED bursts
 
 The constraint solver lowers quantifiers over bounded list types into expanded constraint sets at elaboration. Unbounded lists are not constrainable; the compiler errors with a pointer to the unbounded type.
 
+For bounded-list constraints, `sum(items[1 ..< 3])` sums elements 1 and 2.
+`sum(items[1 ..= 3])` includes element 3 if present. Equal endpoints give
+zero for the half-open sum and the element at that index for the inclusive
+sum if present. Reversed ranges contribute zero. Explicit endpoints support
+nonnegative integer literals and the list's own length as the upper bound.
+Use `sum(items[0 ..< items.len()])` for the full list, including an empty list.
+Bare `sum(items[lo .. hi])` now has the same inclusive semantics and bound
+requirements as `..=`. Earlier compilers excluded the upper endpoint. A warning
+at `..` suggests `..<` for the previous half-open sum and `..=` to make the
+new inclusive behavior explicit. With literal endpoints, the half-open spelling preserves the legacy
+sum over the solver's unrolled slots. Use the list length as the upper bound
+when only active elements should contribute to a half-open sum.
+`--allow-bare-ranges` suppresses this warning.
+
 ---
 
 ## 5. Properties — One Syntax, Three Roles
@@ -1307,6 +1333,33 @@ end covergroup AxiOps
 Coverpoint names are unique within a covergroup, and bin names are unique
 within a coverpoint (the same bin name may appear in different coverpoints);
 a repeated name is a compile error.
+
+
+Explicit bracketed bin ranges use `[lo ..< hi]` to exclude the upper endpoint
+and `[lo ..= hi]` to include it. Both include the lower endpoint: `[0 ..< 5]`
+and `[0 ..= 4]` match 0 through 4. Bare `[lo .. hi]` keeps its existing
+inclusive behavior and does not receive the numeric-loop bare-range warning.
+
+An omitted bound is unbounded: `[..< hi]` matches values below `hi`,
+`[..= hi]` includes `hi`, and `[lo ..<]` / `[lo ..=]` match values at least
+`lo`. `[..<]` and `[..=]` match every sampled value. Equal endpoints are empty
+for `..<` and a singleton for `..=`; reversed endpoints match nothing.
+These are predicates, not enumerated sequences, and never subtract from an
+endpoint. Ranges may appear in nested bin sets, for example
+`{[0 ..< 5], {[8 ..= 9], 12}}`. Parenthesize low-precedence bound expressions.
+
+Bounds retain the existing coverage scalar typing rules, including strict
+constant fit to a declared coverpoint type. Signed ranges compare signed
+values; unsigned ranges preserve the full unsigned domain. Constants fold
+at compilation. Runtime bounds are reevaluated at each sample event, using
+the existing left-to-right, short-circuit membership evaluation (an upper
+bound need not be evaluated when the lower comparison fails). They are not
+frozen on the first sample. Existing purity and supported-expression checks
+still apply.
+
+TB-IR supports explicit ranges on its supported scalar and wide coverpoints.
+The legacy v1 emitter supports scalar targets/bounds through 64 bits; wider
+explicit targets or bounds require `--codegen tbir`. Constraint sums also support explicit endpoints.
 
 The `@(...)` clause defines the semantic sample event for the covergroup.
 Clocked covergroups sample on the named edge:
@@ -1527,7 +1580,9 @@ Compiles to one coroutine per branch with explicit suspend points at each cycle 
 
 **Loops.** Four loop forms cover the common cases:
 
-- `for i in lo .. hi ... end for` — bounded count, **inclusive of both `lo` and `hi`** (`i = lo, lo+1, …, hi`, i.e. `hi - lo + 1` iterations), matching ARCH's `..`; `i` available in the body, or `_` when unused. (To repeat exactly `N` times, `for _ in 1 .. N` or `repeat N`; to index an `N`-element structure, `for i in 0 .. N - 1`.)
+- Numeric loops support `for i in lo ..< hi` (upper endpoint excluded) and `for i in lo ..= hi` (upper endpoint included). Thus `0 ..< 5` and `0 ..= 4` both visit five indices. Equal endpoints give zero iterations for `..<` and one for `..=`; reversed endpoints give zero iterations. Explicit ranges use 64-bit counters (signed when either bound requires signed values) and evaluate both bounds once, in left-to-right order, before the loop. Inclusive loops stop at the endpoint without incrementing past it, including after `continue`. Use bounds representable in the selected counter type.
+- Bare `lo .. hi` retains its existing inclusive behavior. CLI compilation warns at the operator; `--allow-bare-ranges` suppresses this warning. Replace `..` with `..=` to make the current endpoint semantics explicit; use `..<` when exclusion is intended. For zero-based count loops prefer `0 ..< N`, which is empty when `N` is zero.
+- Explicit `..<` / `..=` operators are currently supported in numeric `for` headers, bracketed coverage-bin ranges (§6.2), and bounded-list constraint sums (§4).
 - `repeat <expr> ... end repeat` — fixed iteration count; no induction variable. A count that is a negative compile-time constant is a compile error; a count that is negative at run time runs the body zero times.
 - `while <cond> ... end while` — pre-tested loop; the body re-checks `cond` on each iteration.
 - `loop ... end loop` — infinite; exit via `break` (typically inside an `if`).
@@ -1944,6 +1999,7 @@ explicit modes (`drv : T active`) win over inherited ones at any depth.
 
 - `tseq T -> TSeq<X>` → `[&]`-lambda returning `std::vector<X>`. `yield e` pushes to the implicit `_result` accumulator. Iterate the result with `for x in seq`.
 - `transactor` / `agent` / `env` / `sequencer` → plain C++ struct of fields. DUT-typed fields lower to Verilator pointers (`V<Name>*`); component and sub-component fields are by-value C++ structs. Assignment copies the current struct state into the destination. Later mutation of the source component does not update existing destination copies. Explicit references are described below.
+- Component fields and methods are public by default. Prefix a field or method with `private` to restrict access to the implementation of its declaring component type, including that type's extensions. This includes access through other instances of the same type and through qualified associated extensions such as `extend P.Counter`. Package component types are identified by their full path. Tests, testbench-bound test bodies, other components and hook registrations do not gain private access. Expose observations through public methods. See [component visibility](docs/component-visibility.md).
 - Implicit value copies of verification components produce a warning at the copy site in `harc check`, `dump-ir` and `sim`. Write `dst = copy(src)`, `let dst : T = copy(src)` or `method(copy(src))` to acknowledge the copy. The acknowledgement leaves value semantics unchanged. Use a `ref` field when the components should share state. See [component copy diagnostics](docs/component-copy-diagnostics.md) for the classification and limits.
 - A component field declared `sb : ref ScoreboardType` is a non-owning handle. Bind it with `driver.sb = ref scoreboard`; subsequent field and method access uses the same object. Copying a component copies its handles, preserving their bindings. Ordinary component fields still copy by value. Bindings may be reassigned. Targets must be paths rooted in test-scope component or scoreboard instances, whose storage lasts for the test. An unbound access terminates the simulation with a diagnostic. The handle does not register another set of lifecycle handlers.
 - Component refs currently require the TB-IR backend and work in cooperative and `--mt` simulation. Direct `testbench` ref fields are rejected: the testbench owns the target instance, while child components hold refs to it. Const refs, field defaults on refs, and `connect` paths through refs are unsupported; connections are installed before runtime binding. Use owned fields for connection endpoints and bind refs to those instances in the test.

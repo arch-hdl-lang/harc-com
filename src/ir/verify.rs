@@ -1351,7 +1351,7 @@ pub fn verify_program(prog: &TbProgram) -> Result<(), Vec<VerifyError>> {
                     };
                     match value {
                         CovBinValue::Eq(bound) => check_bound(bound),
-                        CovBinValue::Range { lo, hi } => {
+                        CovBinValue::Range { lo, hi, .. } => {
                             if let Some(bound) = lo {
                                 check_bound(bound);
                             }
@@ -6095,9 +6095,16 @@ impl Checker<'_> {
                         let resolved = self.func.sv_assignments.as_ref().and_then(|rows| rows.iter().find(|row| {
                             row.block == self.bid && self.func.blocks[row.block.index()].stmts.get(row.statement)
                                 .is_some_and(|stmt| std::ptr::eq(stmt, s))
-                        })).map(|row| if row.expression.ty.signed {
-                            IrType::SInt(Some(row.expression.ty.width))
-                        } else { IrType::UInt(Some(row.expression.ty.width)) });
+                        })).map(|row| {
+                            let ty = row.expression.ty;
+                            if ty.signed {
+                                IrType::SInt(Some(ty.width))
+                            } else if *expected == IrType::Bool && ty.width == 1 {
+                                IrType::Bool
+                            } else {
+                                IrType::UInt(Some(ty.width))
+                            }
+                        });
                         if let Some(actual) = resolved.or_else(|| expr_type(self.prog, self.func, e)) {
                             // SV-lowered scalar stores still await source-aware
                             // conversion checking; structural and noninteger
@@ -7384,12 +7391,7 @@ impl Checker<'_> {
                     args,
                     dest,
                 } => {
-                    let resolved = if matches!(base, ComponentBase::LocalPath { .. }) {
-                        Err("whole-value local copy paths cannot be component call receivers"
-                            .to_string())
-                    } else {
-                        self.component_value_base_id(base)
-                    };
+                    let resolved = self.component_value_base_id(base);
                     match resolved {
                         Ok(actual) if actual == *component => {
                             let schema = &self.prog.components[component.index()];
@@ -7406,6 +7408,32 @@ impl Checker<'_> {
                                                 function.0
                                             ),
                                         });
+                                    }
+                                    // Check the effective mode at the end of a
+                                    // local subcomponent path, including ref edges.
+                                    if let ComponentBase::LocalPath { local, path } = base {
+                                        let mode = self.component_local_initializer(*local)
+                                            .and_then(|init| {
+                                                let root = match self.func.locals.get(local.index()).map(|l| &l.ty) {
+                                                    Some(IrType::Component(root)) => *root,
+                                                    _ => return Err("local is not component-typed".to_string()),
+                                                };
+                                                resolve_component_path_mode(
+                                                    &self.prog.components, root,
+                                                    init.and_then(|(_, mode)| mode), path,
+                                                ).map(|r| r.effective_mode).map_err(|e| e.to_string())
+                                            });
+                                        match mode {
+                                            Ok(mode) if !component_mode_includes_activation(mode, method_schema.activation) => {
+                                                self.errs.push(VerifyError::BadProgramRef {
+                                                    what: format!("fn{} b{} ComponentCall active-only method {method} is disabled by local %{} mode {:?}", self.fid.0, self.bid.0, local.0, mode),
+                                                });
+                                            }
+                                            Err(detail) => self.errs.push(VerifyError::BadProgramRef {
+                                                what: format!("fn{} b{} ComponentCall: {detail}", self.fid.0, self.bid.0),
+                                            }),
+                                            _ => {}
+                                        }
                                     }
                                     if let ComponentBase::Local(local) = base {
                                         match self.component_local_initializer(*local) {
