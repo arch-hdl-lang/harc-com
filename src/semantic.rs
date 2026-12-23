@@ -273,20 +273,13 @@ fn check_internal(files: &[SourceFile], specialize: bool) -> Vec<Diagnostic> {
         _ => false,
     })) {
         if let Ok(mut merged) = crate::codegen::merge::merge_for_check(files.to_vec()) {
-            if !merged.items.iter().any(|i| matches!(i, Item::Test(_))) {
-                c.errors.extend(crate::component_privacy::diagnostics(files).into_iter().map(|e| Diagnostic {
-                    code: "E_PRIVATE", message: e.message, site: SourceSite::new(e.source, e.span), declaration: None,
-                }));
-                c.errors.sort_by_key(|d| (d.site.source_id, d.site.span.start));
-                c.errors.dedup_by(|a, b| a.site == b.site && a.code == b.code && a.message == b.message);
-                return c.errors;
-            }
             crate::component_namespace::fold_associated(&mut merged);
             match crate::component_namespace::specialize_component_aspects(&mut merged, false) {
                 Ok(()) => {
-                    // Only the generated variants and tests need the second
-                    // member check. Original components have no local members.
+                    // Check references using the effective component types.
+                    // Keep the original check for components with no variant.
                     let mut replaced_names = std::collections::HashSet::new();
+                    let mut replaced = Vec::new();
                     let mut items = Vec::new();
                     let mut sources = Vec::new();
                     for (item, source) in merged.items.into_iter().zip(merged.item_sources) {
@@ -303,6 +296,11 @@ fn check_internal(files: &[SourceFile], specialize: bool) -> Vec<Diagnostic> {
                                 replaced_names.insert(crate::component_namespace::source_component_name(
                                     &item.as_construct().name().name,
                                 ));
+                            }
+                            if matches!(item, Item::Function(_) | Item::ExternFn(_) | Item::Tseq(_)
+                                | Item::Struct(_) | Item::Transaction(_) | Item::Const(_))
+                            {
+                                replaced.push((source, item.as_construct().span()));
                             }
                             items.push(item);
                             sources.push(source);
@@ -336,7 +334,6 @@ fn check_internal(files: &[SourceFile], specialize: bool) -> Vec<Diagnostic> {
                             out.push((source, span));
                         }
                     }
-                    let mut replaced = Vec::new();
                     for f in files {
                         for (i, item) in f.items.iter().enumerate() {
                             ranges(
@@ -1048,7 +1045,26 @@ impl Checker {
         }
         let saved = (self.globals.clone(), self.calls.clone(), self.members.clone(),
             self.extensions.clone(), self.active_packages.clone());
-        for apply in applies { self.activate(apply); }
+        for apply in applies {
+            match crate::component_namespace::validate_component_apply(
+                apply,
+                self.source,
+                |name| self.packages.get(name).map(Vec::as_slice),
+                |name| self.components.contains_key(name),
+            ) {
+                Ok(()) => self.activate(apply),
+                Err(error) => self.errors.push(Diagnostic {
+                    code: if error.message.starts_with("unknown aspect package") {
+                        "E_NAME"
+                    } else {
+                        "E_ASPECT"
+                    },
+                    message: error.message,
+                    site: SourceSite::new(error.source, error.span),
+                    declaration: None,
+                }),
+            }
+        }
         self.component_inner(owner, params, items);
         (self.globals, self.calls, self.members, self.extensions, self.active_packages) = saved;
     }

@@ -469,7 +469,11 @@ impl Walk<'_> {
     }
     fn access(&mut self, owner: &str, name: &str, span: Span) {
         if self.model.member(owner, name).is_some_and(|m| m.private)
-            && self.owner.as_deref() != Some(owner)
+            && !self.owner.as_deref().is_some_and(|requester| {
+                requester == owner
+                    || crate::component_namespace::source_component_name(requester)
+                        == crate::component_namespace::source_component_name(owner)
+            })
         {
             self.errors.push(PrivacyError {
                 source: self.source,

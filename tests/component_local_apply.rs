@@ -363,3 +363,124 @@ fn binding_a_ref_does_not_activate_an_aspect_on_an_external_instance() {
     let program = lower::lower_program(&merged).unwrap();
     verify::verify_program(&program).unwrap();
 }
+
+#[test]
+fn standalone_helper_keeps_transitive_component_dependencies_unactivated() {
+    let source = SOURCE.replacen(
+        "test Example",
+        r#"function read_plain() -> uint<8>
+    let local : Plain
+    return local.leaf.direct_value()
+end function read_plain
+test Example"#,
+        1,
+    ).replace("    let enabled_env", "    apply First\n    let enabled_env")
+        .replace("        assert plain.leaf.direct_value()", "        assert read_plain() == 1 else fail(\"helper\")\n        assert plain.leaf.direct_value()")
+        .replace("plain.leaf.read_value() == 2", "plain.leaf.read_value() == 4");
+    let file = parse(&source);
+    let diagnostics = semantic::check(std::slice::from_ref(&file));
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    let merged = merge::merge_for_sim(vec![file], None).unwrap();
+    let program = lower::lower_program(&merged).unwrap();
+    verify::verify_program(&program).unwrap();
+    harc::codegen::cpp_tb::emit(&merged).unwrap();
+
+    // The helper can construct a component that introduces its own scope.
+    let own_apply = source
+        .replace("let local : Plain", "let local : Active")
+        .replace("return local.leaf.direct_value()", "return local.leaf.added()");
+    let diagnostics = semantic::check(&[parse(&own_apply)]);
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+
+    let inactive_access = source.replace("return local.leaf.direct_value()", "return local.leaf.added()");
+    let diagnostics = semantic::check(&[parse(&inactive_access)]);
+    assert!(diagnostics.iter().any(|d| d.code == "E_MEMBER" && d.message.contains("added")),
+        "{diagnostics:#?}");
+}
+
+#[test]
+fn private_members_use_the_source_owner_across_variants() {
+    let source = r#"agent Leaf
+    private secret : uint<8> default 3
+    branch : ref Branch
+    function read_other() -> uint<8>
+        return branch.leaf.secret
+    end function read_other
+end agent Leaf
+package Expand
+    extend Leaf
+        extra : uint<8> default 4
+    end extend Leaf
+end package Expand
+agent Branch
+    apply Expand
+    leaf : Leaf
+end agent Branch
+test Example
+    let dut : Top
+    let original : Leaf
+    let choice : Branch
+    run
+        assert choice.leaf.extra == 4 else fail("field-only extension")
+        original.branch = ref choice
+        assert original.read_other() == 3 else fail("same type")
+    end run
+end test Example
+"#;
+    let file = parse(source);
+    let diagnostics = semantic::check(std::slice::from_ref(&file));
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    let merged = merge::merge_for_sim(vec![file], None).unwrap();
+    let program = lower::lower_program(&merged).unwrap();
+    verify::verify_program(&program).unwrap();
+
+    let foreign = source.replacen(
+        "package Expand",
+        r#"package Foreign
+    agent Leaf
+        private secret : uint<8> default 5
+    end agent Leaf
+end package Foreign
+package Expand"#,
+        1,
+    ).replace("    leaf : Leaf", "    leaf : Foreign.Leaf");
+    let diagnostics = semantic::check(&[parse(&foreign)]);
+    assert!(
+        diagnostics.iter().any(|d| d.code == "E_PRIVATE" && d.message.contains("Foreign.Leaf.secret")),
+        "{diagnostics:#?}"
+    );
+}
+
+#[test]
+fn invalid_local_apply_is_reported_without_a_test_or_instance() {
+    let extensions = parse_source_named("transform.harc", r#"transaction Txn
+    value : uint<8>
+end transaction Txn
+package Transform
+    extend Txn
+        keep value > 0
+    end extend Txn
+end package Transform
+package Indirect
+    apply Transform
+end package Indirect
+package Empty
+end package Empty
+"#).unwrap();
+    for (apply, expected_source) in [
+        ("Transform", "component-local.harc"),
+        ("Indirect", "transform.harc"),
+    ] {
+        let owner = parse(&format!("agent Unused\n    apply {apply}\nend agent Unused\n"));
+        let files = [extensions.clone(), owner];
+        let diagnostics = semantic::check(&files);
+        let error = diagnostics.iter().find(|d| d.code == "E_ASPECT")
+            .unwrap_or_else(|| panic!("{diagnostics:#?}"));
+        assert!(error.message.contains("must name a package of component extensions"));
+        assert!(files.iter().any(|file| file.source_for_id(error.site.source_id)
+            .is_some_and(|source| source.name.as_ref() == expected_source)));
+    }
+    let valid = parse("agent Unused\n    apply Empty\nend agent Unused\n");
+    let diagnostics = semantic::check(&[extensions, valid]);
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+}
