@@ -15,6 +15,8 @@ impl std::error::Error for EmitError {}
 
 #[derive(Default, Clone)]
 pub struct EmitOpts {
+    /// Experimental, fail-closed SV scalar sizing in monolithic TB-IR emission.
+    pub sv_integer_semantics: bool,
     pub mt: bool,
     pub vec_lane_widths: std::collections::HashMap<String, u32>,
     pub dut_port_widths: std::collections::HashMap<String, u32>,

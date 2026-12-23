@@ -495,6 +495,9 @@ fn plan_common_tests_impl(
     randomize: Option<TbirRandomizeEmissionPlan>,
     extern_declarations: String,
 ) -> Result<CommonCppPlan, EmitError> {
+    if opts.sv_integer_semantics || prog.functions.iter().any(|f| f.sv_assignments.is_some()) {
+        return Err(EmitError("SV integer semantics is not supported by common emission yet".into()));
+    }
     if opts.cosim.is_some() {
         return Err(unsupported("DPI co-simulation", "ticket 09"));
     }
@@ -3910,6 +3913,7 @@ fn validate_test_function(
         testbench_record_locals: _,
         ret: _,
         implicit_returns: _,
+        sv_assignments: _,
         assignment_sources: _, // Read-only source sizing metadata; no runtime effect.
     } = function;
     let expected_kind = FunctionKind::TestBody {

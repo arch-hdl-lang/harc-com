@@ -3782,6 +3782,7 @@ mod render_binding_tests {
             ret: None,
             implicit_returns: vec![BlockId(0)],
             assignment_sources: Vec::new(),
+            sv_assignments: None,
         }
     }
 
