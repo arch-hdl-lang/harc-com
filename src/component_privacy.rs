@@ -1134,7 +1134,7 @@ pub fn diagnostics(files: &[SourceFile]) -> Vec<PrivacyError> {
     }
     diagnostics_normalized(&normalized)
 }
-fn diagnostics_normalized(files: &[SourceFile]) -> Vec<PrivacyError> {
+pub(crate) fn diagnostics_normalized(files: &[SourceFile]) -> Vec<PrivacyError> {
     let mut errors = Vec::new();
     let model = Model::build(files);
     // Unapplied extensions are absent from the base member table. A private
@@ -1208,6 +1208,37 @@ fn diagnostics_normalized(files: &[SourceFile]) -> Vec<PrivacyError> {
                 expanding: Vec::new(),
             };
             w.declaration(item, true);
+        }
+    }
+    // Local applies also affect the component implementation when no test
+    // instantiates it. Check each activated extension at its declaration
+    // source, with the extension target's private rights.
+    for file in files {
+        for (i, item) in file.items.iter().enumerate() {
+            let members: Vec<&ComponentItem> = match item {
+                Item::Agent(c) | Item::Env(c) | Item::Scoreboard(c) | Item::Sequencer(c) =>
+                    c.items.iter().collect(),
+                Item::Transactor(c) => c.items.iter().chain(c.when_active.iter().flatten()).collect(),
+                _ => continue,
+            };
+            let applies: Vec<_> = members.into_iter().filter_map(|m| match m {
+                ComponentItem::Apply(a) => Some(a), _ => None,
+            }).collect();
+            if applies.is_empty() { continue; }
+            let mut scoped = model.clone();
+            let mut seen = std::collections::HashSet::new();
+            for apply in applies { scoped.activate(apply, &mut seen); }
+            let mut walk = Walk { model: &scoped, owner: None, implicit: None,
+                scopes: vec![HashMap::new()], source: file.item_source(i), literal_span: None,
+                errors: &mut errors, expanding: Vec::new() };
+            walk.declaration(item, true);
+            for (extension, source) in &scoped.extensions {
+                if extension.target.segments.len() != 1 { continue; }
+                let target = &extension.target.segments[0].name;
+                if !scoped.members.contains_key(target) { continue; }
+                walk.source = *source;
+                walk.declaration(&Item::Extend(extension.clone()), true);
+            }
         }
     }
     // Covergroup triggers and points execute in each test that instantiates
@@ -1317,6 +1348,31 @@ fn diagnostics_normalized(files: &[SourceFile]) -> Vec<PrivacyError> {
     errors
 }
 
+/// Check extension bodies using the members visible in one activation set,
+/// retaining each extension's original source location.
+pub(crate) fn check_aspect_extensions(
+    file: &SourceFile,
+    extensions: &[(ExtendDecl, SourceId, String)],
+) -> Option<PrivacyError> {
+    let mut model = Model::build(std::slice::from_ref(file));
+    for (extension, _, _) in extensions {
+        if extension.target.segments.len() != 1 { continue; }
+        if let ExtendBody::Component(items) = &extension.body {
+            model.add(&extension.target.segments[0].name, items);
+        }
+    }
+    if !model.has_private { return None; }
+    let mut errors = Vec::new();
+    for (extension, source, _) in extensions {
+        if extension.target.segments.len() != 1 { continue; }
+        if !model.members.contains_key(&extension.target.segments[0].name) { continue; }
+        let mut walk = Walk { model: &model, owner: None, implicit: None,
+            scopes: vec![HashMap::new()], source: *source, literal_span: None,
+            errors: &mut errors, expanding: Vec::new() };
+        walk.declaration(&Item::Extend(extension.clone()), true);
+    }
+    errors.into_iter().next()
+}
 /// Validate access for callers that need an immediate failure.
 pub fn validate(files: &[SourceFile]) -> Result<(), PrivacyError> {
     diagnostics(files).into_iter().next().map_or(Ok(()), Err)

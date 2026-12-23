@@ -120,6 +120,7 @@ type Scope = BTreeMap<String, Ty>;
 #[derive(Default)]
 struct Checker {
     in_constraint: bool,
+    strict_component_variants: bool,
     globals: Scope,
     calls: BTreeMap<String, Signature>,
     members: BTreeMap<String, Scope>,
@@ -137,6 +138,9 @@ struct Checker {
 }
 /// Check all supplied files together, preserving their original source spans.
 pub fn check(files: &[SourceFile]) -> Vec<Diagnostic> {
+    check_internal(files, true)
+}
+fn check_internal(files: &[SourceFile], specialize: bool) -> Vec<Diagnostic> {
     let mut normalized = files.to_vec();
     if let Err(e) = crate::component_namespace::normalize(&mut normalized) {
         return vec![Diagnostic { code: "E_NAMESPACE", message: e.message, site: SourceSite::new(e.source, e.span), declaration: None }];
@@ -151,7 +155,7 @@ pub fn check(files: &[SourceFile]) -> Vec<Diagnostic> {
             }
         }
     }
-    let mut c = Checker::default();
+    let mut c = Checker { strict_component_variants: !specialize, ..Checker::default() };
     for file in files {
         for (i, item) in file.items.iter().enumerate() {
             index_packages(std::slice::from_ref(item), "", file.item_source(i), &mut c.packages);
@@ -194,6 +198,15 @@ pub fn check(files: &[SourceFile]) -> Vec<Diagnostic> {
     for file in files {
         for (i, item) in file.items.iter().enumerate() {
             if let Item::Extend(extension) = item {
+                if let ExtendBody::Component(items) = &extension.body {
+                    for member in items {
+                        if let ComponentItem::Apply(a) = member {
+                            c.errors.push(Diagnostic { code: "E_ASPECT",
+                                message: "component-local apply inside an extension is not supported".into(),
+                                site: SourceSite::new(file.item_source(i), a.span), declaration: None });
+                        }
+                    }
+                }
                 c.source = file.item_source(i);
                 if let ExtendBody::Component(items) = &extension.body {
                     let owner = Ident {
@@ -251,6 +264,78 @@ pub fn check(files: &[SourceFile]) -> Vec<Diagnostic> {
             c.item(&item);
         }
     }
+    // Resolve local aspects before checking member lookups. Other diagnostics
+    // retain their source-level checks and locations.
+    if specialize && files.iter().any(|f| f.items.iter().any(|item| match item {
+        Item::Agent(c) | Item::Env(c) | Item::Scoreboard(c) | Item::Sequencer(c) =>
+            c.items.iter().any(|m| matches!(m, ComponentItem::Apply(_))),
+        Item::Transactor(c) => c.items.iter().chain(c.when_active.iter().flatten()).any(|m| matches!(m, ComponentItem::Apply(_))),
+        _ => false,
+    })) {
+        if let Ok(mut merged) = crate::codegen::merge::merge_for_check(files.to_vec()) {
+            if !merged.items.iter().any(|i| matches!(i, Item::Test(_))) {
+                c.errors.extend(crate::component_privacy::diagnostics(files).into_iter().map(|e| Diagnostic {
+                    code: "E_PRIVATE", message: e.message, site: SourceSite::new(e.source, e.span), declaration: None,
+                }));
+                c.errors.sort_by_key(|d| (d.site.source_id, d.site.span.start));
+                c.errors.dedup_by(|a, b| a.site == b.site && a.code == b.code && a.message == b.message);
+                return c.errors;
+            }
+            crate::component_namespace::fold_associated(&mut merged);
+            match crate::component_namespace::specialize_component_aspects(&mut merged, false) {
+                Ok(()) => {
+                    // Only the generated variants and tests need the second
+                    // member check. Original components have no local members.
+                    let mut items = Vec::new();
+                    let mut sources = Vec::new();
+                    for (item, source) in merged.items.into_iter().zip(merged.item_sources) {
+                        let original = match &item {
+                            Item::Agent(c) | Item::Env(c) | Item::Scoreboard(c) | Item::Sequencer(c) =>
+                                !crate::component_namespace::is_aspect_variant(&c.name.name),
+                            Item::Transactor(c) => !crate::component_namespace::is_aspect_variant(&c.name.name),
+                            _ => false,
+                        };
+                        if !original { items.push(item); sources.push(source); }
+                    }
+                    merged.items = items;
+                    merged.item_sources = sources;
+                    let scoped = check_internal(std::slice::from_ref(&merged), false);
+                    // Preserve diagnostics outside declarations represented
+                    // by the specialized component and test graph.
+                    fn ranges(items: &[Item], source: SourceId, out: &mut Vec<(SourceId, Span)>) {
+                        for item in items {
+                            match item {
+                                Item::Agent(c) | Item::Env(c) | Item::Scoreboard(c) | Item::Sequencer(c) => out.push((source, c.span)),
+                                Item::Transactor(c) => out.push((source, c.span)),
+                                Item::Test(t) => out.push((source, t.span)),
+                                Item::Extend(e) => out.push((source, e.span)),
+                                Item::Package(p) => ranges(&p.items, source, out),
+                                _ => {}
+                            }
+                        }
+                    }
+                    let mut replaced = Vec::new();
+                    for f in files {
+                        for (i, item) in f.items.iter().enumerate() {
+                            ranges(std::slice::from_ref(item), f.item_source(i), &mut replaced);
+                        }
+                    }
+                    c.errors.retain(|d| {
+                        !matches!(d.code, "E_MEMBER" | "E_NAME") || !replaced.iter().any(|(source, span)|
+                            *source == d.site.source_id && span.start <= d.site.span.start && d.site.span.start <= span.end)
+                    });
+                    c.errors.extend(scoped.into_iter().filter(|d| matches!(d.code,
+                        "E_MEMBER" | "E_NAME" | "E_VARIANT" | "E_SCALAR" | "E_ARGUMENT_TYPE" | "E_ARGUMENT_BINDING" | "E_ARITY")));
+                }
+                Err(e) => c.errors.push(Diagnostic {
+                    code: if e.message.starts_with("private component member") { "E_PRIVATE" }
+                        else if e.message.starts_with("component values with different active aspects") { "E_VARIANT" }
+                        else { "E_ASPECT" },
+                    message: e.message, site: SourceSite::new(e.source, e.span), declaration: None,
+                }),
+            }
+        }
+    }
     c.errors.extend(crate::component_privacy::diagnostics(files).into_iter().map(|e| Diagnostic {
         code: "E_PRIVATE",
         message: e.message,
@@ -262,6 +347,9 @@ pub fn check(files: &[SourceFile]) -> Vec<Diagnostic> {
     c.errors
         .dedup_by(|a, b| a.site == b.site && a.code == b.code && a.message == b.message);
     c.errors
+}
+pub(crate) fn check_variant_types(file: &SourceFile) -> Option<Diagnostic> {
+    check_internal(std::slice::from_ref(file), false).into_iter().find(|d| d.code == "E_VARIANT")
 }
 impl Checker {
     fn fold_constants(&mut self, items: &[Item]) {
@@ -408,7 +496,19 @@ impl Checker {
     fn type_of(&self, t: &TypeExpr) -> Ty {
         ty(t, &self.constants)
     }
+    fn variant_mismatch(&self, expected: &Ty, actual: &Ty) -> bool {
+        if !self.strict_component_variants { return false; }
+        let (Ty::Named(expected), Ty::Named(actual)) = (expected, actual) else { return false; };
+        expected != actual
+            && (crate::component_namespace::is_aspect_variant(expected)
+                || crate::component_namespace::is_aspect_variant(actual))
+            && crate::component_namespace::source_component_name(expected)
+                == crate::component_namespace::source_component_name(actual)
+    }
     fn fit(&mut self, expected: &Ty, actual: &Ty, span: Span) {
+        if self.variant_mismatch(expected, actual) {
+            self.error("E_VARIANT", "component values with different active aspects cannot cross scopes".into(), span, None);
+        }
         if let Some(message) = numeric::store(expected, actual) {
             self.error("E_SCALAR", message, span, None);
         }
@@ -713,6 +813,11 @@ impl Checker {
             match item {
                 Item::Extend(extension) => {
                     if let ExtendBody::Component(items) = &extension.body {
+                        for member in items {
+                            if let ComponentItem::Apply(a) = member {
+                                self.error("E_ASPECT", "component-local apply inside an extension is not supported".into(), a.span, None);
+                            }
+                        }
                         let owner = Ident {
                             name: extension
                                 .target
@@ -858,6 +963,11 @@ impl Checker {
             Item::Transactor(c) => {
                 self.component(&c.name, &c.params, &c.items);
                 if let Some(items) = &c.when_active {
+                    for member in items {
+                        if let ComponentItem::Apply(a) = member {
+                            self.error("E_ASPECT", "component-local apply inside `when active` is not supported".into(), a.span, None);
+                        }
+                    }
                     self.component(&c.name, &c.params, items);
                 }
             }
@@ -904,6 +1014,20 @@ impl Checker {
         }
     }
     fn component(&mut self, owner: &Ident, params: &[Param], items: &[ComponentItem]) {
+        let applies: Vec<_> = items.iter().filter_map(|m| match m {
+            ComponentItem::Apply(a) => Some(a), _ => None,
+        }).collect();
+        if applies.is_empty() {
+            self.component_inner(owner, params, items);
+            return;
+        }
+        let saved = (self.globals.clone(), self.calls.clone(), self.members.clone(),
+            self.extensions.clone(), self.active_packages.clone());
+        for apply in applies { self.activate(apply); }
+        self.component_inner(owner, params, items);
+        (self.globals, self.calls, self.members, self.extensions, self.active_packages) = saved;
+    }
+    fn component_inner(&mut self, owner: &Ident, params: &[Param], items: &[ComponentItem]) {
         if let Some(extensions) = self.extensions.remove(&owner.name) {
             let source = self.source;
             for (items, extension_source) in &extensions {
@@ -1408,7 +1532,9 @@ impl Checker {
                             bound[index] = true;
                             if p.ty.is_some() {
                                 let expected = sig.param_types[index].clone();
-                                if let Some(message) = numeric::store(&expected, &actual) {
+                                if self.variant_mismatch(&expected, &actual) {
+                                    self.error("E_VARIANT", "component values with different active aspects cannot cross scopes".into(), arg_expr(a).span, Some(sig.site));
+                                } else if let Some(message) = numeric::store(&expected, &actual) {
                                     self.error(
                                         "E_ARGUMENT_TYPE",
                                         format!("argument `{}` to `{key}`: {message}", p.name.name),
