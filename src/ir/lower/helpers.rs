@@ -82,32 +82,45 @@ impl<'a> HelperRegistry<'a> {
         file: &'a SourceFile,
         diagnostics: &LowerDiagnosticRecorder,
     ) -> Result<Self, LowerError> {
+        Self::build_for_sources(std::slice::from_ref(file), diagnostics)
+    }
+
+    pub(crate) fn build_for_sources(
+        files: &'a [SourceFile],
+        diagnostics: &LowerDiagnosticRecorder,
+    ) -> Result<Self, LowerError> {
         let mut decls: Vec<&'a FunctionDecl> = Vec::new();
-        for (item_index, it) in file.items.iter().enumerate() {
-            if let Item::Function(f) = it {
-                if let Some((param, span)) = f.params.iter().find_map(|param| {
-                    nested_string_type_span(param.ty.as_ref()).map(|span| (param, span))
-                }) {
-                    diagnostics.record(file.item_source(item_index), span);
-                    return Err(not_implemented(
-                        &format!(
-                            "function `{}` parameter `{}` whose type contains `String`",
-                            f.name.name, param.name.name
-                        ),
-                        "String containers and aggregates are not supported; v1 erases a nested String leaf to `uint64_t` for queue, event, and fixed-vector callable parameters",
-                        V1Status::SilentlyMisLowers,
-                    ));
+        for (f, source) in files.iter().flat_map(|file| {
+            file.items.iter().enumerate().filter_map(|(index, item)| {
+                if let Item::Function(f) = item {
+                    Some((f, file.item_source(index)))
+                } else {
+                    None
                 }
-                if let Some(span) = nested_string_type_span(f.return_ty.as_ref()) {
-                    diagnostics.record(file.item_source(item_index), span);
-                    return Err(not_implemented(
-                        &format!("function `{}` return type containing `String`", f.name.name),
-                        "String containers and aggregates are not supported; v1 erases a nested String leaf to `uint64_t` for queue, event, and fixed-vector callable returns",
-                        V1Status::SilentlyMisLowers,
-                    ));
-                }
-                decls.push(f);
+            })
+        }) {
+            if let Some((param, span)) = f.params.iter().find_map(|param| {
+                nested_string_type_span(param.ty.as_ref()).map(|span| (param, span))
+            }) {
+                diagnostics.record(source, span);
+                return Err(not_implemented(
+                    &format!(
+                        "function `{}` parameter `{}` whose type contains `String`",
+                        f.name.name, param.name.name
+                    ),
+                    "String containers and aggregates are not supported; v1 erases a nested String leaf to `uint64_t` for queue, event, and fixed-vector callable parameters",
+                    V1Status::SilentlyMisLowers,
+                ));
             }
+            if let Some(span) = nested_string_type_span(f.return_ty.as_ref()) {
+                diagnostics.record(source, span);
+                return Err(not_implemented(
+                    &format!("function `{}` return type containing `String`", f.name.name),
+                    "String containers and aggregates are not supported; v1 erases a nested String leaf to `uint64_t` for queue, event, and fixed-vector callable returns",
+                    V1Status::SilentlyMisLowers,
+                ));
+            }
+            decls.push(f);
         }
         let names: HashSet<&str> = decls.iter().map(|d| d.name.name.as_str()).collect();
 
@@ -156,7 +169,7 @@ impl<'a> HelperRegistry<'a> {
         check_acyclic(&decls, &scans, &impure)?;
 
         let mut by_name = HashMap::new();
-        for d in decls {
+        for &d in &decls {
             let pure = !impure.contains(d.name.name.as_str());
             by_name.insert(
                 d.name.name.clone(),
@@ -168,13 +181,8 @@ impl<'a> HelperRegistry<'a> {
             );
         }
         let mut next_function = 0u32;
-        for item in &file.items {
-            let Item::Function(decl) = item else {
-                continue;
-            };
-            let Some(entry) = by_name.get_mut(&decl.name.name) else {
-                continue;
-            };
+        for decl in decls {
+            let entry = by_name.get_mut(&decl.name.name).expect("registered helper");
             if entry.pure && std::ptr::eq(entry.decl, decl) {
                 entry.function = Some(FunctionId(next_function));
                 next_function += 1;

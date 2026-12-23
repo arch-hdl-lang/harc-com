@@ -49,7 +49,7 @@ mod exprs;
 pub(crate) use exprs::cast_relabel_width;
 pub(crate) use exprs::parse_int_literal;
 pub(crate) use exprs::untyped_literal_exact;
-mod helpers;
+pub(crate) mod helpers;
 mod records;
 mod regblock;
 mod scoreboards;
