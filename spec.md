@@ -2,8 +2,9 @@
 
 > **Planned integer semantics change (#941):** The proposed
 > [SV integral expression contract](docs/sv-integer-semantics.md) defines the
-> target sizing, signedness, and shift behavior. It is not implemented by this
-> documentation/test stage; existing behavior below remains the current contract.
+> target sizing, signedness, and shift behavior. An explicit experimental
+> `sim --integer-semantics sv` mode implements a restricted scalar subset;
+> the default legacy mode and its contract remain unchanged.
 
 *A verification language paired with the ARCH HDL — the **harness** for stimulus, properties, coverage, and testbench architecture.*
 

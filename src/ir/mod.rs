@@ -2582,7 +2582,17 @@ pub struct AssignmentSource {
 }
 
 #[derive(Debug, Clone)]
+pub struct ResolvedAssignment {
+    pub block: BlockId,
+    pub statement: usize,
+    pub destination: LocalId,
+    pub expression: integer_semantics::TypedExpr,
+}
+
+#[derive(Debug, Clone)]
 pub struct TbFunction {
+    /// Present only in a prepared experimental SV codegen clone.
+    pub sv_assignments: Option<Vec<ResolvedAssignment>>,
     pub assignment_sources: Vec<AssignmentSource>,
     pub id: FunctionId,
     pub name: String,

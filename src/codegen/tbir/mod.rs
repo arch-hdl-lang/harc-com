@@ -17,6 +17,8 @@ pub(crate) use covergroup::{hook_field_key, source_coverpoint_shape};
 mod expr;
 mod func;
 mod runtime;
+mod sv_integer;
+mod sv_prepare;
 
 use crate::ast::SourceFile;
 use crate::codegen::emission::{EmitError, EmitOpts, GeneratedCppFile, SplitCppOutput};
@@ -369,6 +371,16 @@ enum EmitTail {
 }
 
 pub fn emit(prog: &TbProgram, file: &SourceFile, opts: &EmitOpts) -> Result<String, EmitError> {
+    if opts.sv_integer_semantics {
+        if opts.mt || opts.cosim.is_some() {
+            return Err(EmitError("SV integer semantics currently requires monolithic single-thread emission without cosim".into()));
+        }
+        let prepared = sv_prepare::prepare(prog)?;
+        let mut inner_opts = opts.clone();
+        inner_opts.sv_integer_semantics = false;
+        let cpp = emit(&prepared, file, &inner_opts)?;
+        return Ok(format!("// HARC integer semantics: sv-scalar-v1 (experimental)\n{cpp}"));
+    }
     if prog.tests.is_empty() {
         return Err(EmitError("no `test` declaration found".to_string()));
     }
@@ -520,6 +532,9 @@ fn emit_selected_tests(
     test_indices: &[usize],
     tail: EmitTail,
 ) -> Result<String, EmitError> {
+    if opts.sv_integer_semantics {
+        return Err(EmitError("SV integer semantics must use monolithic prepared emission".into()));
+    }
     // SELECTED test names only — they feed the preamble's test-list comment
     // and the dispatcher tail, both of which were shard-scoped before.
     let test_names: Vec<String> = test_indices
@@ -788,6 +803,9 @@ pub fn plan_split_tests(
     file_prefix: &str,
     group_size: usize,
 ) -> Result<SplitCppPlan, EmitError> {
+    if opts.sv_integer_semantics || prog.functions.iter().any(|f| f.sv_assignments.is_some()) {
+        return Err(EmitError("SV integer semantics is not supported by split emission yet".into()));
+    }
     let group_size = group_size.max(1);
     if prog.tests.is_empty() {
         return Err(EmitError("no `test` declaration found".into()));
