@@ -381,6 +381,16 @@ impl Analysis<'_> {
         constants: &Constants,
         stack: &mut Vec<FunctionId>,
     ) -> Result<(), String> {
+        match stmt {
+            Stmt::AssertCheck { cond, .. }
+            | Stmt::AssumeCheck { cond, .. }
+            | Stmt::FailDiag {
+                guard: Some(cond), ..
+            } if constant(cond, constants).is_some_and(|value| value != 0) => {
+                return self.expr(cx, state, constants, cond);
+            }
+            _ => {}
+        }
         try_visit_stmt_exprs(stmt, &mut |e| self.expr(cx, state, constants, e))?;
         match stmt {
             Stmt::ComponentFieldWrite { base, .. }
@@ -963,6 +973,14 @@ impl Analysis<'_> {
                             work.push_back((*no, state, constants));
                         }
                     },
+                    Terminator::WaitUntilTimeout { on_fire, .. } if wait_ready == Some(true) => {
+                        work.push_back((*on_fire, state, constants));
+                    }
+                    Terminator::WaitUntilTimeout {
+                        cycles, on_timeout, ..
+                    } if wait_ready == Some(false) && constant(cycles, &constants) == Some(0) => {
+                        work.push_back((*on_timeout, state, constants));
+                    }
                     Terminator::WaitUntilTimeout {
                         on_fire,
                         on_timeout,
