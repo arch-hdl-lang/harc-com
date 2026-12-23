@@ -1,3 +1,5 @@
+use std::fmt::Write;
+
 use harc::{
     codegen::merge,
     ir::{lower, verify},
@@ -151,7 +153,30 @@ fn component_local_aspects_run_in_both_backends_and_layouts() {
     let dir = std::env::temp_dir().join(format!("harc-component-local-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let source = dir.join("local.harc");
-    std::fs::write(&source, SOURCE).unwrap();
+    let inherited = r#"
+apply FileHooks
+package FileHooks
+    extend Leaf
+        on Leaf.tick post
+            value = (value * 3).trunc<8>()
+        end on
+    end extend Leaf
+end package FileHooks
+package TestHooks
+    extend Leaf
+        on Leaf.tick post
+            value = (value + 2).trunc<8>()
+        end on
+    end extend Leaf
+end package TestHooks
+"#;
+    let text = SOURCE
+        .replace("test Example\n", "test Example\n    apply TestHooks\n    apply TestHooks\n")
+        .replacen("value = (value + 2).trunc<8>()", "value = (value * 2).trunc<8>()", 1)
+        .replace("enabled_env.leaf.read_value() == 4", "enabled_env.leaf.read_value() == 16")
+        .replace("enabled_env.inner.exercise() == 8", "enabled_env.inner.exercise() == 20")
+        .replace("plain.leaf.read_value() == 2", "plain.leaf.read_value() == 8");
+    std::fs::write(&source, format!("{inherited}{text}")).unwrap();
     let bin = env!("CARGO_BIN_EXE_harc");
     let check = std::process::Command::new(bin)
         .arg("check")
@@ -224,12 +249,23 @@ fn unrelated_errors_and_components_without_tests_are_checked() {
 function broken()
     missing_name()
 end function broken
+agent Unused
+    function broken()
+        missing_member()
+    end function broken
+end agent Unused
 "#;
     let diagnostics = semantic::check(&[parse(&source)]);
     assert!(
         diagnostics
             .iter()
             .any(|d| d.code == "E_NAME" && d.message.contains("missing_name")),
+        "{diagnostics:#?}"
+    );
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| d.code == "E_NAME" && d.message.contains("missing_member")),
         "{diagnostics:#?}"
     );
     let no_test = SOURCE.split("test Example").next().unwrap().to_owned();
@@ -259,4 +295,71 @@ fn private_access_in_an_applied_extension_reports_its_source() {
             && d.message.contains("Leaf.secret")),
         "{diagnostics:#?}"
     );
+}
+
+#[test]
+fn independent_sibling_applies_generate_only_reachable_variants() {
+    const SIBLINGS: usize = 5;
+    let mut source = String::from("agent Leaf\nend agent Leaf\n");
+    for i in 0..SIBLINGS {
+        writeln!(
+            source,
+            "package Aspect{i}\n    extend Leaf\n        extra : uint<8> default {i}\n    end extend Leaf\nend package Aspect{i}\nagent Branch{i}\n    apply Aspect{i}\n    leaf : Leaf\nend agent Branch{i}"
+        )
+        .unwrap();
+    }
+    source.push_str("test Example\n    let dut : Top\n");
+    for i in 0..SIBLINGS {
+        writeln!(source, "    let child{i} : Branch{i}").unwrap();
+    }
+    source.push_str("end test Example\n");
+
+    let mut merged = merge::merge_for_sim(vec![parse(&source)], None).unwrap();
+    harc::component_namespace::specialize_component_aspects(&mut merged, false).unwrap();
+    let declarations = merged
+        .items
+        .iter()
+        .filter(|i| matches!(i, harc::ast::Item::Agent(_)))
+        .count();
+    assert_eq!(declarations, 2 * SIBLINGS, "one branch and leaf per sibling");
+}
+
+#[test]
+fn reaching_same_effective_applies_through_different_paths_shares_the_type() {
+    let source = SOURCE
+        .replace("    function exercise()", "    function accept(other: Inner) -> uint<8>\n        return other.leaf.read_value()\n    end function accept\n    function exercise()")
+        .replace("agent Plain\n    leaf", "agent Both\n    apply First\n    apply Second\n    inner : Inner\nend agent Both\nagent Plain\n    leaf")
+        .replace("    let plain : Plain", "    let plain : Plain\n    let both : Both")
+        .replace("        plain.leaf.tick()", "        assert enabled_env.inner.accept(both.inner) == 1 else fail(\"variant mismatch\")\n        plain.leaf.tick()");
+    let file = parse(&source);
+    let diagnostics = semantic::check(std::slice::from_ref(&file));
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    let merged = merge::merge_for_sim(vec![file], None).unwrap();
+    let program = lower::lower_program(&merged).unwrap();
+    verify::verify_program(&program).unwrap();
+    harc::codegen::cpp_tb::emit(&merged).unwrap();
+}
+
+#[test]
+fn binding_a_ref_does_not_activate_an_aspect_on_an_external_instance() {
+    let source = SOURCE
+        .replace("agent Active\n    apply First", "agent Active\n    apply First\n    borrowed : ref Leaf")
+        .replace("        plain.leaf.tick()", "        enabled_env.borrowed = ref plain.leaf\n        plain.leaf.tick()");
+    let file = parse(&source);
+    let diagnostics = semantic::check(std::slice::from_ref(&file));
+    assert!(
+        diagnostics.iter().any(|d| d.code == "E_VARIANT"),
+        "{diagnostics:#?}"
+    );
+    let merged = merge::merge_for_sim(vec![file], None).unwrap();
+    let error = lower::lower_program(&merged).unwrap_err();
+    assert!(format!("{error:?}").contains("different active aspects"));
+
+    let own = source.replace("ref plain.leaf", "ref enabled_env.leaf");
+    let file = parse(&own);
+    let diagnostics = semantic::check(std::slice::from_ref(&file));
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    let merged = merge::merge_for_sim(vec![file], None).unwrap();
+    let program = lower::lower_program(&merged).unwrap();
+    verify::verify_program(&program).unwrap();
 }

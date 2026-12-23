@@ -93,6 +93,8 @@ struct Registry {
     member_types: HashMap<(String, String), String>,
     hook_params: HashMap<(String, String), Vec<Param>>,
     test_types: HashMap<String, HashMap<String, Option<String>>>,
+    // Used only while discovering which normalized component names a body needs.
+    referenced: Option<std::cell::RefCell<HashSet<String>>>,
 }
 impl Registry {
     fn collect(
@@ -158,6 +160,13 @@ struct Rewrite<'a> {
 }
 impl Rewrite<'_> {
     fn resolve(&self, path: &str) -> Option<String> {
+        let id = self.resolve_name(path)?;
+        if let Some(referenced) = &self.registry.referenced {
+            referenced.borrow_mut().insert(id.clone());
+        }
+        Some(id)
+    }
+    fn resolve_name(&self, path: &str) -> Option<String> {
         let mut package = self.package.as_str();
         while !package.is_empty() {
             if let Some(id) = self.registry.names.get(&format!("{package}.{path}")) {
@@ -1776,6 +1785,45 @@ pub fn specialize_component_aspects(
             Some((name.name.clone(), None))
         })
         .collect();
+    // Discovery observes the same lexical type and static component paths
+    // that the final rewrite handles, before those names become variant IDs.
+    // This includes references in bodies and signatures, not just fields.
+    let discovery = if component_applies.is_empty() {
+        None
+    } else {
+        let mut registry = Registry {
+            referenced: Some(std::cell::RefCell::new(HashSet::new())),
+            ..Registry::default()
+        };
+        for (item, source) in &originals {
+            registry.collect(std::slice::from_ref(item), "", *source)?;
+        }
+        Some(registry)
+    };
+    fn referenced_components(
+        registry: &Registry,
+        item: &Item,
+        source: SourceId,
+        globals_scope: &HashMap<String, Option<String>>,
+    ) -> Vec<String> {
+        let mut rw = Rewrite {
+            registry,
+            package: String::new(),
+            scopes: vec![globals_scope.clone()],
+            imports: HashMap::new(),
+            source,
+            error: None,
+        };
+        rw.items(&mut vec![item.clone()], &mut Vec::new());
+        let mut referenced: Vec<_> = registry.referenced.as_ref().unwrap().take().into_iter().collect();
+        referenced.sort();
+        referenced
+    }
+    let original_by_name: HashMap<_, _> = originals.iter()
+        .map(|(item, source)| (component_name(item).unwrap().name.as_str(), (item, *source)))
+        .collect();
+    let mut variant_context_ids = HashMap::new();
+    let mut materialized_variants = HashSet::new();
     let privacy_source = (!component_applies.is_empty()).then(|| file.clone());
     let mut variants: HashMap<Vec<String>, Registry> = HashMap::new();
     let mut additions = Vec::new();
@@ -1842,149 +1890,141 @@ pub fn specialize_component_aspects(
             continue;
         }
         let index = variants.len();
-        if !component_applies.is_empty() && !variants.contains_key(&key) {
-            // Each context is the ordered set of packages inherited at a
-            // component boundary. A component adds its own applies before
-            // resolving its fields and methods. The same type can therefore
-            // have different variants under different parents.
-            let mut contexts = vec![key.clone()];
-            let mut cursor = 0;
-            while cursor < contexts.len() {
-                let context = contexts[cursor].clone();
-                cursor += 1;
-                for (owner, _) in &originals {
-                    let Some(applies) = component_applies.get(&component_name(owner).unwrap().name) else { continue; };
-                    let mut seen = HashSet::new();
-                    let mut effective = Vec::new();
-                    let mut xs = Vec::new();
-                    for package in &context {
-                        activate(package.clone(), &pkgs, &mut seen, &mut effective, &mut xs);
-                    }
-                    for (a, source) in applies {
-                        let first = xs.len();
-                        activate(path(&a.path), &pkgs, &mut seen, &mut effective, &mut xs);
-                        if !pkgs.contains_key(&path(&a.path)) || xs[first..].iter().any(|(e, _, _)| {
-                            e.target.segments.len() != 1 || !originals.iter().any(|(i, _)| {
-                                component_name(i).is_some_and(|n| n.name == e.target.segments[0].name)
-                            })
-                        }) {
-                            return Err(NamespaceError { source: *source, span: a.span,
-                                message: format!("component-local apply `{}` must name a package of component extensions", path(&a.path)) });
-                        }
-                    }
-                    if !contexts.contains(&effective) && !variants.contains_key(&effective) {
-                        contexts.push(effective);
-                    }
-                }
-            }
-            // Allocate all names first, so recursive references can be resolved.
-            let mut new_contexts = Vec::new();
-            for context in &contexts {
-                if variants.contains_key(context) { continue; }
-                new_contexts.push(context.clone());
-                let index = variants.len();
-                let mut registry = Registry::default();
-                for (original, _) in &originals {
-                    let name = component_name(original).unwrap().name.clone();
-                    registry.names.insert(name.clone(), encode(&format!("$aspect:{index}:{name}")));
-                }
-                variants.insert(context.clone(), registry);
-            }
+        if let Some(discovery) = &discovery {
+            // Memoize (component, inherited context) pairs. A local apply
+            // only extends its owner's context along outgoing references.
+            // Combining every component with every discovered context would
+            // generate all permutations of unrelated sibling applies.
+            variants.entry(key.clone()).or_default();
+            let roots = referenced_components(
+                discovery, &Item::Test(test.clone()), *source, &globals_scope,
+            );
+            let mut pending: std::collections::VecDeque<_> = roots.into_iter()
+                .map(|name| (key.clone(), name)).collect();
             let mut generated = Vec::new();
             let mut checked_privacy = HashSet::new();
-            for context in &new_contexts {
-                for (original, src) in &originals {
-                    let mut cloned = original.clone();
-                    let old = component_name(&cloned).unwrap().name.clone();
-                    let mut seen = HashSet::new();
-                    let mut effective = Vec::new();
-                    let mut xs = Vec::new();
-                    for package in context {
-                        activate(package.clone(), &pkgs, &mut seen, &mut effective, &mut xs);
+            while let Some((context, old)) = pending.pop_front() {
+                if variants.entry(context.clone()).or_default().names.contains_key(&old) {
+                    continue;
+                }
+                let (original, src) = original_by_name[old.as_str()];
+                let mut cloned = original.clone();
+                let mut seen = HashSet::new();
+                let mut effective = Vec::new();
+                let mut xs = Vec::new();
+                for package in &context {
+                    activate(package.clone(), &pkgs, &mut seen, &mut effective, &mut xs);
+                }
+                for (a, source) in component_applies.get(&old).into_iter().flatten() {
+                    let name = path(&a.path);
+                    let first = xs.len();
+                    activate(name.clone(), &pkgs, &mut seen, &mut effective, &mut xs);
+                    if !pkgs.contains_key(&name) || xs[first..].iter().any(|(e, _, _)| {
+                        e.target.segments.len() != 1
+                            || !original_by_name.contains_key(e.target.segments[0].name.as_str())
+                    }) {
+                        return Err(NamespaceError { source: *source, span: a.span,
+                            message: format!("component-local apply `{name}` must name a package of component extensions") });
                     }
-                    for (a, _) in component_applies.get(&old).into_iter().flatten() {
-                        activate(path(&a.path), &pkgs, &mut seen, &mut effective, &mut xs);
+                }
+                let index = variant_context_ids.len();
+                let index = *variant_context_ids.entry(effective.clone()).or_insert(index);
+                let id = encode(&format!("$aspect:{index}:{old}"));
+                variants.get_mut(&context).unwrap().names.insert(old.clone(), id.clone());
+                variants.entry(effective.clone()).or_default().names.insert(old.clone(), id.clone());
+                if !materialized_variants.insert(id.clone()) {
+                    continue;
+                }
+                if checked_privacy.insert(effective.clone()) {
+                    let all: Vec<_> = direct.iter().chain(&xs).cloned().collect();
+                    if let Some(error) = crate::component_privacy::check_aspect_extensions(privacy_source.as_ref().unwrap(), &all) {
+                        return Err(NamespaceError { source: error.source, span: error.span, message: error.message });
                     }
-                    if checked_privacy.insert(effective.clone()) {
-                        let all: Vec<_> = direct.iter().chain(&xs).cloned().collect();
-                        if let Some(error) = crate::component_privacy::check_aspect_extensions(privacy_source.as_ref().unwrap(), &all) {
-                            return Err(NamespaceError { source: error.source, span: error.span, message: error.message });
+                }
+                let mut members = Vec::new();
+                let mut hooks = Vec::new();
+                for (ext, ext_source, package) in direct.iter().chain(&xs) {
+                    if ext.target.segments.len() != 1 || ext.target.segments[0].name != old { continue; }
+                    if let ExtendBody::Component(xs) = &ext.body {
+                        if let Some(a) = xs.iter().find_map(|m| match m {
+                            ComponentItem::Apply(a) => Some(a), _ => None,
+                        }) {
+                            return Err(NamespaceError { source: *ext_source, span: a.span,
+                                message: "component-local apply inside an extension is not supported".into() });
                         }
                     }
-                    let id = variants[context].names[&old].clone();
-                    let mut members = Vec::new();
-                    let mut hooks = Vec::new();
-                    for (ext, ext_source, package) in direct.iter().chain(&xs) {
-                        if ext.target.segments.len() != 1 || ext.target.segments[0].name != old { continue; }
-                        if let ExtendBody::Component(xs) = &ext.body {
-                            if let Some(a) = xs.iter().find_map(|m| match m {
-                                ComponentItem::Apply(a) => Some(a), _ => None,
-                            }) {
-                                return Err(NamespaceError { source: *ext_source, span: a.span,
-                                    message: "component-local apply inside an extension is not supported".into() });
-                            }
-                        }
-                        let mut add = |member: &ComponentItem| match member {
-                            ComponentItem::OnHandler(h) if h.hook.is_some() =>
-                                hooks.push((h.clone(), *ext_source, package.as_str())),
-                            _ => members.push(member.clone()),
-                        };
-                        match &ext.body {
-                            ExtendBody::Component(xs) => for member in xs { add(member); },
-                            ExtendBody::Test(xs) => for item in xs {
-                                if let TestItem::Stmt(Stmt { kind: StmtKind::On(h), .. }) = item {
-                                    add(&ComponentItem::OnHandler(h.clone()));
-                                } else {
-                                    return Err(NamespaceError { source: *src, span: component_name(original).unwrap().span,
-                                        message: format!("component aspect for `{old}` contains an unsupported member") });
-                                }
-                            },
-                            ExtendBody::TxnLike(_) => {}
-                        }
-                    }
-                    let (name, items, active) = match &mut cloned {
-                        Item::Agent(c) | Item::Env(c) | Item::Scoreboard(c) | Item::Sequencer(c) =>
-                            (&mut c.name, &mut c.items, None),
-                        Item::Transactor(c) => (&mut c.name, &mut c.items, c.when_active.as_mut()),
-                        _ => unreachable!(),
+                    let mut add = |member: &ComponentItem| match member {
+                        ComponentItem::OnHandler(h) if h.hook.is_some() =>
+                            hooks.push((h.clone(), *ext_source, package.as_str())),
+                        _ => members.push(member.clone()),
                     };
-                    name.name = id.clone();
-                    items.extend(members);
-                    if !hooks.is_empty() {
-                        if let Some(active) = active {
-                            let (active_hooks, regular_hooks): (Vec<_>, Vec<_>) = hooks.into_iter().partition(|(hook, _, _)| {
-                                let parts = Rewrite::expr_path(&hook.event).unwrap_or_default();
-                                parts.len() == 2 && active.iter().any(|item|
-                                    matches!(item, ComponentItem::Hookable(m) if m.is_hookable && m.name.name == parts[1].name))
-                            });
-                            if !active_hooks.is_empty() {
-                                install_type_hooks(&old, active, active_hooks, *src, order_native_methods, true)?;
+                    match &ext.body {
+                        ExtendBody::Component(xs) => for member in xs { add(member); },
+                        ExtendBody::Test(xs) => for item in xs {
+                            if let TestItem::Stmt(Stmt { kind: StmtKind::On(h), .. }) = item {
+                                add(&ComponentItem::OnHandler(h.clone()));
+                            } else {
+                                return Err(NamespaceError { source: src, span: component_name(original).unwrap().span,
+                                    message: format!("component aspect for `{old}` contains an unsupported member") });
                             }
-                            hooks = regular_hooks;
-                        }
-                        if !hooks.is_empty() {
-                            install_type_hooks(&old, items, hooks, *src, order_native_methods, false)?;
-                        }
+                        },
+                        ExtendBody::TxnLike(_) => {}
                     }
-                    if order_native_methods {
-                        install_type_hooks(&old, items, Vec::new(), *src, true, false)?;
+                }
+                let (items, active) = match &mut cloned {
+                    Item::Agent(c) | Item::Env(c) | Item::Scoreboard(c) | Item::Sequencer(c) =>
+                        (&mut c.items, None),
+                    Item::Transactor(c) => (&mut c.items, c.when_active.as_mut()),
+                    _ => unreachable!(),
+                };
+                items.extend(members);
+                if !hooks.is_empty() {
+                    if let Some(active) = active {
+                        let (active_hooks, regular_hooks): (Vec<_>, Vec<_>) = hooks.into_iter().partition(|(hook, _, _)| {
+                            let parts = Rewrite::expr_path(&hook.event).unwrap_or_default();
+                            parts.len() == 2 && active.iter().any(|item|
+                                matches!(item, ComponentItem::Hookable(m) if m.is_hookable && m.name.name == parts[1].name))
+                        });
+                        if !active_hooks.is_empty() {
+                            install_type_hooks(&old, active, active_hooks, src, order_native_methods, true)?;
+                        }
+                        hooks = regular_hooks;
                     }
-                    let reg = variants.get_mut(context).unwrap();
-                    let names = reg.members.entry(id.clone()).or_default();
-                    names.extend(items.iter().filter_map(|m| match m {
+                    if !hooks.is_empty() {
+                        install_type_hooks(&old, items, hooks, src, order_native_methods, false)?;
+                    }
+                }
+                if order_native_methods {
+                    install_type_hooks(&old, items, Vec::new(), src, true, false)?;
+                }
+                let reg = variants.get_mut(&context).unwrap();
+                let names = reg.members.entry(id.clone()).or_default();
+                names.extend(items.iter().filter_map(|m| match m {
+                    ComponentItem::Field(f) => Some(f.name.name.clone()),
+                    ComponentItem::Hookable(f) => Some(f.name.name.clone()),
+                    _ => None,
+                }));
+                if let Item::Transactor(t) = &cloned {
+                    names.extend(t.when_active.iter().flatten().filter_map(|m| match m {
                         ComponentItem::Field(f) => Some(f.name.name.clone()),
                         ComponentItem::Hookable(f) => Some(f.name.name.clone()),
                         _ => None,
                     }));
-                    if let Item::Transactor(t) = &cloned {
-                        names.extend(t.when_active.iter().flatten().filter_map(|m| match m {
-                            ComponentItem::Field(f) => Some(f.name.name.clone()),
-                            ComponentItem::Hookable(f) => Some(f.name.name.clone()),
-                            _ => None,
-                        }));
-                    }
-                    generated.push((cloned, *src, effective, old, id));
                 }
+                // The discovery registry uses canonical declaration names.
+                let deps = referenced_components(discovery, &cloned, src, &globals_scope);
+                for dependency in deps {
+                    if dependency != old {
+                        pending.push_back((effective.clone(), dependency));
+                    }
+                }
+                let name = match &mut cloned {
+                    Item::Agent(c) | Item::Env(c) | Item::Scoreboard(c) | Item::Sequencer(c) => &mut c.name,
+                    Item::Transactor(c) => &mut c.name,
+                    _ => unreachable!(),
+                };
+                name.name = id.clone();
+                generated.push((cloned, src, effective, old, id));
             }
             // Resolve signatures with the owner's inherited context. A self
             // reference must retain the actual receiver variant.
@@ -1997,7 +2037,11 @@ pub fn specialize_component_aspects(
                     scopes: vec![globals_scope.clone()], imports: HashMap::new(), source: *source, error: None };
                 signatures(&mut rw, std::slice::from_ref(item), &mut types, &mut hooks);
             }
+            let members: HashMap<_, _> = variants.values()
+                .flat_map(|reg| reg.members.iter().map(|(id, members)| (id.clone(), members.clone())))
+                .collect();
             for reg in variants.values_mut() {
+                reg.members.extend(members.clone());
                 reg.member_types.extend(types.clone());
                 reg.hook_params.extend(hooks.clone());
             }

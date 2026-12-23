@@ -286,6 +286,7 @@ fn check_internal(files: &[SourceFile], specialize: bool) -> Vec<Diagnostic> {
                 Ok(()) => {
                     // Only the generated variants and tests need the second
                     // member check. Original components have no local members.
+                    let mut replaced_names = std::collections::HashSet::new();
                     let mut items = Vec::new();
                     let mut sources = Vec::new();
                     for (item, source) in merged.items.into_iter().zip(merged.item_sources) {
@@ -295,29 +296,53 @@ fn check_internal(files: &[SourceFile], specialize: bool) -> Vec<Diagnostic> {
                             Item::Transactor(c) => !crate::component_namespace::is_aspect_variant(&c.name.name),
                             _ => false,
                         };
-                        if !original { items.push(item); sources.push(source); }
+                        if !original {
+                            if matches!(item, Item::Test(_) | Item::Agent(_) | Item::Env(_)
+                                | Item::Scoreboard(_) | Item::Sequencer(_) | Item::Transactor(_))
+                            {
+                                replaced_names.insert(crate::component_namespace::source_component_name(
+                                    &item.as_construct().name().name,
+                                ));
+                            }
+                            items.push(item);
+                            sources.push(source);
+                        }
                     }
                     merged.items = items;
                     merged.item_sources = sources;
                     let scoped = check_internal(std::slice::from_ref(&merged), false);
                     // Preserve diagnostics outside declarations represented
                     // by the specialized component and test graph.
-                    fn ranges(items: &[Item], source: SourceId, out: &mut Vec<(SourceId, Span)>) {
+                    fn ranges(
+                        items: &[Item],
+                        source: SourceId,
+                        names: &std::collections::HashSet<String>,
+                        out: &mut Vec<(SourceId, Span)>,
+                    ) {
                         for item in items {
-                            match item {
-                                Item::Agent(c) | Item::Env(c) | Item::Scoreboard(c) | Item::Sequencer(c) => out.push((source, c.span)),
-                                Item::Transactor(c) => out.push((source, c.span)),
-                                Item::Test(t) => out.push((source, t.span)),
-                                Item::Extend(e) => out.push((source, e.span)),
-                                Item::Package(p) => ranges(&p.items, source, out),
-                                _ => {}
-                            }
+                            let span = match item {
+                                Item::Agent(c) | Item::Env(c) | Item::Scoreboard(c) | Item::Sequencer(c)
+                                    if names.contains(&c.name.name) => c.span,
+                                Item::Transactor(c) if names.contains(&c.name.name) => c.span,
+                                Item::Test(t) if names.contains(&t.name.name) => t.span,
+                                Item::Extend(e) if e.target.segments.len() == 1
+                                    && names.contains(&e.target.segments[0].name) => e.span,
+                                Item::Package(p) => {
+                                    ranges(&p.items, source, names, out);
+                                    continue;
+                                }
+                                _ => continue,
+                            };
+                            out.push((source, span));
                         }
                     }
                     let mut replaced = Vec::new();
                     for f in files {
                         for (i, item) in f.items.iter().enumerate() {
-                            ranges(std::slice::from_ref(item), f.item_source(i), &mut replaced);
+                            ranges(
+                                std::slice::from_ref(item), f.item_source(i),
+                                &replaced_names, &mut replaced,
+                            );
                         }
                     }
                     c.errors.retain(|d| {

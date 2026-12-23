@@ -66,6 +66,8 @@ currently accept packages of component extensions only. An apply inside a
 `when active` body or an associated or applied extension is unsupported.
 Values with different active aspect sets cannot cross component boundaries;
 use scalar results or other public data to communicate across those scopes.
+A reference retains the target instance’s existing activation set. Binding
+a reference requires a target with the same effective activation set.
 Private access remains restricted to the declaring type and its associated
 or applied extensions.
 
