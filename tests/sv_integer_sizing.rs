@@ -302,3 +302,87 @@ fn uninitialized_declaration_type_and_self_shadowing_are_preserved() {
     assert_eq!(pending[1].as_ref().unwrap().ty.width, 16);
     assert_eq!(shadowed, 1);
 }
+
+#[test]
+fn condition_sources_preserve_scopes_sites_and_reachable_block_coordinates() {
+    let source = SOURCE
+        .replacen(
+            "function complement",
+            r#"
+function condition_scope(x: uint<8>) -> uint<8>
+    if x == 1
+        let x : uint<16> = 256
+        assert x == 256
+        assume x > 0
+        return 1
+        assert x == 999
+    elsif x == 2
+        assert x == 2
+    end if
+    while x > 3
+        break
+    end while
+    assert x == 0
+    return x
+end function condition_scope
+function complement"#,
+            1,
+        )
+        .replace(
+            "wait 1 cycle",
+            "let condition_result : uint<8> = condition_scope(x)\n        wait 1 cycle",
+        );
+    let program = lower_source(&source);
+    let function = program
+        .functions
+        .iter()
+        .find(|f| !f.condition_sources.is_empty())
+        .unwrap();
+    let mut sites = std::collections::BTreeSet::new();
+    let (mut branches, mut assertions, mut assumptions, mut shadowed) = (0, 0, 0, 0);
+    for source in &function.condition_sources {
+        assert!(sites.insert((source.block.0, source.statement)));
+        let block = &function.blocks[source.block.index()];
+        let condition = match source.statement {
+            None => match &block.terminator {
+                harc::ir::Terminator::Branch(condition, _, _) => {
+                    branches += 1;
+                    condition
+                }
+                other => panic!("condition source identifies non-branch {other:?}"),
+            },
+            Some(index) => match &block.stmts[index] {
+                harc::ir::Stmt::AssertCheck { cond, .. } => {
+                    assertions += 1;
+                    cond
+                }
+                harc::ir::Stmt::AssumeCheck { cond, .. } => {
+                    assumptions += 1;
+                    cond
+                }
+                other => panic!("condition source identifies non-check {other:?}"),
+            },
+        };
+        let harc::ast::ExprKind::Binary { rhs, .. } = &*source.expression.kind else {
+            panic!("expected original comparison syntax");
+        };
+        assert!(!matches!(&*rhs.kind, harc::ast::ExprKind::Int(value) if value == "999"));
+        let captured = source.bindings["x"];
+        let harc::ir::Expr::Binary(_, lhs, _) = condition else {
+            panic!("expected comparison at recorded coordinate: {condition:?}");
+        };
+        assert!(matches!(&**lhs, harc::ir::Expr::Local(id) if *id == captured));
+        if function.locals[captured.index()].ty == harc::ir::IrType::UInt(Some(16)) {
+            shadowed += 1;
+            assert!(source.statement.is_some());
+        } else {
+            assert_eq!(
+                function.locals[captured.index()].ty,
+                harc::ir::IrType::UInt(Some(8))
+            );
+        }
+    }
+    // The unreachable assertion creates a discarded block before later reachable
+    // branches; checking their exact expressions also exercises finish's remap.
+    assert_eq!((branches, assertions, assumptions, shadowed), (3, 3, 1, 2));
+}

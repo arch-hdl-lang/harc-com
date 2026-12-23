@@ -167,27 +167,10 @@ struct ConstraintScope<'a> {
 }
 
 impl FuncBuilder<'_> {
-    pub(crate) fn lower_stmt(&mut self, s: &AstStmt) -> Result<(), LowerError> {
-        // Capture source names before lowering introduces temporaries or a
-        // declaration shadows an existing name. lookup enforces inline fences.
-        let source = match &s.kind {
-            StmtKind::Let(l) => Some((
-                l.value.clone(),
-                Some(l.name.name.clone()),
-                None,
-                Some(l.ty.is_some()),
-            )),
-            StmtKind::Assign { target, value } => match &*target.kind {
-                ExprKind::Ident(name) => self
-                    .lookup(&name.name)
-                    .map(|id| (Some(value.clone()), None, Some(id), None)),
-                _ => None,
-            },
-            StmtKind::Return(Some(value)) if self.inline_frames.is_empty() => self
-                .helper_ret
-                .map(|id| (Some(value.clone()), None, Some(id), None)),
-            _ => None,
-        };
+    pub(crate) fn source_bindings(
+        &self,
+        expression: &AstExpr,
+    ) -> std::collections::BTreeMap<String, crate::ir::LocalId> {
         // Only the scalar syntax accepted by the sizing adapter needs name
         // bindings. Unsupported syntax remains unresolved, not guessed. Walk
         // the expression rather than copying an ever-growing local scope.
@@ -213,15 +196,40 @@ impl FuncBuilder<'_> {
                 _ => {}
             }
         }
+        let mut referenced = Vec::new();
+        names(expression, &mut referenced);
+        referenced
+            .into_iter()
+            .filter_map(|name| self.lookup(&name).map(|id| (name, id)))
+            .collect()
+    }
+
+    pub(crate) fn lower_stmt(&mut self, s: &AstStmt) -> Result<(), LowerError> {
+        // Capture source names before lowering introduces temporaries or a
+        // declaration shadows an existing name. lookup enforces inline fences.
+        let source = match &s.kind {
+            StmtKind::Let(l) => Some((
+                l.value.clone(),
+                Some(l.name.name.clone()),
+                None,
+                Some(l.ty.is_some()),
+            )),
+            StmtKind::Assign { target, value } => match &*target.kind {
+                ExprKind::Ident(name) => self
+                    .lookup(&name.name)
+                    .map(|id| (Some(value.clone()), None, Some(id), None)),
+                _ => None,
+            },
+            StmtKind::Return(Some(value)) if self.inline_frames.is_empty() => self
+                .helper_ret
+                .map(|id| (Some(value.clone()), None, Some(id), None)),
+            _ => None,
+        };
         let bindings = source.as_ref().map(|(expression, ..)| {
-            let mut referenced = Vec::new();
-            if let Some(expression) = expression {
-                names(expression, &mut referenced);
-            }
-            referenced
-                .into_iter()
-                .filter_map(|name| self.lookup(&name).map(|id| (name, id)))
-                .collect()
+            expression
+                .as_ref()
+                .map(|e| self.source_bindings(e))
+                .unwrap_or_default()
         });
         let old_lengths: Vec<_> = if source.is_some() {
             self.blocks.iter().map(|b| b.stmts.len()).collect()
@@ -2254,6 +2262,19 @@ impl FuncBuilder<'_> {
             IrType::SInt(Some(w)) => (*w, true),
             _ => return Ok(()),
         };
+        // Experimental SV uses source-typed context sizing and explicit store
+        // conversions. Only supported scalar local storage is deferred; fields,
+        // containers and nonintegral assignments retain their existing checks.
+        if self.ctx.sv_semantics
+            && dw <= 64
+            && (super::exprs::expr_is_untyped_literal(e)
+                || matches!(
+                    self.scalar_assignment_type(e),
+                    Some(IrType::UInt(_) | IrType::SInt(_) | IrType::Bool)
+                ))
+        {
+            return Ok(());
+        }
         // An untyped literal value (a wide literal or untyped constant
         // included) is judged only by strict fit, not by a manufactured
         // `uint<bits>` signedness.
@@ -7155,6 +7176,7 @@ impl FuncBuilder<'_> {
         }
         // Ports stay inline (lazy eval, like an immediate assert); a
         // transactor call edge hoists ahead of the check.
+        let bindings = self.source_bindings(expr);
         let cond = self.lower_expr(expr)?;
         let cond = self.hoist_transactor_calls(cond);
         self.validate_truth_expr(&cond, "assume condition")?;
@@ -7162,7 +7184,7 @@ impl FuncBuilder<'_> {
             Some(e) => self.else_fail_literal(e)?,
             None => "assumption failed".to_string(),
         };
-        self.lower_immediate_check(cond, &msg, true)
+        self.lower_immediate_check(cond, &msg, true, expr, bindings)
     }
 
     /// A destination for a queue `pop` whose value is discarded
@@ -7213,6 +7235,7 @@ impl FuncBuilder<'_> {
         // call edge cannot stay nested in the condition — hoist it into a
         // preceding `Stmt::TransactorCall` (the seam rule, and the call may
         // advance simulated time). `(helper.read(0) & 1) == 1`.
+        let bindings = self.source_bindings(expr);
         let cond = self.lower_expr(expr)?; // ports allowed in assert conditions
         let cond = self.hoist_transactor_calls(cond);
         self.validate_truth_expr(&cond, "assert condition")?;
@@ -7220,7 +7243,7 @@ impl FuncBuilder<'_> {
             Some(e) => self.else_fail_literal(e)?,
             None => "assertion failed".to_string(),
         };
-        self.lower_immediate_check(cond, &msg, false)
+        self.lower_immediate_check(cond, &msg, false, expr, bindings)
     }
 
     /// Lower an immediate assert/assume while preserving lazy diagnostic
@@ -7236,6 +7259,8 @@ impl FuncBuilder<'_> {
         cond: Expr,
         msg: &str,
         assume: bool,
+        source: &AstExpr,
+        bindings: std::collections::BTreeMap<String, crate::ir::LocalId>,
     ) -> Result<(), LowerError> {
         // Decide with an AST-only probe. Calling `lower_fmt` as the probe is
         // not safe: lowering a call under `&&`/`||` or `?:` can create blocks,
@@ -7243,6 +7268,12 @@ impl FuncBuilder<'_> {
         // selected failure-side CFG.
         if !self.fmt_requires_statement_materialization(msg)? {
             let on_fail = self.lower_fmt(msg)?;
+            self.condition_sources.push(crate::ir::ConditionSource {
+                block: crate::ir::BlockId(self.current as u32),
+                statement: Some(self.blocks[self.current].stmts.len()),
+                expression: source.clone(),
+                bindings,
+            });
             if assume {
                 self.push(Stmt::AssumeCheck { cond, on_fail });
             } else {
@@ -7251,6 +7282,9 @@ impl FuncBuilder<'_> {
             return Ok(());
         }
 
+        // This transformed path intentionally has no source condition record:
+        // its synthetic unconditional diagnostic must not be mistaken for the
+        // original expression by the experimental SV preparation pass.
         // A CFG Branch cannot carry raw DUT reads: unlike the inline
         // AssertCheck emitter, control-flow terminators require every port
         // value to be sampled into a local first. The read still occurs

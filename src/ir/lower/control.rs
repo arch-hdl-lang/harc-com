@@ -34,10 +34,17 @@ impl FuncBuilder<'_> {
         merge: BlockId,
     ) -> Result<(), LowerError> {
         // Condition (DUT reads hoisted into the current block).
+        let bindings = self.source_bindings(cond);
         let cond_ir = self.lower_expr_no_ports(cond)?;
         self.validate_truth_expr(&cond_ir, "if/elsif condition")?;
         let then_b = self.new_block();
         let else_b = self.new_block();
+        self.condition_sources.push(crate::ir::ConditionSource {
+            block: BlockId(self.current as u32),
+            statement: None,
+            expression: cond.clone(),
+            bindings,
+        });
         self.terminate(Terminator::Branch(cond_ir, then_b, else_b));
 
         self.start_block(then_b);
@@ -720,8 +727,15 @@ impl FuncBuilder<'_> {
         // Condition evaluates in the header so DUT reads re-sample on
         // every iteration.
         self.start_block(header);
+        let bindings = self.source_bindings(cond);
         let cond_ir = self.lower_expr_no_ports(cond)?;
         self.validate_truth_expr(&cond_ir, "while condition")?;
+        self.condition_sources.push(crate::ir::ConditionSource {
+            block: BlockId(self.current as u32),
+            statement: None,
+            expression: cond.clone(),
+            bindings,
+        });
         self.terminate(Terminator::Branch(cond_ir, body_b, exit));
 
         self.loop_stack.push(LoopFrame {

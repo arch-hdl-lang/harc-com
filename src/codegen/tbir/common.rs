@@ -495,7 +495,7 @@ fn plan_common_tests_impl(
     randomize: Option<TbirRandomizeEmissionPlan>,
     extern_declarations: String,
 ) -> Result<CommonCppPlan, EmitError> {
-    if opts.sv_integer_semantics || prog.functions.iter().any(|f| f.sv_assignments.is_some()) {
+    if opts.sv_integer_semantics || prog.requires_sv_preparation || prog.functions.iter().any(|f| f.sv_assignments.is_some()) {
         return Err(EmitError("SV integer semantics is not supported by common emission yet".into()));
     }
     if opts.cosim.is_some() {
@@ -932,6 +932,7 @@ fn validate_program_tables(prog: &TbProgram, has_randomize_plan: bool) -> Result
     // Keep this pattern exhaustive so a new program-level IR surface cannot
     // enter common layout until its ownership is classified deliberately.
     let TbProgram {
+        requires_sv_preparation: _,
         functions: _,
         testbench_types: _,
         testbenches: _,
@@ -3914,6 +3915,8 @@ fn validate_test_function(
         ret: _,
         implicit_returns: _,
         sv_assignments: _,
+        condition_sources: _,
+        sv_conditions: _,
         assignment_sources: _, // Read-only source sizing metadata; no runtime effect.
     } = function;
     let expected_kind = FunctionKind::TestBody {

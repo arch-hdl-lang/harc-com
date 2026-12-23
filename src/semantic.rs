@@ -123,6 +123,8 @@ type Scope = BTreeMap<String, Ty>;
 struct Checker<'a> {
     in_constraint: bool,
     strict_component_variants: bool,
+    sv_local_stores: bool,
+    local_store_names: std::collections::HashSet<String>,
     globals: Scope,
     calls: BTreeMap<String, Signature>,
     members: BTreeMap<String, Scope>,
@@ -144,9 +146,17 @@ struct Checker<'a> {
 }
 /// Check all supplied files together, preserving their original source spans.
 pub fn check(files: &[SourceFile]) -> Vec<Diagnostic> {
-    check_internal(files, true)
+    check_internal(files, true, false)
 }
-fn check_internal(files: &[SourceFile], specialize: bool) -> Vec<Diagnostic> {
+
+/// Experimental SV simulation precheck. Only integral local storage checks are
+/// deferred to the mandatory source-aware SV sizing pass; all other checks stay
+/// active. Callers must run SV preparation before emitting executable code.
+pub fn check_sv_integer_locals(files: &[SourceFile]) -> Vec<Diagnostic> {
+    check_internal(files, true, true)
+}
+
+fn check_internal(files: &[SourceFile], specialize: bool, sv_local_stores: bool) -> Vec<Diagnostic> {
     let mut normalized = files.to_vec();
     if let Err(e) = crate::component_namespace::normalize(&mut normalized) {
         return vec![Diagnostic { code: "E_NAMESPACE", message: e.message, site: SourceSite::new(e.source, e.span), declaration: None }];
@@ -163,6 +173,7 @@ fn check_internal(files: &[SourceFile], specialize: bool) -> Vec<Diagnostic> {
     }
     let mut c = Checker {
         strict_component_variants: !specialize,
+        sv_local_stores,
         ..Checker::default()
     };
     if files.iter().any(|file| {
@@ -326,7 +337,7 @@ fn check_internal(files: &[SourceFile], specialize: bool) -> Vec<Diagnostic> {
                     }
                     merged.items = items;
                     merged.item_sources = sources;
-                    let scoped = check_internal(std::slice::from_ref(&merged), false);
+                    let scoped = check_internal(std::slice::from_ref(&merged), false, sv_local_stores);
                     // Preserve diagnostics outside declarations represented
                     // by the specialized component and test graph.
                     fn ranges(
@@ -391,7 +402,7 @@ fn check_internal(files: &[SourceFile], specialize: bool) -> Vec<Diagnostic> {
     c.errors
 }
 pub(crate) fn check_variant_types(file: &SourceFile) -> Option<Diagnostic> {
-    check_internal(std::slice::from_ref(file), false).into_iter().find(|d| d.code == "E_VARIANT")
+    check_internal(std::slice::from_ref(file), false, false).into_iter().find(|d| d.code == "E_VARIANT")
 }
 impl<'a> Checker<'a> {
     fn fold_constants(&mut self, items: &[Item]) {
@@ -554,6 +565,15 @@ impl<'a> Checker<'a> {
         if let Some(message) = numeric::store(expected, actual) {
             self.error("E_SCALAR", message, span, None);
         }
+    }
+    fn fit_local(&mut self, expected: &Ty, actual: &Ty, span: Span) {
+        if self.sv_local_stores
+            && numeric::shape(expected).is_some()
+            && numeric::shape(actual).is_some()
+        {
+            return;
+        }
+        self.fit(expected, actual, span);
     }
     fn body(&mut self, b: &Block, scope: &Scope, result: &Option<TypeExpr>) {
         let previous = self.return_type.take();
@@ -991,7 +1011,7 @@ impl<'a> Checker<'a> {
                             if let Some(t) = &l.ty {
                                 self.check_covergroup_instance(t, &captures);
                             }
-                            self.let_stmt(l, &mut scope);
+                            self.let_stmt(l, &mut scope, false);
                         }
                         TestItem::Clock(c) => {
                             self.expr(&c.period, &scope);
@@ -1182,14 +1202,16 @@ impl<'a> Checker<'a> {
     }
     fn block(&mut self, b: &Block, parent: &Scope) {
         let saved = self.source;
+        let saved_locals = self.local_store_names.clone();
         let mut scope = parent.clone();
         for (i, stmt) in b.stmts.iter().enumerate() {
             self.source = b.stmt_source(i);
             self.stmt(stmt, &mut scope);
         }
         self.source = saved;
+        self.local_store_names = saved_locals;
     }
-    fn let_stmt(&mut self, l: &LetStmt, scope: &mut Scope) {
+    fn let_stmt(&mut self, l: &LetStmt, scope: &mut Scope, local_store: bool) {
         if let Some(t) = &l.ty {
             self.validate_type(t);
         }
@@ -1199,11 +1221,12 @@ impl<'a> Checker<'a> {
             .map(|e| self.expr(e, scope))
             .unwrap_or(Ty::Unknown);
         if let Some(t) = &l.ty {
-            self.fit(
-                &self.type_of(t),
-                &actual,
-                l.value.as_ref().map(|e| e.span).unwrap_or(l.span),
-            );
+            let span = l.value.as_ref().map(|e| e.span).unwrap_or(l.span);
+            if local_store {
+                self.fit_local(&self.type_of(t), &actual, span);
+            } else {
+                self.fit(&self.type_of(t), &actual, span);
+            }
         } else if numeric::literal_only(&actual) {
             self.error(
                 "E_SCALAR",
@@ -1211,6 +1234,9 @@ impl<'a> Checker<'a> {
                 l.span,
                 None,
             );
+        }
+        if local_store {
+            self.local_store_names.insert(l.name.name.clone());
         }
         scope.insert(
             l.name.name.clone(),
@@ -1226,7 +1252,7 @@ impl<'a> Checker<'a> {
                 if let Some(t) = &l.ty {
                     self.check_covergroup_instance(t, scope);
                 }
-                self.let_stmt(l, scope);
+                self.let_stmt(l, scope, true);
             }
             StmtKind::Expr(e) | StmtKind::Yield(e) | StmtKind::Release(e) => {
                 self.expr(e, scope);
@@ -1242,7 +1268,13 @@ impl<'a> Checker<'a> {
             StmtKind::Assign { target, value } | StmtKind::Send { target, value } => {
                 let expected = self.expr(target, scope);
                 let actual = self.expr(value, scope);
-                self.fit(&expected, &actual, value.span);
+                let local_store = matches!(&s.kind, StmtKind::Assign { .. })
+                    && matches!(target.kind.as_ref(), ExprKind::Ident(id) if self.local_store_names.contains(&id.name));
+                if local_store {
+                    self.fit_local(&expected, &actual, value.span);
+                } else {
+                    self.fit(&expected, &actual, value.span);
+                }
             }
             StmtKind::For(f) => {
                 let iter_type = self.expr(&f.iter, scope);

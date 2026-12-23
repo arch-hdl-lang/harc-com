@@ -9,6 +9,12 @@ fn input(source: &str) -> (harc::ir::TbProgram, harc::ast::SourceFile) {
     verify::verify_program(&program).unwrap();
     (program, file)
 }
+fn sv_input(source: &str) -> (harc::ir::TbProgram, harc::ast::SourceFile) {
+    let file = merge::merge_for_sim(vec![parse_source(source).unwrap()], None).unwrap();
+    let program = lower::lower_program_sv(&file).unwrap();
+    verify::verify_program(&program).unwrap();
+    (program, file)
+}
 fn sv_opts() -> EmitOpts {
     EmitOpts {
         sv_integer_semantics: true,
@@ -42,9 +48,9 @@ fn unsupported_paths_fail_instead_of_falling_back() {
         (
             SOURCE.replace(
                 "wait 1 cycle",
-                "assert one == 1 else fail(\"bad\")\n        wait 1 cycle",
+                "assert one == 1 else fail(\"bad=${one + 1}\")\n        wait 1 cycle",
             ),
-            "statement is outside",
+            "assertion diagnostics support local values only",
         ),
         (
             SOURCE.replace("uint<64> = one << 40", "uint<65> = one << 40"),
@@ -125,4 +131,75 @@ fn cli_sv_mode_executes_issue_values() {
     assert!(legacy.status.success(), "{legacy_text}");
     assert!(legacy_text.contains("inv64=f0"), "{legacy_text}");
     std::fs::remove_dir_all(outdir).unwrap();
+}
+
+#[test]
+fn cli_sv_conditions_execute_and_assertion_failures_propagate() {
+    if std::process::Command::new("verilator")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        assert!(std::env::var_os("HARC_REQUIRE_VERILATOR").is_none());
+        return;
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let outdir = std::env::temp_dir().join(format!("harc-sv-control-{}", std::process::id()));
+    std::fs::create_dir_all(&outdir).unwrap();
+    let source = include_str!("fixtures/sv_integer_control_test.harc");
+    for failing in [false, true] {
+        let path = outdir.join("control.harc");
+        let source = if failing {
+            source.replace("assert selected == 2", "assert selected == 99")
+        } else {
+            source.to_owned()
+        };
+        std::fs::write(&path, source).unwrap();
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_harc"))
+            .args(["sim", "--integer-semantics", "sv", "--top", "Top", "--sv"])
+            .arg(root.join("tests/dut/top_counter.sv"))
+            .arg(&path)
+            .arg("--outdir")
+            .arg(outdir.join("build"))
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.status.success(), !failing, "{text}");
+        assert!(text.contains("control selected=2 count=3 sum=4"), "{text}");
+        assert!(text.contains("ASSUME_ONLY"), "{text}");
+        if failing {
+            assert!(text.contains("CHECK_SELECTED=2"), "{text}");
+        } else {
+            assert!(!text.contains("CHECK_SELECTED"), "{text}");
+            assert!(!text.contains("shift context"), "{text}");
+        }
+    }
+    std::fs::remove_dir_all(outdir).unwrap();
+}
+
+#[test]
+fn unresolved_conditions_fail_closed_without_mutating_input() {
+    let source = include_str!("fixtures/sv_integer_control_test.harc");
+    let (mut program, file) = sv_input(source);
+    assert!(
+        lower::lower_program(&file).is_err(),
+        "legacy lowering must retain strict storage/peer fits"
+    );
+    assert!(tbir::emit(&program, &file, &EmitOpts::default()).is_err());
+    assert!(tbir::plan_split_tests(&program, &file, &EmitOpts::default(), "sv", 1).is_err());
+    assert!(tbir::common::plan_common_tests(&program, &EmitOpts::default(), "sv").is_err());
+    let before = format!("{program:?}");
+    tbir::emit(&program, &file, &sv_opts()).unwrap();
+    assert_eq!(before, format!("{program:?}"));
+    for function in &mut program.functions {
+        function.condition_sources.clear();
+    }
+    let error = tbir::emit(&program, &file, &sv_opts())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("condition source provenance"), "{error}");
 }

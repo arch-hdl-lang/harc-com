@@ -1519,7 +1519,15 @@ fn parse_file_source(path: &PathBuf, src: &str) -> Result<harc::ast::SourceFile>
 }
 
 fn validate_semantics(file: &harc::ast::SourceFile) -> Result<()> {
-    let diagnostics = harc::semantic::check(std::slice::from_ref(file));
+    validate_semantics_mode(file, false)
+}
+
+fn validate_semantics_mode(file: &harc::ast::SourceFile, sv_integer_locals: bool) -> Result<()> {
+    let diagnostics = if sv_integer_locals {
+        harc::semantic::check_sv_integer_locals(std::slice::from_ref(file))
+    } else {
+        harc::semantic::check(std::slice::from_ref(file))
+    };
     if diagnostics.is_empty() {
         return Ok(());
     }
@@ -1552,7 +1560,16 @@ fn validate_semantics(file: &harc::ast::SourceFile) -> Result<()> {
 }
 
 fn lower_tbir(file: &harc::ast::SourceFile) -> Result<harc::ir::TbProgram> {
-    harc::ir::lower::lower_program_diagnostic(file).map_err(|error| {
+    lower_tbir_mode(file, false)
+}
+
+fn lower_tbir_mode(file: &harc::ast::SourceFile, sv: bool) -> Result<harc::ir::TbProgram> {
+    let result = if sv {
+        harc::ir::lower::lower_program_sv_diagnostic(file)
+    } else {
+        harc::ir::lower::lower_program_diagnostic(file)
+    };
+    result.map_err(|error| {
         let source_id = error.source_id();
         let report = Report::new(error);
         match file.source_for_id(source_id) {
@@ -2951,7 +2968,7 @@ fn cmd_sim(
     let merge_started = Instant::now();
     let merged = harc::codegen::merge::merge_for_analysis(all_files, test.as_deref())
         .map_err(|e| miette::miette!("{}", e))?;
-    validate_semantics(&merged)?;
+    validate_semantics_mode(&merged, sv_integer_semantics)?;
     let merge_elapsed = merge_started.elapsed();
     // An ambient `HARC_TEST` selects the test at runtime exactly as
     // `--test` does, so it counts as a selection here too.
@@ -3245,7 +3262,7 @@ fn cmd_sim(
                         .map_err(|e| miette::miette!("{}", e))?
                 }
                 CodegenKind::Tbir => {
-                    let prog = lower_tbir(&codegen_source)?;
+                    let prog = lower_tbir_mode(&codegen_source, sv_integer_semantics)?;
                     uses_solver |= !prog.constraint_sites.is_empty();
                     harc::ir::verify::verify_program(&prog).map_err(|errs| {
                         let lines: Vec<String> = errs.iter().map(|e| format!("  - {e}")).collect();
