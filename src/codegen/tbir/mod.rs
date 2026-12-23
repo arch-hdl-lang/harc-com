@@ -629,9 +629,7 @@ fn emit_selected_tests(
     // defined first. Source order usually puts subs before the env, but
     // a user may declare the env first — so emit in dependency order
     // (DFS over `Sub` fields), mirroring v1's `topo_sort_component_indices`.
-    for component in &prog.components {
-        writeln!(out, "struct {};", component.name).ok();
-    }
+    emit_component_ref_declarations(&mut out, prog);
     for ci in component_emit_order(prog) {
         runtime::component_struct(
             &mut out,
@@ -2293,6 +2291,31 @@ fn record_emit_order(records: &[ir::RecordSchema]) -> Vec<usize> {
         visit(i, records, &mut visited, &mut order);
     }
     order
+}
+
+/// Pointer fields need declarations of their targets, even when the target
+/// owns the referring component. By-value fields still require full definitions.
+fn emit_component_ref_declarations(out: &mut String, prog: &TbProgram) {
+    let mut targets = std::collections::BTreeSet::new();
+    for component in &prog.components {
+        for field in &component.fields {
+            if !field.is_ref {
+                continue;
+            }
+            match &field.kind {
+                ir::ComponentFieldKind::Sub { component, .. } => {
+                    targets.insert(prog.components[component.index()].name.as_str());
+                }
+                ir::ComponentFieldKind::ScoreboardSub { scoreboard } => {
+                    targets.insert(prog.scoreboards[scoreboard.index()].name.as_str());
+                }
+                _ => unreachable!("validated component reference"),
+            }
+        }
+    }
+    for target in targets {
+        writeln!(out, "struct {target};").ok();
+    }
 }
 
 fn component_emit_order(prog: &TbProgram) -> Vec<usize> {

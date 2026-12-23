@@ -190,6 +190,7 @@ fn reference_cycle_simulates_in_both_layouts() {
     std::fs::write(&source, SOURCE).expect("write source");
     for (name, common, mt) in [
         ("standalone", false, false),
+        ("self_contained", false, false),
         ("common", true, false),
         ("standalone_mt", false, true),
         ("common_mt", true, true),
@@ -206,6 +207,13 @@ fn reference_cycle_simulates_in_both_layouts() {
             .arg(dir.join(name));
         if common {
             cmd.args(["--cpp-split", "tests", "--cpp-split-layout", "common"]);
+        } else if name == "self_contained" {
+            cmd.args([
+                "--cpp-split",
+                "tests",
+                "--cpp-split-layout",
+                "self-contained",
+            ]);
         }
         let output = cmd.output().expect("run simulation");
         assert!(

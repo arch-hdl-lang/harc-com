@@ -5624,12 +5624,7 @@ fn render_common_interface_template(plan: &CommonCppPlan) -> Result<String, Emit
         super::runtime::component_ref_helper(&mut out);
     }
     writeln!(out, "// === iface-begin ===").ok();
-    for component in &prog.components {
-        writeln!(out, "struct {};", component.name).ok();
-    }
-    for scoreboard in &prog.scoreboards {
-        writeln!(out, "struct {};", scoreboard.name).ok();
-    }
+    super::emit_component_ref_declarations(&mut out, prog);
     if !plan.extern_declarations.is_empty() {
         writeln!(
             out,
