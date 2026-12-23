@@ -1096,6 +1096,94 @@ end test NarrowTest
 }
 
 #[test]
+fn check_covergroup_bins_use_hooks_added_by_component_local_apply() {
+    let path = source_file(
+        "covergroup_bin_component_local_hook.harc",
+        r#"covergroup G @(branch.drv.observe(value) post)
+    count : cover value
+        bins
+            too_wide = [0 ..= 300]
+        end bins
+end covergroup G
+agent Leaf
+end agent Leaf
+package Observers
+    extend Leaf
+        hookable observe(value: uint<8>)
+        end observe
+    end extend Leaf
+end package Observers
+agent Branch
+    apply Observers
+    drv : Leaf
+end agent Branch
+test Example
+    let dut : Top
+    let branch : Branch
+    let cov : G
+end test Example
+"#,
+    );
+    let output = Command::new(harc_bin())
+        .arg("check")
+        .arg(&path)
+        .env("NO_COLOR", "1")
+        .env("HARC_NO_LEARN", "1")
+        .output()
+        .expect("run harc check");
+    let stderr = assert_source_diagnostic(&output, &path, 4, 31, "[0 ..= 300]", "type `uint<8>`");
+    assert_eq!(stderr.matches("E_COVER_BIN").count(), 1, "{stderr}");
+}
+
+#[test]
+fn check_covergroup_bins_deduplicates_interleaved_scoped_diagnostics() {
+    let path = source_file(
+        "covergroup_bin_scoped_dedup.harc",
+        r#"covergroup G @(drv.observe(value) post)
+    count : cover value
+        bins
+            too_wide = [0 ..= 300]
+        end bins
+end covergroup G
+agent Narrow
+    hookable observe(value: uint<4>)
+    end observe
+end agent Narrow
+agent Wide
+    hookable observe(value: uint<8>)
+    end observe
+end agent Wide
+package Empty
+end package Empty
+agent Unused
+    apply Empty
+end agent Unused
+test First
+    let dut : Top
+    let drv : Narrow
+    let cov : G
+end test First
+test Second
+    let dut : Top
+    let drv : Wide
+    let cov : G
+end test Second
+"#,
+    );
+    let output = Command::new(harc_bin())
+        .arg("check")
+        .arg(&path)
+        .env("NO_COLOR", "1")
+        .env("HARC_NO_LEARN", "1")
+        .output()
+        .expect("run harc check");
+    let stderr = assert_source_diagnostic(&output, &path, 4, 31, "[0 ..= 300]", "E_COVER_BIN");
+    assert_eq!(stderr.matches("E_COVER_BIN").count(), 2, "{stderr}");
+    assert!(stderr.contains("type `uint<4>`"), "{stderr}");
+    assert!(stderr.contains("type `uint<8>`"), "{stderr}");
+}
+
+#[test]
 fn check_accepts_covergroup_boundary_values_and_runtime_bounds() {
     let path = source_file(
         "valid_covergroup_bins.harc",
