@@ -13,6 +13,7 @@
 
 pub mod common;
 mod covergroup;
+pub(crate) use covergroup::{hook_field_key, source_coverpoint_shape};
 mod expr;
 mod func;
 mod runtime;
