@@ -50,6 +50,42 @@ fn constant(expr: &Expr, locals: &Constants) -> Option<u64> {
     }
 }
 
+#[derive(Default)]
+struct Arguments<'a> {
+    expressions: &'a [Expr],
+    values: Vec<Option<u64>>,
+}
+
+impl<'a> Arguments<'a> {
+    fn from_exprs(expressions: &'a [Expr], locals: &Constants) -> Self {
+        let values = expressions
+            .iter()
+            .map(|expr| constant(expr, locals))
+            .collect();
+        Self {
+            expressions,
+            values,
+        }
+    }
+}
+
+fn set_constant(locals: &mut Constants, local: LocalId, ty: &IrType, value: Option<u64>) {
+    let bits = match ty {
+        IrType::Unknown | IrType::UInt(None) => 64,
+        IrType::UInt(Some(bits)) => *bits,
+        IrType::Bool => 1,
+        _ => 0,
+    };
+    match value.filter(|v| bits != 0 && (bits >= 64 || *v < 1_u64 << bits)) {
+        Some(value) => {
+            locals.insert(local.0, value);
+        }
+        None => {
+            locals.remove(&local.0);
+        }
+    }
+}
+
 fn unknown() -> Path {
     vec!["@unknown".into()]
 }
@@ -316,6 +352,27 @@ impl Analysis<'_> {
         try_visit_expr_children(expr, &mut |child| self.expr(cx, state, constants, child))
     }
 
+    fn wait_predicates(
+        &self,
+        cx: &Context<'_>,
+        state: &State,
+        constants: &Constants,
+        predicates: &[PredSrc],
+        mode: WaitMode,
+    ) -> Result<Option<bool>, String> {
+        let short_circuit = matches!(mode, WaitMode::AnyOf);
+        let mut combined = Some(!short_circuit);
+        for predicate in predicates {
+            self.expr(cx, state, constants, &predicate.expr)?;
+            match constant(&predicate.expr, constants).map(|value| value != 0) {
+                Some(value) if value == short_circuit => return Ok(Some(value)),
+                None => combined = None,
+                _ => {}
+            }
+        }
+        Ok(combined)
+    }
+
     fn stmt(
         &self,
         cx: &Context<'_>,
@@ -341,7 +398,14 @@ impl Analysis<'_> {
                 if let Some(mut path) = self.base_path(cx, base) {
                     path.extend_from_slice(subpath);
                     if let Some(receiver) = self.resolve(cx, state, &path)? {
-                        self.emit(&receiver, event, args, cx, state, stack)?;
+                        self.emit(
+                            &receiver,
+                            event,
+                            &Arguments::from_exprs(args, constants),
+                            cx,
+                            state,
+                            stack,
+                        )?;
                     }
                 }
             }
@@ -398,28 +462,28 @@ impl Analysis<'_> {
             Stmt::ComponentCall {
                 base,
                 function,
+                method,
                 args,
                 ..
             } => {
                 if let Some(receiver) = self.base(cx, state, base)? {
-                    let method = match stmt {
-                        Stmt::ComponentCall { method, .. } => method,
-                        _ => unreachable!(),
-                    };
+                    let args = Arguments::from_exprs(args, constants);
                     self.hooks(
                         &receiver,
                         method,
                         crate::ast::HookSide::Pre,
+                        &args,
                         cx,
                         state,
                         stack,
                     )?;
-                    self.call(*function, Some(receiver), args, cx, state, stack)?;
+                    self.call(*function, Some(receiver), &args, cx, state, stack)?;
                     if let Some(receiver) = self.base(cx, state, base)? {
                         self.hooks(
                             &receiver,
                             method,
                             crate::ast::HookSide::Post,
+                            &args,
                             cx,
                             state,
                             stack,
@@ -456,7 +520,14 @@ impl Analysis<'_> {
                 }
             }
             Stmt::TestbenchCall { function, args, .. } => {
-                self.call(*function, None, args, cx, state, stack)?;
+                self.call(
+                    *function,
+                    None,
+                    &Arguments::from_exprs(args, constants),
+                    cx,
+                    state,
+                    stack,
+                )?;
             }
             _ => {}
         }
@@ -470,7 +541,7 @@ impl Analysis<'_> {
         &self,
         receiver: &Path,
         event: &str,
-        args: &[Expr],
+        args: &Arguments<'_>,
         cx: &Context<'_>,
         state: &mut State,
         stack: &mut Vec<FunctionId>,
@@ -482,7 +553,7 @@ impl Analysis<'_> {
         &self,
         receiver: &Path,
         event: &str,
-        args: &[Expr],
+        args: &Arguments<'_>,
         cx: &Context<'_>,
         state: &mut State,
         stack: &mut Vec<FunctionId>,
@@ -543,9 +614,25 @@ impl Analysis<'_> {
                         continue;
                     };
                     if let Some(m) = self.program.components[id.index()].method(method) {
-                        self.hooks(&sink, method, crate::ast::HookSide::Pre, cx, state, stack)?;
+                        self.hooks(
+                            &sink,
+                            method,
+                            crate::ast::HookSide::Pre,
+                            args,
+                            cx,
+                            state,
+                            stack,
+                        )?;
                         self.call(m.function, Some(sink.clone()), args, cx, state, stack)?;
-                        self.hooks(&sink, method, crate::ast::HookSide::Post, cx, state, stack)?;
+                        self.hooks(
+                            &sink,
+                            method,
+                            crate::ast::HookSide::Post,
+                            args,
+                            cx,
+                            state,
+                            stack,
+                        )?;
                     }
                 }
             }
@@ -555,6 +642,11 @@ impl Analysis<'_> {
             // listeners on this event still run at the emit.
             let mut pending = vec!["@pending".into(), event.into()];
             pending.extend_from_slice(receiver);
+            pending.extend(
+                args.values
+                    .iter()
+                    .map(|value| value.map(|v| v.to_string()).unwrap_or_default()),
+            );
             state.insert(pending, Vec::new());
         } else if !local {
             self.emit_handlers(receiver, event, args, cx, state, stack)?;
@@ -577,7 +669,7 @@ impl Analysis<'_> {
         &self,
         receiver: &[String],
         event: &str,
-        args: &[Expr],
+        args: &Arguments<'_>,
         cx: &Context<'_>,
         state: &mut State,
         stack: &mut Vec<FunctionId>,
@@ -607,6 +699,7 @@ impl Analysis<'_> {
         receiver: &Path,
         method: &str,
         side: crate::ast::HookSide,
+        args: &Arguments<'_>,
         cx: &Context<'_>,
         state: &mut State,
         stack: &mut Vec<FunctionId>,
@@ -625,7 +718,7 @@ impl Analysis<'_> {
             })
             .collect();
         for id in subscribers {
-            self.call(FunctionId(id), None, &[], cx, state, stack)?;
+            self.call(FunctionId(id), None, args, cx, state, stack)?;
         }
         Ok(())
     }
@@ -650,9 +743,13 @@ impl Analysis<'_> {
             .collect();
         for p in pending {
             state.remove(&p);
-            if p.len() >= 3 {
-                self.emit_handlers(&p[2..], &p[1], &[], cx, state, stack)?;
-            }
+            // Queued drivers are top-level instances; remaining fields
+            // encode the scalar payload facts from this particular emit.
+            let args = Arguments {
+                expressions: &[],
+                values: p[3..].iter().map(|value| value.parse().ok()).collect(),
+            };
+            self.emit_handlers(&p[2..3], &p[1], &args, cx, state, stack)?;
         }
         Ok(())
     }
@@ -661,7 +758,7 @@ impl Analysis<'_> {
         &self,
         id: FunctionId,
         receiver: Option<Path>,
-        args: &[Expr],
+        args: &Arguments<'_>,
         caller: &Context<'_>,
         state: &mut State,
         stack: &mut Vec<FunctionId>,
@@ -688,7 +785,7 @@ impl Analysis<'_> {
                 }
             }
         }
-        for (i, arg) in args.iter().enumerate() {
+        for (i, arg) in args.expressions.iter().enumerate() {
             if let Expr::ComponentValue { base } = arg {
                 if let Some(src) = self.base(caller, state, base)? {
                     let dst = vec![Self::local_name(id, LocalId(i as u32))];
@@ -696,7 +793,11 @@ impl Analysis<'_> {
                 }
             }
         }
-        let states = self.function(&cx, state.clone(), stack)?;
+        let mut constants = Constants::new();
+        for (i, (param, value)) in function.params.iter().zip(&args.values).enumerate() {
+            set_constant(&mut constants, LocalId(i as u32), &param.ty, *value);
+        }
+        let states = self.function(&cx, state.clone(), constants, stack)?;
         if self.steps.get() >= 50_000 {
             forget(state);
             return Ok(());
@@ -729,11 +830,12 @@ impl Analysis<'_> {
         &self,
         cx: &Context<'_>,
         initial: State,
+        constants: Constants,
         stack: &mut Vec<FunctionId>,
     ) -> Result<Vec<State>, String> {
         stack.push(cx.function.id);
         let result = (|| {
-            let mut work = VecDeque::from([(cx.function.entry, initial, Constants::new())]);
+            let mut work = VecDeque::from([(cx.function.entry, initial, constants)]);
             let mut seen = BTreeSet::new();
             let mut exits = BTreeSet::new();
             while let Some((block, mut state, mut constants)) = work.pop_front() {
@@ -752,34 +854,64 @@ impl Analysis<'_> {
                 };
                 for stmt in &block.stmts {
                     self.stmt(cx, &mut state, stmt, &constants, stack)?;
-                    if let Stmt::Assign(local, expr) = stmt {
-                        let ty = &cx.function.locals[local.index()].ty;
-                        // Only retain values which fit the local unchanged.
-                        let bits = match ty {
-                            IrType::Unknown | IrType::UInt(None) => 64,
-                            IrType::UInt(Some(bits)) => *bits,
-                            IrType::Bool => 1,
-                            _ => 0,
-                        };
-                        match constant(expr, &constants)
-                            .filter(|v| bits != 0 && (bits >= 64 || *v < 1_u64 << bits))
-                        {
-                            Some(value) => {
-                                constants.insert(local.0, value);
-                            }
-                            None => {
+                    match stmt {
+                        Stmt::Assign(local, expr) => {
+                            let value = constant(expr, &constants);
+                            set_constant(
+                                &mut constants,
+                                *local,
+                                &cx.function.locals[local.index()].ty,
+                                value,
+                            );
+                        }
+                        Stmt::DutRead(local, _)
+                        | Stmt::RecordRead { dest: local, .. }
+                        | Stmt::ComponentQueuePop { dest: local, .. }
+                        | Stmt::TbQueuePop { dest: local, .. }
+                        | Stmt::TransactorStateQueuePop { dest: local, .. }
+                        | Stmt::ScoreboardOp {
+                            op: ScoreboardOp::QueuePop { dest: local, .. },
+                            ..
+                        } => {
+                            constants.remove(&local.0);
+                        }
+                        Stmt::TransactorCall { dest, .. }
+                        | Stmt::TransactorSelfCall { dest, .. }
+                        | Stmt::ComponentCall { dest, .. }
+                        | Stmt::TestbenchCall { dest, .. } => {
+                            if let Some(local) = dest {
                                 constants.remove(&local.0);
                             }
                         }
-                    } else {
-                        // Other instructions can define locals, including
-                        // output slots written by calls and queue pops.
-                        constants.clear();
+                        Stmt::TlmFork(desc) => {
+                            if let Some(local) = desc.dest {
+                                constants.remove(&local.0);
+                            }
+                        }
+                        Stmt::TlmJoinAll(_) => constants.clear(),
+                        _ => {}
                     }
                 }
-                try_visit_terminator_exprs(&block.terminator, &mut |e| {
-                    self.expr(cx, &state, &constants, e)
-                })?;
+                let wait_ready = match &block.terminator {
+                    Terminator::WaitUntil { preds, mode, .. } => {
+                        self.wait_predicates(cx, &state, &constants, preds, *mode)?
+                    }
+                    Terminator::WaitUntilTimeout {
+                        preds,
+                        mode,
+                        cycles,
+                        ..
+                    } => {
+                        self.expr(cx, &state, &constants, cycles)?;
+                        self.wait_predicates(cx, &state, &constants, preds, *mode)?
+                    }
+                    _ => {
+                        try_visit_terminator_exprs(&block.terminator, &mut |expr| {
+                            self.expr(cx, &state, &constants, expr)
+                        })?;
+                        None
+                    }
+                };
                 match &block.terminator {
                     Terminator::WaitCycles(cycles, _, _)
                     | Terminator::WaitCyclesSync(cycles, _)
@@ -789,8 +921,10 @@ impl Analysis<'_> {
                     {
                         self.wait(cx, &mut state, stack)?;
                     }
-                    Terminator::WaitUntil { .. } => self.wait(cx, &mut state, stack)?,
-                    Terminator::WaitCycles(..)
+                    Terminator::WaitUntil { .. } | Terminator::WaitUntilTimeout { .. }
+                        if wait_ready == Some(true) => {}
+                    Terminator::WaitUntil { .. }
+                    | Terminator::WaitCycles(..)
                     | Terminator::WaitCyclesSync(..)
                     | Terminator::WaitTimePs(..)
                     | Terminator::WaitUntilTimeout { .. }
@@ -810,7 +944,14 @@ impl Analysis<'_> {
                         work.push_back((*next, state, Constants::new()))
                     }
                     Terminator::TbLifecycleCall { function, succ } => {
-                        self.call(*function, None, &[], cx, &mut state, stack)?;
+                        self.call(
+                            *function,
+                            None,
+                            &Arguments::default(),
+                            cx,
+                            &mut state,
+                            stack,
+                        )?;
                         work.push_back((*succ, state, Constants::new()));
                     }
                     Terminator::Branch(cond, yes, no) => match constant(cond, &constants) {
@@ -905,11 +1046,11 @@ pub fn validate(program: &TbProgram) -> Result<(), String> {
         // The check phase follows run on the same testbench instance.
         let run = &program.functions[test.run.index()];
         let cx = analysis.context(run, None);
-        let states = analysis.function(&cx, State::new(), &mut Vec::new())?;
+        let states = analysis.function(&cx, State::new(), Constants::new(), &mut Vec::new())?;
         if let Some(check) = test.check {
             let cx = analysis.context(&program.functions[check.index()], None);
             for state in states {
-                analysis.function(&cx, state, &mut Vec::new())?;
+                analysis.function(&cx, state, Constants::new(), &mut Vec::new())?;
             }
         }
     }

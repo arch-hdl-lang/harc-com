@@ -103,6 +103,10 @@ fn binding_flow_checks_paths_copies_and_control_flow() {
         ("        for i in 0 ..< 2\n            env.checker.sb = ref sb\n        end for\n        env.checker.record_error()", None),
         ("        for i in 0 ..< 0\n            env.checker.sb = ref sb\n        end for\n        env.checker.record_error()", Some("env.checker.sb")),
         ("        assert true or env.checker.sb.count == 0 else fail(\"unused ref\")", None),
+        ("        wait until any of true, env.checker.sb.count == 0", None),
+        ("        wait until any of false, env.checker.sb.count == 0", Some("env.checker.sb")),
+        ("        wait until all of false, env.checker.sb.count == 0", None),
+        ("        let never = false\n        env.checker.sb = ref sb\n        if never\n            other.checker.record_error()\n        end if", None),
         ("        env.checker.sb = ref sb\n        copy.checker = env.checker\n        copy.checker.record_error()", None),
         ("        env.checker.sb = ref sb\n        env.checker = other.checker\n        env.checker.record_error()", Some("env.checker.sb")),
         ("        other.checker.sb = ref env.checker.sb\n        env.checker.sb = ref sb", Some("env.checker.sb")),
@@ -113,6 +117,28 @@ fn binding_flow_checks_paths_copies_and_control_flow() {
         if let Some(path) = expected {
             let error = result.expect_err(body).to_string();
             assert!(error.contains("unbound component ref") && error.contains(path), "{body}: {error}");
+        } else {
+            result.expect(body);
+        }
+    }
+}
+
+#[test]
+fn binding_checks_propagate_scalar_callback_arguments() {
+    for (body, bound_needed) in [
+        ("        env.checker.record_error(false)", false),
+        ("        env.checker.record_error(true)", true),
+        ("        emit other.checker.request(0)", false),
+        ("        emit other.checker.request(1)", true),
+    ] {
+        let source = binding_flow(body).replace(
+            "    function record_error()\n        sb.increment()\n    end function record_error",
+            "    request : event<uint<8>>\n    on request(v)\n        record_error(v != 0)\n    end on\n    function record_error(enabled: bool)\n        if enabled\n            sb.increment()\n        end if\n    end function record_error",
+        );
+        let result = lower::lower_program(&merged(&source));
+        if bound_needed {
+            let path = if body.contains("emit") { "other.checker.sb" } else { "env.checker.sb" };
+            assert!(result.expect_err(body).to_string().contains(path));
         } else {
             result.expect(body);
         }

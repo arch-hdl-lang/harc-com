@@ -114,10 +114,34 @@ fn queued_binding_analysis_preserves_valid_timing() {
     let prefix = SOURCE.split("    run\n").next().unwrap();
     for body in [
         "        first.ticker = ref ticker\n        emit first.req(10)\n        wait 0 cycles\n        first.board = ref board\n        wait 2 cycles",
+        "        first.ticker = ref ticker\n        emit first.req(10)\n        wait until true\n        first.board = ref board\n        wait 2 cycles",
         "        first.ticker = ref ticker\n        first.board = ref board\n        emit first.req(10)\n        first = second\n        wait 2 cycles",
     ] {
         let source = format!("{prefix}    run\n{body}\n    end run\nend test SharedHandles\n");
         let file = merge_for_sim(vec![parse_source(&source).unwrap()], None).unwrap();
         lower_program(&file).expect(body);
+    }
+}
+
+
+#[test]
+fn queued_handler_binding_checks_propagate_constant_payload() {
+    use harc::codegen::merge::merge_for_sim;
+    use harc::ir::lower::lower_program;
+    use harc::parser::parse_source;
+
+    let prefix = SOURCE.split("    run\n").next().unwrap().replace(
+        "            board.record(v)",
+        "            if v != 0\n                board.record(v)\n            end if",
+    );
+    for (payload, bound_needed) in [(0, false), (1, true)] {
+        let source = format!("{prefix}    run\n        first.ticker = ref ticker\n        emit first.req({payload})\n        wait 2 cycles\n    end run\nend test SharedHandles\n");
+        let file = merge_for_sim(vec![parse_source(&source).unwrap()], None).unwrap();
+        let result = lower_program(&file);
+        if bound_needed {
+            assert!(result.expect_err("unbound board").to_string().contains("first.board"));
+        } else {
+            result.expect("disabled callback");
+        }
     }
 }
