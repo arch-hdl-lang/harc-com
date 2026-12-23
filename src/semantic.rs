@@ -274,7 +274,7 @@ fn check_internal(files: &[SourceFile], specialize: bool) -> Vec<Diagnostic> {
     })) {
         if let Ok(mut merged) = crate::codegen::merge::merge_for_check(files.to_vec()) {
             crate::component_namespace::fold_associated(&mut merged);
-            match crate::component_namespace::specialize_component_aspects(&mut merged, false) {
+            match crate::component_namespace::specialize_component_aspects_for_check(&mut merged) {
                 Ok(()) => {
                     // Check references using the effective component types.
                     // Keep the original check for components with no variant.

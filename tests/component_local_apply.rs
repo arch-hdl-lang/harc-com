@@ -525,3 +525,44 @@ end test Example
     verify::verify_program(&program).unwrap();
     harc::codegen::cpp_tb::emit(&merged).unwrap();
 }
+
+#[test]
+fn checker_resolves_owned_aspects_in_unused_components() {
+    let declarations = r#"agent Leaf
+end agent Leaf
+package Add
+    extend Leaf
+        function exposed() -> uint<8>
+            return 3
+        end function exposed
+    end extend Leaf
+end package Add
+agent Branch
+    apply Add
+    leaf : Leaf
+end agent Branch
+agent Wrapper
+    branch : Branch
+    function get() -> uint<8>
+        return branch.leaf.exposed()
+    end function get
+end agent Wrapper
+"#;
+    for tests in ["", "test Unrelated\n    let dut : Top\nend test Unrelated\n"] {
+        let source = format!("{declarations}{tests}");
+        let diagnostics = semantic::check(&[parse(&source)]);
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+
+        let inactive = source
+            .replace("    branch : Branch", "    leaf : Leaf")
+            .replace("branch.leaf.exposed()", "leaf.exposed()");
+        let diagnostics = semantic::check(&[parse(&inactive)]);
+        assert!(diagnostics.iter().any(|d| d.code == "E_MEMBER" && d.message.contains("exposed")),
+            "{diagnostics:#?}");
+    }
+
+    let source = format!("{declarations}test Unrelated\n    let dut : Top\nend test Unrelated\n");
+    let mut merged = merge::merge_for_sim(vec![parse(&source)], None).unwrap();
+    harc::component_namespace::specialize_component_aspects(&mut merged, false).unwrap();
+    assert!(!merged.items.iter().any(|item| matches!(item, harc::ast::Item::Agent(_))));
+}

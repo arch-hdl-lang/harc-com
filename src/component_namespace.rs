@@ -1632,6 +1632,20 @@ pub fn specialize_component_aspects(
     file: &mut SourceFile,
     order_native_methods: bool,
 ) -> Result<(), NamespaceError> {
+    specialize_component_aspects_with_roots(file, order_native_methods, false)
+}
+
+pub(crate) fn specialize_component_aspects_for_check(
+    file: &mut SourceFile,
+) -> Result<(), NamespaceError> {
+    specialize_component_aspects_with_roots(file, false, true)
+}
+
+fn specialize_component_aspects_with_roots(
+    file: &mut SourceFile,
+    order_native_methods: bool,
+    check_unused: bool,
+) -> Result<(), NamespaceError> {
     type AspectPackages = HashMap<String, Vec<(Item, SourceId)>>;
     type SourcedExtension = (ExtendDecl, SourceId, String);
     for (i, item) in file.items.iter().enumerate() {
@@ -2470,6 +2484,20 @@ pub fn specialize_component_aspects(
         }
         test.items = keep_items;
         test.item_sources = keep_sources;
+    }
+    if let (true, Some(discovery)) = (check_unused, &discovery) {
+        // Check source declarations without instances in an empty inherited
+        // scope. Components reached by tests already have variants in their
+        // actual activation scopes, and backends only emit reachable variants.
+        let instantiated: HashSet<_> = variants.values()
+            .flat_map(|registry| registry.names.keys().map(String::as_str))
+            .collect();
+        let roots = originals.iter()
+            .map(|(item, _)| &component_name(item).unwrap().name)
+            .filter(|name| !instantiated.contains(name.as_str()))
+            .cloned()
+            .collect();
+        generate_local_variants(discovery, &[], roots, &mut variants, &mut additions)?;
     }
     let mut kept = Vec::new();
     let mut sources = Vec::new();
