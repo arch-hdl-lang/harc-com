@@ -1046,6 +1046,7 @@ fn concrete_component_instances(
             ))
         })?;
         for field in &schema.fields {
+            if field.is_ref { continue; }
             if let crate::ir::ComponentFieldKind::Sub {
                 component: child, ..
             } = field.kind

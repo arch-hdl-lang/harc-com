@@ -61,6 +61,7 @@ pub(in crate::codegen::tbir) fn emit_component_covergroup_registrations(
 ) -> Result<(), EmitError> {
     let schema = &prog.components[component.index()];
     for field in &schema.fields {
+        if field.is_ref { continue; }
         match &field.kind {
             ir::ComponentFieldKind::Covgroup { covgroup } => {
                 let cov = &prog.covgroups[covgroup.index()];
@@ -171,6 +172,7 @@ pub(super) fn emit_component_dut_bindings(
     })?;
     let pad = INDENT.repeat(depth);
     for field in &schema.fields {
+        if field.is_ref { continue; }
         match &field.kind {
             ir::ComponentFieldKind::Dut {
                 dut_type: field_type,
@@ -627,6 +629,9 @@ fn emit_selected_tests(
     // defined first. Source order usually puts subs before the env, but
     // a user may declare the env first — so emit in dependency order
     // (DFS over `Sub` fields), mirroring v1's `topo_sort_component_indices`.
+    for component in &prog.components {
+        writeln!(out, "struct {};", component.name).ok();
+    }
     for ci in component_emit_order(prog) {
         runtime::component_struct(
             &mut out,
@@ -2300,6 +2305,7 @@ fn component_emit_order(prog: &TbProgram) -> Vec<usize> {
         }
         visited[i] = true;
         for f in &prog.components[i].fields {
+            if f.is_ref { continue; }
             if let ir::ComponentFieldKind::Sub { component, .. } = &f.kind {
                 visit(component.index(), prog, visited, order);
             }
@@ -2588,6 +2594,7 @@ fn emit_component_runtime_reset(
         }
     }
     for field in &comp.fields {
+        if field.is_ref { continue; }
         match &field.kind {
             ir::ComponentFieldKind::Event { .. } => {
                 writeln!(out, "{pad}{inst_path}.{}.clear();", field.name).ok();

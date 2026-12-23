@@ -6749,6 +6749,7 @@ impl super::FuncBuilder<'_> {
         let comp = &self.ctx.components[cid.index()];
         let mut found_sub = false;
         for f in &comp.fields {
+            if f.is_ref { continue; }
             match &f.kind {
                 ComponentFieldKind::Sub { component, .. } => {
                     found_sub = true;
@@ -6772,6 +6773,58 @@ impl super::FuncBuilder<'_> {
         }
         stack.remove(&cid);
     }
+}
+
+/// Reject infinitely sized components while permitting cycles through refs.
+pub(crate) fn validate_owned_component_cycles(
+    components: &[crate::ir::ComponentSchema],
+) -> Result<(), LowerError> {
+    fn visit(
+        id: ComponentId,
+        components: &[crate::ir::ComponentSchema],
+        state: &mut [u8],
+        stack: &mut Vec<ComponentId>,
+    ) -> Result<(), LowerError> {
+        if state[id.index()] == 2 {
+            return Ok(());
+        }
+        if state[id.index()] == 1 {
+            let start = stack.iter().position(|entry| *entry == id).unwrap_or(0);
+            let mut names: Vec<&str> = stack[start..]
+                .iter()
+                .map(|entry| components[entry.index()].name.as_str())
+                .collect();
+            names.push(&components[id.index()].name);
+            return Err(LowerError::Invalid(format!(
+                "by-value component cycle: {}",
+                names.join(" -> ")
+            )));
+        }
+        state[id.index()] = 1;
+        stack.push(id);
+        for field in &components[id.index()].fields {
+            if field.is_ref {
+                continue;
+            }
+            if let ComponentFieldKind::Sub { component, .. } = field.kind {
+                visit(component, components, state, stack)?;
+            }
+        }
+        stack.pop();
+        state[id.index()] = 2;
+        Ok(())
+    }
+    let mut state = vec![0; components.len()];
+    let mut stack = Vec::new();
+    for index in 0..components.len() {
+        visit(
+            ComponentId(index as u32),
+            components,
+            &mut state,
+            &mut stack,
+        )?;
+    }
+    Ok(())
 }
 
 fn path_str(p: &crate::ast::Path) -> String {
