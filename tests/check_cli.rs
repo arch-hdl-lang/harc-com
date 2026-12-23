@@ -992,3 +992,292 @@ fn check_accepts_library_only_source_without_backend_lowering() {
     let output = Command::new(harc_bin()).arg("check").arg(path).env("HARC_NO_LEARN", "1").output().unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
 }
+
+#[test]
+fn check_reports_each_out_of_range_covergroup_bound_in_its_source_file() {
+    let coverage = source_file(
+        "invalid_covergroup_bins.harc",
+        r#"covergroup G @(drv.observe(cmd, s) post)
+    count : cover cmd.count
+        bins
+            high = {[2 ..= 300], {-1}}
+            folded = [..= LIMIT + 1]
+        end bins
+    signed_count : cover s
+        bins
+            too_small = [-129 ..<]
+        end bins
+end covergroup G
+"#,
+    );
+    let bench = source_file(
+        "bin_fit_bench.harc",
+        r#"const LIMIT = 255
+transaction Command
+    count : uint<8>
+end transaction Command
+transactor Driver
+    dut : Top
+    when active
+        hookable observe(cmd: Command, s: sint<8>)
+            wait 1 cycle
+        end observe
+    end when
+end transactor Driver
+testbench Tb
+    dut : Top
+    drv : Driver active
+    cov : G
+end testbench Tb
+"#,
+    );
+    let output = Command::new(harc_bin())
+        .arg("check")
+        .args([&coverage, &bench])
+        .env("NO_COLOR", "1")
+        .env("HARC_NO_LEARN", "1")
+        .output()
+        .expect("run harc check");
+    for (line, column, snippet, message) in [
+        (4, 28, "high = {[2 ..= 300], {-1}}", "the bin value 300"),
+        (4, 35, "high = {[2 ..= 300], {-1}}", "the bin value -1"),
+        (5, 27, "folded = [..= LIMIT + 1]", "the bin value 256"),
+        (9, 26, "too_small = [-129 ..<]", "value -129"),
+    ] {
+        assert_source_diagnostic(&output, &coverage, line, column, snippet, message);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(stderr.matches("E_COVER_BIN").count(), 4, "{stderr}");
+    assert!(stderr.contains("type `sint<8>`"), "{stderr}");
+}
+
+#[test]
+fn check_covergroup_bins_use_the_receiver_type_of_each_instance() {
+    let path = source_file(
+        "covergroup_bin_instance_types.harc",
+        r#"covergroup G @(drv.observe(value) post)
+    count : cover value
+        bins
+            range_ok_for_wide = [0 ..= 300]
+        end bins
+end covergroup G
+scoreboard Wide
+    hookable observe(value: uint<16>)
+    end observe
+end scoreboard Wide
+scoreboard Narrow
+    hookable observe(value: uint<8>)
+    end observe
+end scoreboard Narrow
+testbench WideTb
+    drv : Wide
+    cov : G
+end testbench WideTb
+test NarrowTest
+    let dut : Top
+    let cov : G
+    let drv : Narrow
+    run
+        drv.observe(0)
+    end run
+end test NarrowTest
+"#,
+    );
+    let output = Command::new(harc_bin())
+        .arg("check")
+        .arg(&path)
+        .env("NO_COLOR", "1")
+        .env("HARC_NO_LEARN", "1")
+        .output()
+        .expect("run harc check");
+    let stderr = assert_source_diagnostic(&output, &path, 4, 40, "[0 ..= 300]", "value 300");
+    assert_eq!(stderr.matches("E_COVER_BIN").count(), 1, "{stderr}");
+    assert!(stderr.contains("type `uint<8>`"), "{stderr}");
+}
+
+#[test]
+fn check_covergroup_bins_use_hooks_added_by_component_local_apply() {
+    let path = source_file(
+        "covergroup_bin_component_local_hook.harc",
+        r#"covergroup G @(branch.drv.observe(value) post)
+    count : cover value
+        bins
+            too_wide = [0 ..= 300]
+        end bins
+end covergroup G
+agent Leaf
+end agent Leaf
+package Observers
+    extend Leaf
+        hookable observe(value: uint<8>)
+        end observe
+    end extend Leaf
+end package Observers
+agent Branch
+    apply Observers
+    drv : Leaf
+end agent Branch
+test Example
+    let dut : Top
+    let branch : Branch
+    let cov : G
+end test Example
+"#,
+    );
+    let output = Command::new(harc_bin())
+        .arg("check")
+        .arg(&path)
+        .env("NO_COLOR", "1")
+        .env("HARC_NO_LEARN", "1")
+        .output()
+        .expect("run harc check");
+    let stderr = assert_source_diagnostic(&output, &path, 4, 31, "[0 ..= 300]", "type `uint<8>`");
+    assert_eq!(stderr.matches("E_COVER_BIN").count(), 1, "{stderr}");
+}
+
+#[test]
+fn check_accepts_covergroup_boundary_values_and_runtime_bounds() {
+    let path = source_file(
+        "valid_covergroup_bins.harc",
+        r#"const value = 1000
+covergroup G @(drv.observe(value, s, host_value) post)
+    narrow : cover value.trunc<4>()
+        bins
+            exact_limits = {0, 4'hF}
+            runtime_bounds = [0 ..= value]
+            sized_sum = {64'h8000000000000000 + 64'h8000000000000000}
+        end bins
+    signed_count : cover s
+        bins
+            limits = [-128 ..= 127]
+        end bins
+    host : cover host_value
+        bins
+            negative = {-1}
+        end bins
+    external : cover (dut.ready << 1)
+        bins
+            port_value = {300}
+        end bins
+end covergroup G
+scoreboard Observer
+    hookable observe(value: uint<8>, s: sint<8>, host_value: int)
+    end observe
+end scoreboard Observer
+testbench Tb
+    drv : Observer
+    cov : G
+end testbench Tb
+"#,
+    );
+    let output = Command::new(harc_bin())
+        .arg("check")
+        .arg(&path)
+        .env("NO_COLOR", "1")
+        .env("HARC_NO_LEARN", "1")
+        .output()
+        .expect("run harc check");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn check_reports_out_of_range_bins_for_a_typed_clock_sample() {
+    let path = source_file(
+        "clock_covergroup_bin_fit.harc",
+        r#"covergroup G @(posedge dut.clk)
+    sample : cover (0 as uint<4>)
+        bins
+            overflow = {16}
+        end bins
+end covergroup G
+"#,
+    );
+    let output = Command::new(harc_bin())
+        .arg("check")
+        .arg(&path)
+        .env("NO_COLOR", "1")
+        .env("HARC_NO_LEARN", "1")
+        .output()
+        .expect("run harc check");
+    assert_source_diagnostic(&output, &path, 4, 25, "overflow = {16}", "16 does not fit");
+}
+
+#[test]
+fn check_reports_out_of_range_bins_for_a_pure_helper_sample() {
+    let path = source_file(
+        "helper_covergroup_bin_fit.harc",
+        r#"function sample() -> uint<8>
+    let value : uint<8> = 1
+    return value
+end function sample
+
+covergroup G
+    point : cover sample()
+        bins
+            overflow = {256}
+        end bins
+end covergroup G
+"#,
+    );
+    let output = Command::new(harc_bin())
+        .arg("check")
+        .arg(&path)
+        .env("NO_COLOR", "1")
+        .env("HARC_NO_LEARN", "1")
+        .output()
+        .expect("run harc check");
+    assert_source_diagnostic(&output, &path, 9, 25, "overflow = {256}", "does not fit");
+}
+
+#[test]
+fn check_reports_out_of_range_bins_for_enum_and_vector_fields() {
+    let path = source_file(
+        "record_covergroup_bin_fit.harc",
+        r#"enum Mode { Idle, Busy }
+transaction Command
+    mode : Mode
+    bytes : Vec<uint<4>, 2>
+end transaction Command
+covergroup G @(drv.observe(cmd) post)
+    mode : cover cmd.mode
+        bins
+            overflow = {0x8000000000000000}
+        end bins
+    nibble : cover cmd.bytes[0]
+        bins
+            overflow = {16}
+        end bins
+end covergroup G
+scoreboard Observer
+    hookable observe(cmd: Command)
+    end observe
+end scoreboard Observer
+testbench Tb
+    drv : Observer
+    cov : G
+end testbench Tb
+"#,
+    );
+    let output = Command::new(harc_bin())
+        .arg("check")
+        .arg(&path)
+        .env("NO_COLOR", "1")
+        .env("HARC_NO_LEARN", "1")
+        .output()
+        .expect("run harc check");
+    let stderr = assert_source_diagnostic(
+        &output,
+        &path,
+        9,
+        25,
+        "overflow = {0x8000000000000000}",
+        "9223372036854775808",
+    );
+    assert_source_diagnostic(&output, &path, 13, 25, "overflow = {16}", "uint<4>");
+    assert!(stderr.contains("type `sint<64>`"), "{stderr}");
+    assert_eq!(stderr.matches("E_COVER_BIN").count(), 2, "{stderr}");
+}

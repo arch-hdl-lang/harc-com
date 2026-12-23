@@ -2,10 +2,12 @@
 //! known user callables are checked before any backend lowering.
 use crate::exact_int::ExactInt;
 use crate::ir::lower::{
-    check_const_decl_type, fold_source_const, fold_source_scalar, ConstFoldErr, ConstVal,
+    check_const_decl_type, fold_source_const, fold_source_scalar, helpers::HelperRegistry,
+    ConstFoldErr, ConstVal, LowerDiagnosticRecorder,
 };
 use crate::{ast::*, lexer::Span};
 use std::collections::{BTreeMap, HashMap};
+mod covergroups;
 mod numeric;
 
 #[derive(Debug, Clone)]
@@ -118,7 +120,7 @@ struct Signature {
 }
 type Scope = BTreeMap<String, Ty>;
 #[derive(Default)]
-struct Checker {
+struct Checker<'a> {
     in_constraint: bool,
     strict_component_variants: bool,
     globals: Scope,
@@ -135,6 +137,10 @@ struct Checker {
     constants: HashMap<String, ConstVal>,
     return_type: Option<Ty>,
     functions: HashMap<String, FunctionDecl>,
+    extern_functions: HashMap<String, &'a ExternFnDecl>,
+    covergroups: BTreeMap<String, (&'a CovergroupDecl, SourceId)>,
+    cover_helpers: HelperRegistry<'a>,
+    enum_names: std::collections::BTreeSet<String>,
 }
 /// Check all supplied files together, preserving their original source spans.
 pub fn check(files: &[SourceFile]) -> Vec<Diagnostic> {
@@ -155,7 +161,19 @@ fn check_internal(files: &[SourceFile], specialize: bool) -> Vec<Diagnostic> {
             }
         }
     }
-    let mut c = Checker { strict_component_variants: !specialize, ..Checker::default() };
+    let mut c = Checker {
+        strict_component_variants: !specialize,
+        ..Checker::default()
+    };
+    if files.iter().any(|file| {
+        file.items.iter().any(|item| matches!(item, Item::Covergroup(_)))
+    }) {
+        // Helper classification also serves the sampler. An unsupported
+        // helper body does not block checking independent coverpoints.
+        c.cover_helpers =
+            HelperRegistry::build_for_sources(files, &LowerDiagnosticRecorder::default())
+                .unwrap_or_default();
+    }
     for file in files {
         for (i, item) in file.items.iter().enumerate() {
             index_packages(std::slice::from_ref(item), "", file.item_source(i), &mut c.packages);
@@ -347,7 +365,8 @@ fn check_internal(files: &[SourceFile], specialize: bool) -> Vec<Diagnostic> {
                             *source == d.site.source_id && span.start <= d.site.span.start && d.site.span.start <= span.end)
                     });
                     c.errors.extend(scoped.into_iter().filter(|d| matches!(d.code,
-                        "E_MEMBER" | "E_NAME" | "E_VARIANT" | "E_SCALAR" | "E_ARGUMENT_TYPE" | "E_ARGUMENT_BINDING" | "E_ARITY")));
+                        "E_MEMBER" | "E_NAME" | "E_VARIANT" | "E_SCALAR" | "E_ARGUMENT_TYPE"
+                            | "E_ARGUMENT_BINDING" | "E_ARITY" | "E_COVER_BIN")));
                 }
                 Err(e) => c.errors.push(Diagnostic {
                     code: if e.message.starts_with("private component member") { "E_PRIVATE" }
@@ -373,7 +392,7 @@ fn check_internal(files: &[SourceFile], specialize: bool) -> Vec<Diagnostic> {
 pub(crate) fn check_variant_types(file: &SourceFile) -> Option<Diagnostic> {
     check_internal(std::slice::from_ref(file), false).into_iter().find(|d| d.code == "E_VARIANT")
 }
-impl Checker {
+impl<'a> Checker<'a> {
     fn fold_constants(&mut self, items: &[Item]) {
         for item in items {
             match item {
@@ -614,13 +633,19 @@ impl Checker {
             .or_default()
             .extend(members);
     }
-    fn collect(&mut self, item: &Item) {
+    fn collect(&mut self, item: &'a Item) {
         match item {
             Item::Function(f) => {
                 self.signature(f.name.name.clone(), &f.name, &f.params, &f.return_ty)
             }
             Item::ExternFn(f) => {
-                self.signature(f.name.name.clone(), &f.name, &f.params, &f.return_ty)
+                self.signature(f.name.name.clone(), &f.name, &f.params, &f.return_ty);
+                self.extern_functions.insert(f.name.name.clone(), f);
+            }
+            Item::Covergroup(group) => {
+                self.covergroups
+                    .insert(group.name.name.clone(), (group, self.source));
+                self.globals.insert(group.name.name.clone(), Ty::Unknown);
             }
             Item::Tseq(f) => self.signature(f.name.name.clone(), &f.name, &f.params, &f.return_ty),
             Item::Const(f) => {
@@ -647,6 +672,7 @@ impl Checker {
                 }
             }
             Item::Enum(e) => {
+                self.enum_names.insert(e.name.name.clone());
                 for v in &e.variants {
                     self.globals
                         .insert(v.name.clone(), Ty::Named(e.name.name.clone()));
@@ -960,7 +986,12 @@ impl Checker {
                 for (i, item) in t.items.iter().enumerate() {
                     self.source = t.item_source(i);
                     match item {
-                        TestItem::Let(l) => self.let_stmt(l, &mut scope),
+                        TestItem::Let(l) => {
+                            if let Some(t) = &l.ty {
+                                self.check_covergroup_instance(t, &captures);
+                            }
+                            self.let_stmt(l, &mut scope);
+                        }
                         TestItem::Clock(c) => {
                             self.expr(&c.period, &scope);
                             scope.insert(c.name.name.clone(), Ty::Unknown);
@@ -1011,6 +1042,13 @@ impl Checker {
                     }
                 }
                 self.record_body(&t.body, &scope);
+            }
+            Item::Covergroup(group)
+                if !matches!(group.trigger, Some(CoverTrigger::Hook { .. })) =>
+            {
+                let errors =
+                    self.covergroup_bin_diagnostics(group, self.source, &[], &HashMap::new());
+                self.errors.extend(errors);
             }
             Item::Const(_) => {} // Exact source folding already checked this initializer.
             Item::Package(p) => {
@@ -1084,6 +1122,7 @@ impl Checker {
         for item in items {
             match item {
                 ComponentItem::Field(f) => {
+                    self.check_covergroup_instance(&f.ty, &scope);
                     if let Some(e) = &f.default {
                         let actual = self.expr(e, &scope);
                         self.fit(&self.type_of(&f.ty), &actual, e.span);
@@ -1182,7 +1221,12 @@ impl Checker {
     }
     fn stmt(&mut self, s: &Stmt, scope: &mut Scope) {
         match &s.kind {
-            StmtKind::Let(l) => self.let_stmt(l, scope),
+            StmtKind::Let(l) => {
+                if let Some(t) = &l.ty {
+                    self.check_covergroup_instance(t, scope);
+                }
+                self.let_stmt(l, scope);
+            }
             StmtKind::Expr(e) | StmtKind::Yield(e) | StmtKind::Release(e) => {
                 self.expr(e, scope);
             }
