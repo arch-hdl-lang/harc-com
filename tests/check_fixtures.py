@@ -17,7 +17,7 @@ COMPANIONS = {
     "axilite_event_test.harc": ["axilite_regs_test.harc"],
     "axilite_sb_test.harc": ["axilite_regs_test.harc"],
 }
-# These are intentionally invalid source examples, retained by parser/codegen
+# These fixtures intentionally fail the default source check and are retained by parser/codegen
 # regressions (see docs/tbir-coverage.md). Require their precise rejection;
 # accepting them, crashing, or failing for a different reason is a CI failure.
 REJECTIONS = {
@@ -25,6 +25,8 @@ REJECTIONS = {
     "axilite_cov_test.harc": "E_NAME: unknown identifier `cov`",  # omitted covergroup member
     "axilite_event_test.harc": "E_NAME: unknown identifier `sb`",  # omitted scoreboard member
     "axilite_sb_test.harc": "E_NAME: unknown identifier `sb`",  # omitted scoreboard member
+    # This fixture is exercised successfully by the opt-in SV simulation tests.
+    "sv_integer_control_test.harc": "E_SCALAR: narrowing a 9-bit value to 8 bits requires an explicit cast or width method",
     "transactor_hookable_call_graph_edge_test.harc": "E_MEMBER: unknown method `produce_value` on `HelperCommon`",  # deliberately synthetic topo-sort input
 }
 

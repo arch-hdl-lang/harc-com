@@ -743,8 +743,11 @@ fn extend_qualifier_resolves_relative_to_the_enclosing_package_first() {
 }
 
 #[test]
-fn extend_qualifier_error_explains_use_imports_carry_only_buses() {
+fn extend_qualifier_requires_a_declared_package_after_import() {
     let dir = scratch("extend_use");
+    // The import resolves successfully, but a bus named P does not
+    // declare the package needed by the qualified extension.
+    write(&dir, "P.harc", "bus P\nend bus P\n");
     let src = write(
         &dir,
         "use.harc",
@@ -754,9 +757,25 @@ fn extend_qualifier_error_explains_use_imports_carry_only_buses() {
     let out = check(&src);
     assert!(!out.status.success(), "{}", text(&out));
     let msg = text(&out);
-    assert!(msg.contains("`use P` does not make package `P` visible"), "{msg}");
-    assert!(msg.contains("`use` imports only carry buses"), "{msg}");
-    assert!(msg.contains("pass the file declaring package `P`"), "{msg}");
+    assert!(msg.contains("`use P` does not declare package `P`"), "{msg}");
+    assert!(msg.contains("pass the source declaring package `P`"), "{msg}");
+    assert!(!msg.contains("unresolved import"), "{msg}");
+
+    // A HARC source can declare packages. The same import now resolves
+    // the qualified extension, and a missing nested package is diagnosed
+    // without claiming that the already declared root is invisible.
+    write(
+        &dir,
+        "P.harc",
+        "package P\n package Q\n  transaction Txn\n   len : uint<8>\n  end transaction Txn\n end package Q\nend package P\n",
+    );
+    let out = check(&src);
+    assert!(out.status.success(), "{}", text(&out));
+    write(&dir, "P.harc", "package P\nend package P\n");
+    let out = check(&src);
+    let msg = text(&out);
+    assert!(!out.status.success() && msg.contains("P.Q"), "{msg}");
+    assert!(!msg.contains("does not declare package `P`"), "{msg}");
 }
 
 #[test]

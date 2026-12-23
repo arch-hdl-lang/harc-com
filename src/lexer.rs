@@ -492,6 +492,10 @@ pub enum TokenKind {
     Shr,
     #[token("::")]
     ColonColon,
+    #[token("..<")]
+    DotDotLt,
+    #[token("..=")]
+    DotDotEq,
     #[token("..")]
     DotDot,
     #[token(".")]
@@ -745,6 +749,8 @@ impl fmt::Display for TokenKind {
             Shr => write!(f, ">>"),
             ColonColon => write!(f, "::"),
             DotDot => write!(f, ".."),
+            DotDotLt => write!(f, "..<"),
+            DotDotEq => write!(f, "..="),
             Dot => write!(f, "."),
             Colon => write!(f, ":"),
             ColonSlash => write!(f, ":/"),

@@ -196,7 +196,7 @@ pub(crate) fn lower_covergroup(
 /// (`validate_cover_hook_trigger`); the receiver path is resolved later
 /// by the `covergroup_hooks` pass. Returns the field-access path
 /// leading to the method (e.g. `["drv"]` for `drv.send(t)`).
-fn lower_hook_call(group: &str, call: &AstExpr) -> Result<(Vec<String>, String), LowerError> {
+pub(crate) fn lower_hook_call(group: &str, call: &AstExpr) -> Result<(Vec<String>, String), LowerError> {
     let ExprKind::Call { callee, .. } = &*call.kind else {
         // PARSER-GUARDED, so unreachable: `validate_cover_hook_trigger`
         // refuses a non-call trigger first, with "covergroup hook
@@ -283,7 +283,7 @@ fn lower_hook_call(group: &str, call: &AstExpr) -> Result<(Vec<String>, String),
 /// args are bare identifiers, so this is a straightforward extraction;
 /// any non-ident is a parser/lowering invariant break, surfaced as a
 /// clear unsupported error rather than silently dropped.
-fn hook_call_arg_names(group: &str, call: &AstExpr) -> Result<Vec<String>, LowerError> {
+pub(crate) fn hook_call_arg_names(group: &str, call: &AstExpr) -> Result<Vec<String>, LowerError> {
     let ExprKind::Call { args, .. } = &*call.kind else {
         // PARSER-GUARDED, same as the sibling in `lower_hook_call`.
         return Err(LowerError::Invalid(format!(
@@ -448,7 +448,7 @@ fn cover_wrap_operand_width(expr: &AstExpr) -> Option<u32> {
 /// phrase through the nested `cover_const_u32` /
 /// `cover_infer_expr_width` / `cover_width_arg` helpers, which build
 /// their own "point `{point}`" messages.
-fn lower_point_target(
+pub(crate) fn lower_point_target(
     group: &str,
     point: &str,
     target: &AstExpr,
@@ -1023,6 +1023,7 @@ fn lower_point_target(
                             consts,
                         )?;
                         let kind = match name.name.as_str() {
+                            "trunc" if src_width.is_none() => WidthCastKind::TruncMethod,
                             "trunc" => WidthCastKind::Trunc,
                             "zext" => WidthCastKind::Zext,
                             "sext" => WidthCastKind::Sext,
@@ -1103,16 +1104,16 @@ fn cover_lowered_signed(e: &Expr) -> bool {
     }
 }
 
-/// The width-method direction rule (`.zext<N>()` / `.sext<N>()` must not
-/// narrow) for a receiver whose width only the emitter knows — a hook
-/// parameter, its record field, a DUT port. Same rule and wording as
-/// procedural code and `cover_width_arg`.
-pub(crate) fn late_extension_direction_violation(
+/// Check a width method once the emitter knows the receiver width, such as
+/// for a hook parameter, a field of its record, or a DUT port. Ordinary
+/// unsigned casts and internal masks use `Trunc` and have no direction rule.
+pub(crate) fn late_width_method_direction_violation(
     kind: WidthCastKind,
     width: u32,
     src_width: u32,
 ) -> Option<String> {
     let method = match kind {
+        WidthCastKind::TruncMethod => "trunc",
         WidthCastKind::Zext => "zext",
         WidthCastKind::Sext => "sext",
         WidthCastKind::Trunc | WidthCastKind::Resize => return None,
@@ -1570,7 +1571,7 @@ fn substitute_cover_helper_params(
             visit(then_branch);
             visit(else_branch);
         }
-        ExprKind::RangeLit { lo, hi } => {
+        ExprKind::RangeLit { lo, hi, .. } => {
             if let Some(lo) = lo {
                 visit(lo);
             }
@@ -1994,7 +1995,7 @@ fn reject_ambiguous_variant_use(
                 walk(then_branch, ambiguous_variants, hook_params, found);
                 walk(else_branch, ambiguous_variants, hook_params, found);
             }
-            ExprKind::RangeLit { lo, hi } => {
+            ExprKind::RangeLit { lo, hi, .. } => {
                 if let Some(e) = lo {
                     walk(e, ambiguous_variants, hook_params, found);
                 }
@@ -2374,13 +2375,21 @@ pub(crate) fn lower_bin_values(
         ExprKind::Paren(inner) => {
             lower_bin_values(group, bin, inner, consts, hook_params, helpers, extern_fns)
         }
-        ExprKind::RangeLit { lo, hi } => {
+        ExprKind::RangeLit {
+            lo,
+            hi,
+            end: range_end,
+        } => {
             let end = |e: &AstExpr| {
                 lower_bin_bound(group, bin, e, consts, hook_params, helpers, extern_fns)
             };
             let lo = lo.as_ref().map(&end).transpose()?;
             let hi = hi.as_ref().map(end).transpose()?;
-            Ok(vec![CovBinValue::Range { lo, hi }])
+            Ok(vec![CovBinValue::Range {
+                lo,
+                hi,
+                upper_exclusive: *range_end == Some(crate::ast::RangeEnd::Exclusive),
+            }])
         }
         // Every other element is an exact value, and takes the SAME
         // path a range bound does. A literal or a file-scope const name
@@ -2435,6 +2444,35 @@ fn relabel_point_as_bin(e: LowerError, bin: &str) -> LowerError {
     }
 }
 
+pub(crate) fn constant_bin_bound(bound: &CovBinBound) -> Option<crate::exact_int::ExactInt> {
+    use crate::exact_int::ExactInt;
+    match bound {
+        CovBinBound::Const(value) => Some(ExactInt::from_bits(*value, false)),
+        CovBinBound::ConstSigned(value) => Some(ExactInt::from_bits(*value as u64, true)),
+        CovBinBound::Runtime(_) => None,
+    }
+}
+
+/// Strict fit depends on the value of a constant bound, irrespective of
+/// how the source spelled it or what width it used to compute the value.
+pub(crate) fn bin_fit_error(
+    group: &str,
+    point: &str,
+    bin: &str,
+    value: &crate::exact_int::ExactInt,
+    width: u32,
+    signed: bool,
+) -> Option<String> {
+    (!value.fits(width, signed)).then(|| {
+        let ty = if signed { "sint" } else { "uint" };
+        format!(
+            "covergroup `{group}` point `{point}` bin `{bin}`: the bin value {value} does \
+             not fit the coverpoint's type `{ty}<{width}>`. A bin value is compared with the \
+             sample, so it must fit the coverpoint's type (strict fit)."
+        )
+    })
+}
+
 /// Lower ONE bin member or range end — the two are the same thing, and
 /// this is the single implementation of both, so `{x}` and `[x .. y]`
 /// accept the same shapes and fail the same way.
@@ -2445,7 +2483,7 @@ fn relabel_point_as_bin(e: LowerError, bin: &str) -> LowerError {
 /// — the same sampler-subset expression lowerer used for point targets —
 /// to `CovBinBound::Runtime`, mirroring v1, which emits the raw
 /// expression per sample.
-fn lower_bin_bound(
+pub(crate) fn lower_bin_bound(
     group: &str,
     bin: &str,
     e: &AstExpr,

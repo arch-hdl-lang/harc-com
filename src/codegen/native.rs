@@ -265,6 +265,18 @@ pub fn emit_common_split(
     file_prefix: &str,
     profile_extra: &[String],
 ) -> Result<CommonSplitOutput, EmitError> {
+    let mut prepared = file.clone();
+    if let Err(error) = crate::component_namespace::normalize(std::slice::from_mut(&mut prepared)) {
+        return Err(EmitError(error.render(std::slice::from_ref(file))));
+    }
+    if let Err(error) = crate::component_privacy::validate(std::slice::from_ref(&prepared)) {
+        return Err(EmitError(error.render(std::slice::from_ref(&prepared))));
+    }
+    crate::component_namespace::fold_associated(&mut prepared);
+    if let Err(error) = crate::component_namespace::specialize_component_aspects(&mut prepared, true) {
+        return Err(EmitError(error.render(std::slice::from_ref(&prepared))));
+    }
+    let file = &prepared;
     let desugared = desugar_impl_for_test_in_file(file);
     let normalized = normalize_vec_record_elem_fields(&desugared);
     let prep = prepare_suite(&normalized, &opts, None)?;
@@ -1436,6 +1448,18 @@ pub fn emit_split_tests_with_file_prefix(
     file_prefix: &str,
     group_size: usize,
 ) -> Result<SplitCppOutput, EmitError> {
+    let mut prepared = file.clone();
+    if let Err(error) = crate::component_namespace::normalize(std::slice::from_mut(&mut prepared)) {
+        return Err(EmitError(error.render(std::slice::from_ref(file))));
+    }
+    if let Err(error) = crate::component_privacy::validate(std::slice::from_ref(&prepared)) {
+        return Err(EmitError(error.render(std::slice::from_ref(&prepared))));
+    }
+    crate::component_namespace::fold_associated(&mut prepared);
+    if let Err(error) = crate::component_namespace::specialize_component_aspects(&mut prepared, true) {
+        return Err(EmitError(error.render(std::slice::from_ref(&prepared))));
+    }
+    let file = &prepared;
     let group_size = group_size.max(1);
     let lowered = desugar_impl_for_test_in_file(file);
     let test_names: Vec<String> = lowered
@@ -1700,19 +1724,17 @@ fn stable_component_randomize_site_id(
 fn component_randomize_site_owners(
     file: &SourceFile,
 ) -> std::collections::HashMap<SourceSite, (String, u64)> {
-    crate::solver::problem_table::build_component_scope_problem_table(file)
+    // Lists and other compatibility-rendered shapes may fail typed lowering.
+    // Their semantic IDs still exist and must not fall back to source spans.
+    crate::solver::problem_table::build_typed_solver_problem_table(file)
         .entries
         .into_iter()
-        .filter_map(|entry| {
-            let crate::solver::problem_table::TypedSolverProblemBuild::Z3 { typed, .. } = entry.build else {
-                return None;
-            };
-            match entry.source {
-                crate::solver::problem_table::TypedSolverProblemSource::RandomizeSite {
-                    context, source_id, span, ..
-                } => Some((SourceSite::new(source_id, span), (context, typed.problem_id.0))),
-                _ => None,
-            }
+        .chain(crate::solver::problem_table::build_component_scope_problem_table(file).entries)
+        .filter_map(|entry| match entry.source {
+            crate::solver::problem_table::TypedSolverProblemSource::RandomizeSite {
+                context, source_id, span, ..
+            } => Some((SourceSite::new(source_id, span), (context, entry.problem_id.0))),
+            _ => None,
         })
         .collect()
 }
@@ -2568,6 +2590,18 @@ fn emit_with_opts_and_probe_catalog(
     opts: EmitOpts,
     suite_probe_catalog: Option<&crate::codegen::sv_stub::DutProbeCatalog>,
 ) -> Result<String, EmitError> {
+    let mut prepared = file.clone();
+    if let Err(error) = crate::component_namespace::normalize(std::slice::from_mut(&mut prepared)) {
+        return Err(EmitError(error.render(std::slice::from_ref(file))));
+    }
+    if let Err(error) = crate::component_privacy::validate(std::slice::from_ref(&prepared)) {
+        return Err(EmitError(error.render(std::slice::from_ref(&prepared))));
+    }
+    crate::component_namespace::fold_associated(&mut prepared);
+    if let Err(error) = crate::component_namespace::specialize_component_aspects(&mut prepared, true) {
+        return Err(EmitError(error.render(std::slice::from_ref(&prepared))));
+    }
+    let file = &prepared;
     // Desugar `impl <name> for <TbType>` tests into the classic
     // `test <name>` form before any other emission work runs. The
     // testbench-bound form (docs/test-ergonomics.md §3.3) folds a
@@ -2715,125 +2749,210 @@ fn type_simple_name(t: Option<&TypeExpr>) -> Option<&str> {
 /// `topo_sort_component_indices` to discover cross-component
 /// hookable calls that don't go through a field-typed receiver — see
 /// arch-com#447 §8.
-fn collect_called_method_names(block: &Block, out: &mut std::collections::HashSet<String>) {
-    fn visit_expr(e: &Expr, out: &mut std::collections::HashSet<String>) {
-        if let ExprKind::Call { callee, args } = &*e.kind {
-            if let ExprKind::Field { name, .. } = &*callee.kind {
-                out.insert(name.name.clone());
+pub(crate) fn collect_called_method_names(
+    block: &Block,
+    out: &mut std::collections::HashSet<String>,
+    include_bare: bool,
+) {
+    fn visit_count(count: &HashCount, out: &mut std::collections::HashSet<String>, include_bare: bool) {
+        match count {
+            HashCount::Const(expr) => visit_expr(expr, out, include_bare),
+            HashCount::Range { lo, hi } => {
+                visit_expr(lo, out, include_bare);
+                visit_expr(hi, out, include_bare);
             }
-            visit_expr(callee, out);
+        }
+    }
+
+    fn visit_expr(e: &Expr, out: &mut std::collections::HashSet<String>, include_bare: bool) {
+        if let ExprKind::Call { callee, args } = &*e.kind {
+            if let ExprKind::Field { name, target } = &*callee.kind {
+                if !include_bare
+                    || matches!(&*target.kind, ExprKind::Ident(id) if id.name == "self")
+                {
+                    out.insert(name.name.clone());
+                }
+            }
+            if include_bare {
+                if let ExprKind::Ident(name) = &*callee.kind {
+                    out.insert(name.name.clone());
+                }
+            }
+            visit_expr(callee, out, include_bare);
             for a in args {
                 let arg_expr = match a {
                     CallArg::Expr(ex) => ex,
                     CallArg::Named { value, .. } => value,
                 };
-                visit_expr(arg_expr, out);
+                visit_expr(arg_expr, out, include_bare);
             }
             return;
         }
         match &*e.kind {
+            ExprKind::String(value) if include_bare => {
+                for capture in crate::codegen::source_transform::process_interp(value).1 {
+                    if let Ok(expr) = crate::parser::parse_expr_fragment_complete(&capture.expr) {
+                        visit_expr(&expr, out, include_bare);
+                    }
+                }
+            }
             ExprKind::Field { target, .. }
             | ExprKind::Cast { expr: target, .. }
             | ExprKind::Unary { expr: target, .. }
-            | ExprKind::HashHash { expr: target, .. }
-            | ExprKind::SeqRepeat { expr: target, .. }
+            | ExprKind::Ref(target)
+            | ExprKind::Paren(target)
+            | ExprKind::NamedArg { value: target, .. }
             | ExprKind::ForkCall { call: target } => {
-                visit_expr(target, out);
+                visit_expr(target, out, include_bare);
             }
-            ExprKind::Index { target, index } => {
-                visit_expr(target, out);
-                visit_expr(index, out);
+            ExprKind::HashHash { count, expr } | ExprKind::SeqRepeat { count, expr } => {
+                visit_count(count, out, include_bare);
+                visit_expr(expr, out, include_bare);
+            }
+            ExprKind::CoverArrow { lhs, rhs, count } => {
+                visit_expr(lhs, out, include_bare);
+                visit_expr(rhs, out, include_bare);
+                if let Some(count) = count {
+                    visit_count(count, out, include_bare);
+                }
+            }
+            ExprKind::Index { target, index }
+            | ExprKind::Membership { expr: target, set: index } => {
+                visit_expr(target, out, include_bare);
+                visit_expr(index, out, include_bare);
             }
             ExprKind::BitSlice { target, hi, lo } => {
-                visit_expr(target, out);
-                visit_expr(hi, out);
-                visit_expr(lo, out);
+                visit_expr(target, out, include_bare);
+                visit_expr(hi, out, include_bare);
+                visit_expr(lo, out, include_bare);
             }
             ExprKind::Send { target, value } => {
-                visit_expr(target, out);
-                visit_expr(value, out);
+                visit_expr(target, out, include_bare);
+                visit_expr(value, out, include_bare);
             }
             ExprKind::Binary { lhs, rhs, .. } => {
-                visit_expr(lhs, out);
-                visit_expr(rhs, out);
+                visit_expr(lhs, out, include_bare);
+                visit_expr(rhs, out, include_bare);
             }
             ExprKind::Ternary {
                 cond,
                 then_branch,
                 else_branch,
             } => {
-                visit_expr(cond, out);
-                visit_expr(then_branch, out);
-                visit_expr(else_branch, out);
+                visit_expr(cond, out, include_bare);
+                visit_expr(then_branch, out, include_bare);
+                visit_expr(else_branch, out, include_bare);
             }
-            ExprKind::RangeLit { lo, hi } => {
+            ExprKind::RangeLit { lo, hi, .. } => {
                 if let Some(e) = lo {
-                    visit_expr(e, out);
+                    visit_expr(e, out, include_bare);
                 }
                 if let Some(e) = hi {
-                    visit_expr(e, out);
+                    visit_expr(e, out, include_bare);
                 }
             }
-            // Leaf / unsupported-for-our-purposes kinds — no nested
-            // `Expr` children that could host a call we'd care about,
-            // or non-call shapes (literals, idents, etc.).
-            _ => {}
+            ExprKind::SetLit(exprs)
+            | ExprKind::SystemCall { args: exprs, .. }
+            | ExprKind::SolveOrder { args: exprs } => {
+                for expr in exprs {
+                    visit_expr(expr, out, include_bare);
+                }
+            }
+            ExprKind::Randomize { target, with_body, .. }
+            | ExprKind::ForEachConstraint { iter: target, body: with_body, .. } => {
+                visit_expr(target, out, include_bare);
+                for expr in with_body {
+                    visit_expr(expr, out, include_bare);
+                }
+            }
+            ExprKind::SoftConstraint(c) => {
+                visit_expr(&c.expr, out, include_bare);
+                if let Some(weight) = &c.weight {
+                    visit_expr(weight, out, include_bare);
+                }
+            }
+            ExprKind::DistDirective { target, entries } => {
+                visit_expr(target, out, include_bare);
+                for entry in entries {
+                    visit_expr(&entry.value, out, include_bare);
+                    visit_expr(&entry.weight, out, include_bare);
+                }
+            }
+            ExprKind::DistLit(entries) => {
+                for entry in entries {
+                    visit_expr(&entry.value, out, include_bare);
+                    visit_expr(&entry.weight, out, include_bare);
+                }
+            }
+            ExprKind::StructLit { fields, .. } => {
+                for field in fields {
+                    visit_expr(&field.value, out, include_bare);
+                }
+            }
+            ExprKind::Call { .. } => unreachable!("handled above"),
+            ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::Time(_)
+            | ExprKind::String(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Ident(_)
+            | ExprKind::ImplicitSelf => {}
         }
     }
-    fn visit_block(b: &Block, out: &mut std::collections::HashSet<String>) {
+    fn visit_block(b: &Block, out: &mut std::collections::HashSet<String>, include_bare: bool) {
         for s in &b.stmts {
-            visit_stmt(s, out);
+            visit_stmt(s, out, include_bare);
         }
     }
-    fn visit_stmt(s: &Stmt, out: &mut std::collections::HashSet<String>) {
+    fn visit_stmt(s: &Stmt, out: &mut std::collections::HashSet<String>, include_bare: bool) {
         match &s.kind {
             StmtKind::Let(l) => {
                 if let Some(e) = &l.value {
-                    visit_expr(e, out);
+                    visit_expr(e, out, include_bare);
                 }
             }
             StmtKind::Assign { target, value } | StmtKind::Send { target, value } => {
-                visit_expr(target, out);
-                visit_expr(value, out);
+                visit_expr(target, out, include_bare);
+                visit_expr(value, out, include_bare);
             }
             StmtKind::For(f) => {
-                visit_expr(&f.iter, out);
-                visit_block(&f.body, out);
+                visit_expr(&f.iter, out, include_bare);
+                visit_block(&f.body, out, include_bare);
             }
             StmtKind::Repeat(r) => {
-                visit_expr(&r.count, out);
-                visit_block(&r.body, out);
+                visit_expr(&r.count, out, include_bare);
+                visit_block(&r.body, out, include_bare);
             }
-            StmtKind::Loop(b) => visit_block(b, out),
+            StmtKind::Loop(b) => visit_block(b, out, include_bare),
             StmtKind::While { cond, body, .. } => {
-                visit_expr(cond, out);
-                visit_block(body, out);
+                visit_expr(cond, out, include_bare);
+                visit_block(body, out, include_bare);
             }
             StmtKind::If(i) => {
-                visit_expr(&i.cond, out);
-                visit_block(&i.then_block, out);
+                visit_expr(&i.cond, out, include_bare);
+                visit_block(&i.then_block, out, include_bare);
                 for (c, b) in &i.elsifs {
-                    visit_expr(c, out);
-                    visit_block(b, out);
+                    visit_expr(c, out, include_bare);
+                    visit_block(b, out, include_bare);
                 }
                 if let Some(b) = &i.else_block {
-                    visit_block(b, out);
+                    visit_block(b, out, include_bare);
                 }
             }
             StmtKind::Fork(f) => {
                 for b in &f.branches {
-                    visit_block(b, out);
+                    visit_block(b, out, include_bare);
                 }
             }
             StmtKind::Parallel(bs) | StmtKind::Schedule(bs) => {
                 for b in bs {
-                    visit_block(b, out);
+                    visit_block(b, out, include_bare);
                 }
             }
             StmtKind::Select(arms) => {
                 for arm in arms {
-                    visit_expr(&arm.event, out);
-                    visit_block(&arm.action, out);
+                    visit_expr(&arm.event, out, include_bare);
+                    visit_block(&arm.action, out, include_bare);
                 }
             }
             StmtKind::Emit { args, .. }
@@ -2844,45 +2963,62 @@ fn collect_called_method_names(block: &Block, out: &mut std::collections::HashSe
                         CallArg::Expr(ex) => ex,
                         CallArg::Named { value, .. } => value,
                     };
-                    visit_expr(e, out);
+                    visit_expr(e, out, include_bare);
                 }
             }
-            StmtKind::Yield(e) | StmtKind::Release(e) => visit_expr(e, out),
+            StmtKind::Yield(e)
+            | StmtKind::Release(e)
+            | StmtKind::Fail { msg: e, .. }
+            | StmtKind::Wait { duration: e, .. } => visit_expr(e, out, include_bare),
             StmtKind::Return(opt) => {
                 if let Some(e) = opt {
-                    visit_expr(e, out);
+                    visit_expr(e, out, include_bare);
                 }
             }
             StmtKind::Randomize {
                 target, with_body, ..
             } => {
-                visit_expr(target, out);
+                visit_expr(target, out, include_bare);
                 for e in with_body {
-                    visit_expr(e, out);
+                    visit_expr(e, out, include_bare);
                 }
             }
-            StmtKind::Expr(e) => visit_expr(e, out),
+            StmtKind::Expr(e) => visit_expr(e, out, include_bare),
             StmtKind::After { duration, body, .. } => {
-                visit_expr(duration, out);
-                visit_block(body, out);
+                visit_expr(duration, out, include_bare);
+                visit_block(body, out, include_bare);
             }
             StmtKind::Assert(v) | StmtKind::Assume(v) | StmtKind::Cover(v) => {
-                if let Some(e) = &v.expr {
-                    visit_expr(e, out);
+                for e in [&v.expr, &v.else_fail].into_iter().flatten() {
+                    visit_expr(e, out, include_bare);
+                }
+            }
+            StmtKind::WaitUntil { conditions, timeout, .. } => {
+                for condition in conditions {
+                    visit_expr(condition, out, include_bare);
+                }
+                if let Some(timeout) = timeout {
+                    visit_expr(&timeout.cycles, out, include_bare);
+                    if let Some(msg) = &timeout.message {
+                        visit_expr(msg, out, include_bare);
+                    }
                 }
             }
             StmtKind::On(h) => {
-                visit_block(&h.body, out);
+                // The registration's call-like event/payload binds names; a
+                // non-call trigger can actually evaluate a method expression.
+                if !matches!(&*h.event.kind, ExprKind::Call { .. }) {
+                    visit_expr(&h.event, out, include_bare);
+                }
+                visit_block(&h.body, out, include_bare);
             }
-            // `JoinAll`, `Break`, `Continue`, `Apply` have no Expr/Block
-            // children we need to visit for call discovery; ditto for
-            // any future variant — when a new variant lands the topo
-            // sort safely under-covers it (existing field-type edges
-            // still apply).
-            _ => {}
+            StmtKind::Break { .. }
+            | StmtKind::Continue { .. }
+            | StmtKind::JoinAll { .. }
+            | StmtKind::Apply(_) => {}
         }
     }
-    visit_block(block, out);
+    visit_block(block, out, include_bare);
 }
 
 /// Topologically sort the indices of `file.items` that hold a
@@ -3020,19 +3156,19 @@ pub fn topo_sort_component_indices(file: &SourceFile) -> Vec<usize> {
                     record(&f.ty, &mut entry);
                 }
                 ComponentItem::Hookable(h) => {
-                    collect_called_method_names(&h.body, &mut called_methods);
+                    collect_called_method_names(&h.body, &mut called_methods, false);
                 }
                 ComponentItem::OnHandler(h) => {
-                    collect_called_method_names(&h.body, &mut called_methods);
+                    collect_called_method_names(&h.body, &mut called_methods, false);
                 }
                 ComponentItem::TargetTlmThread(t) => {
-                    collect_called_method_names(&t.body, &mut called_methods);
+                    collect_called_method_names(&t.body, &mut called_methods, false);
                 }
                 ComponentItem::Lifecycle(_phase, body) => {
-                    collect_called_method_names(body, &mut called_methods);
+                    collect_called_method_names(body, &mut called_methods, false);
                 }
                 ComponentItem::Watchdog(w) => {
-                    collect_called_method_names(&w.body, &mut called_methods);
+                    collect_called_method_names(&w.body, &mut called_methods, false);
                 }
                 ComponentItem::Connect(_) | ComponentItem::Apply(_) => {}
             }
@@ -4496,7 +4632,7 @@ fn collect_randomize_target_field_refs(
             collect_randomize_target_field_refs(then_branch, field_info, target_root, out);
             collect_randomize_target_field_refs(else_branch, field_info, target_root, out);
         }
-        ExprKind::RangeLit { lo, hi } => {
+        ExprKind::RangeLit { lo, hi, .. } => {
             if let Some(lo) = lo {
                 collect_randomize_target_field_refs(lo, field_info, target_root, out);
             }
@@ -6393,7 +6529,8 @@ fn substitute_idents(expr: &Expr, subst: &std::collections::HashMap<String, Expr
         ExprKind::SetLit(items) => {
             ExprKind::SetLit(items.iter().map(|x| substitute_idents(x, subst)).collect())
         }
-        ExprKind::RangeLit { lo, hi } => ExprKind::RangeLit {
+        ExprKind::RangeLit { lo, hi, end } => ExprKind::RangeLit {
+            end: *end,
             lo: lo.as_ref().map(|x| substitute_idents(x, subst)),
             hi: hi.as_ref().map(|x| substitute_idents(x, subst)),
         },

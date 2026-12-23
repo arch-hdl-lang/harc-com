@@ -1,0 +1,1852 @@
+{
+  "fixture_revision": "bdaa3769326510ff6446b22e959d40dd3dc9ed5d",
+  "compiler": "harc 0.3.0 (git bdaa37693265)",
+  "platform": "macOS-26.6.2-arm64-arm-64bit-Mach-O",
+  "z3": "4.15.4.0",
+  "verilator": "Verilator 5.048 2026-04-26 rev vUNKNOWN-built20260426",
+  "repeats_per_process": 8,
+  "trace_seeds": [
+    7,
+    7,
+    7,
+    19,
+    7,
+    73,
+    7
+  ],
+  "replay_matches_fresh": {
+    "soft_constraint_randomize_test": [
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true
+    ],
+    "wrapping_keep_constraint_test": [
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true
+    ],
+    "component_method_randomize_test": [
+      true,
+      true,
+      true,
+      false,
+      false,
+      false,
+      true
+    ],
+    "keep_constraints_test": [
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ],
+    "uint64_unique_randomize_test": [
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ],
+    "relation_inlining_test": [
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ],
+    "signed_remainder_constraint_test": [
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true
+    ],
+    "axilite_constraint_test": [
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true
+    ],
+    "randomize_range_boundary_test": [
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true
+    ],
+    "randomize_rotating_preferences_test": [
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true
+    ]
+  },
+  "seed7_repeat_matches_first": {
+    "soft_constraint_randomize_test": {
+      "fresh": {
+        "1": true,
+        "2": true,
+        "4": true,
+        "6": true
+      },
+      "pooled": {
+        "1": true,
+        "2": true,
+        "4": true,
+        "6": true
+      }
+    },
+    "wrapping_keep_constraint_test": {
+      "fresh": {
+        "1": true,
+        "2": true,
+        "4": true,
+        "6": true
+      },
+      "pooled": {
+        "1": true,
+        "2": true,
+        "4": true,
+        "6": true
+      }
+    },
+    "component_method_randomize_test": {
+      "fresh": {
+        "1": true,
+        "2": true,
+        "4": true,
+        "6": true
+      },
+      "pooled": {
+        "1": true,
+        "2": true,
+        "4": false,
+        "6": true
+      }
+    },
+    "keep_constraints_test": {
+      "fresh": {
+        "1": true,
+        "2": true,
+        "4": true,
+        "6": true
+      },
+      "pooled": {
+        "1": false,
+        "2": false,
+        "4": false,
+        "6": false
+      }
+    },
+    "uint64_unique_randomize_test": {
+      "fresh": {
+        "1": true,
+        "2": true,
+        "4": true,
+        "6": true
+      },
+      "pooled": {
+        "1": false,
+        "2": false,
+        "4": false,
+        "6": false
+      }
+    },
+    "relation_inlining_test": {
+      "fresh": {
+        "1": true,
+        "2": true,
+        "4": true,
+        "6": true
+      },
+      "pooled": {
+        "1": false,
+        "2": false,
+        "4": false,
+        "6": false
+      }
+    },
+    "signed_remainder_constraint_test": {
+      "fresh": {
+        "1": true,
+        "2": true,
+        "4": true,
+        "6": true
+      },
+      "pooled": {
+        "1": true,
+        "2": true,
+        "4": true,
+        "6": true
+      }
+    },
+    "axilite_constraint_test": {
+      "fresh": {
+        "1": true,
+        "2": true,
+        "4": true,
+        "6": true
+      },
+      "pooled": {
+        "1": true,
+        "2": true,
+        "4": true,
+        "6": true
+      }
+    },
+    "randomize_range_boundary_test": {
+      "fresh": {
+        "1": true,
+        "2": true,
+        "4": true,
+        "6": true
+      },
+      "pooled": {
+        "1": true,
+        "2": true,
+        "4": true,
+        "6": true
+      }
+    },
+    "randomize_rotating_preferences_test": {
+      "fresh": {
+        "1": true,
+        "2": true,
+        "4": true,
+        "6": true
+      },
+      "pooled": {
+        "1": true,
+        "2": true,
+        "4": true,
+        "6": true
+      }
+    }
+  },
+  "isolation_probe_passed": true,
+  "excluded": {},
+  "profile": {
+    "soft_constraint_randomize_test": {
+      "fresh": {
+        "simulation_ns": 33149667,
+        "sites": [
+          {
+            "line": 293,
+            "cold": {
+              "calls": 8,
+              "total": 7162502,
+              "prep": 6402209,
+              "context": 4297207,
+              "context_allocations": 8,
+              "solver": 5791,
+              "asserts": 1072626,
+              "pushes": 970209,
+              "first": 202748,
+              "check": 271582,
+              "checks": 40
+            },
+            "warm": {
+              "calls": 0,
+              "total": 0,
+              "prep": 0,
+              "context": 0,
+              "context_allocations": 0,
+              "solver": 0,
+              "asserts": 0,
+              "pushes": 0,
+              "first": 0,
+              "check": 0,
+              "checks": 0
+            }
+          },
+          {
+            "line": 382,
+            "cold": {
+              "calls": 8,
+              "total": 6011625,
+              "prep": 5650751,
+              "context": 4052543,
+              "context_allocations": 8,
+              "solver": 2294,
+              "asserts": 861629,
+              "pushes": 692791,
+              "first": 9041,
+              "check": 77582,
+              "checks": 24
+            },
+            "warm": {
+              "calls": 0,
+              "total": 0,
+              "prep": 0,
+              "context": 0,
+              "context_allocations": 0,
+              "solver": 0,
+              "asserts": 0,
+              "pushes": 0,
+              "first": 0,
+              "check": 0,
+              "checks": 0
+            }
+          }
+        ]
+      },
+      "pooled": {
+        "simulation_ns": 19298831,
+        "sites": [
+          {
+            "line": 293,
+            "cold": {
+              "calls": 8,
+              "total": 4133998,
+              "prep": 3355707,
+              "context": 1254542,
+              "context_allocations": 1,
+              "solver": 17750,
+              "asserts": 1097998,
+              "pushes": 933623,
+              "first": 208042,
+              "check": 280875,
+              "checks": 40
+            },
+            "warm": {
+              "calls": 0,
+              "total": 0,
+              "prep": 0,
+              "context": 0,
+              "context_allocations": 0,
+              "solver": 0,
+              "asserts": 0,
+              "pushes": 0,
+              "first": 0,
+              "check": 0,
+              "checks": 0
+            }
+          },
+          {
+            "line": 382,
+            "cold": {
+              "calls": 8,
+              "total": 3113041,
+              "prep": 2740000,
+              "context": 1180708,
+              "context_allocations": 1,
+              "solver": 8459,
+              "asserts": 852749,
+              "pushes": 661788,
+              "first": 9415,
+              "check": 78206,
+              "checks": 24
+            },
+            "warm": {
+              "calls": 0,
+              "total": 0,
+              "prep": 0,
+              "context": 0,
+              "context_allocations": 0,
+              "solver": 0,
+              "asserts": 0,
+              "pushes": 0,
+              "first": 0,
+              "check": 0,
+              "checks": 0
+            }
+          }
+        ]
+      }
+    },
+    "wrapping_keep_constraint_test": {
+      "fresh": {
+        "simulation_ns": 34566833,
+        "sites": [
+          {
+            "line": 290,
+            "cold": {
+              "calls": 8,
+              "total": 7433833,
+              "prep": 6790375,
+              "context": 4529625,
+              "context_allocations": 8,
+              "solver": 6043,
+              "asserts": 1177419,
+              "pushes": 985417,
+              "first": 177208,
+              "check": 259918,
+              "checks": 24
+            },
+            "warm": {
+              "calls": 0,
+              "total": 0,
+              "prep": 0,
+              "context": 0,
+              "context_allocations": 0,
+              "solver": 0,
+              "asserts": 0,
+              "pushes": 0,
+              "first": 0,
+              "check": 0,
+              "checks": 0
+            }
+          },
+          {
+            "line": 365,
+            "cold": {
+              "calls": 8,
+              "total": 6821999,
+              "prep": 6357292,
+              "context": 4520292,
+              "context_allocations": 8,
+              "solver": 2833,
+              "asserts": 962917,
+              "pushes": 796332,
+              "first": 135749,
+              "check": 193499,
+              "checks": 24
+            },
+            "warm": {
+              "calls": 0,
+              "total": 0,
+              "prep": 0,
+              "context": 0,
+              "context_allocations": 0,
+              "solver": 0,
+              "asserts": 0,
+              "pushes": 0,
+              "first": 0,
+              "check": 0,
+              "checks": 0
+            }
+          }
+        ]
+      },
+      "pooled": {
+        "simulation_ns": 19333165,
+        "sites": [
+          {
+            "line": 290,
+            "cold": {
+              "calls": 8,
+              "total": 4067790,
+              "prep": 3482374,
+              "context": 1321792,
+              "context_allocations": 1,
+              "solver": 16667,
+              "asserts": 1156998,
+              "pushes": 909630,
+              "first": 165959,
+              "check": 234669,
+              "checks": 24
+            },
+            "warm": {
+              "calls": 0,
+              "total": 0,
+              "prep": 0,
+              "context": 0,
+              "context_allocations": 0,
+              "solver": 0,
+              "asserts": 0,
+              "pushes": 0,
+              "first": 0,
+              "check": 0,
+              "checks": 0
+            }
+          },
+          {
+            "line": 365,
+            "cold": {
+              "calls": 8,
+              "total": 3374500,
+              "prep": 2916207,
+              "context": 1197750,
+              "context_allocations": 1,
+              "solver": 7710,
+              "asserts": 907872,
+              "pushes": 748708,
+              "first": 134083,
+              "check": 191041,
+              "checks": 24
+            },
+            "warm": {
+              "calls": 0,
+              "total": 0,
+              "prep": 0,
+              "context": 0,
+              "context_allocations": 0,
+              "solver": 0,
+              "asserts": 0,
+              "pushes": 0,
+              "first": 0,
+              "check": 0,
+              "checks": 0
+            }
+          }
+        ]
+      }
+    },
+    "component_method_randomize_test": {
+      "fresh": {
+        "simulation_ns": 25137960,
+        "sites": [
+          {
+            "line": 280,
+            "cold": {
+              "calls": 8,
+              "total": 8144166,
+              "prep": 7195001,
+              "context": 4290917,
+              "context_allocations": 8,
+              "solver": 6291,
+              "asserts": 1267039,
+              "pushes": 1523750,
+              "first": 191333,
+              "check": 505002,
+              "checks": 24
+            },
+            "warm": {
+              "calls": 16,
+              "total": 1664209,
+              "prep": 340126,
+              "context": 0,
+              "context_allocations": 0,
+              "solver": 0,
+              "asserts": 81582,
+              "pushes": 16381,
+              "first": 282334,
+              "check": 629417,
+              "checks": 48
+            }
+          }
+        ]
+      },
+      "pooled": {
+        "simulation_ns": 16852752,
+        "sites": [
+          {
+            "line": 280,
+            "cold": {
+              "calls": 8,
+              "total": 4750544,
+              "prep": 3868668,
+              "context": 1194708,
+              "context_allocations": 1,
+              "solver": 17252,
+              "asserts": 1161791,
+              "pushes": 1413752,
+              "first": 175125,
+              "check": 477334,
+              "checks": 24
+            },
+            "warm": {
+              "calls": 16,
+              "total": 1634584,
+              "prep": 322543,
+              "context": 0,
+              "context_allocations": 0,
+              "solver": 0,
+              "asserts": 85082,
+              "pushes": 16413,
+              "first": 274042,
+              "check": 628210,
+              "checks": 48
+            }
+          }
+        ]
+      }
+    },
+    "keep_constraints_test": {
+      "fresh": {
+        "simulation_ns": 128544083,
+        "sites": [
+          {
+            "line": 290,
+            "cold": {
+              "calls": 8,
+              "total": 11227208,
+              "prep": 8860625,
+              "context": 4829708,
+              "context_allocations": 8,
+              "solver": 7084,
+              "asserts": 1441624,
+              "pushes": 2403125,
+              "first": 188540,
+              "check": 1284249,
+              "checks": 56
+            },
+            "warm": {
+              "calls": 232,
+              "total": 49024667,
+              "prep": 2476921,
+              "context": 0,
+              "context_allocations": 0,
+              "solver": 0,
+              "asserts": 679498,
+              "pushes": 190162,
+              "first": 2869752,
+              "check": 23589670,
+              "checks": 1624
+            }
+          }
+        ]
+      },
+      "pooled": {
+        "simulation_ns": 121626915,
+        "sites": [
+          {
+            "line": 290,
+            "cold": {
+              "calls": 8,
+              "total": 7946583,
+              "prep": 5341081,
+              "context": 1226042,
+              "context_allocations": 1,
+              "solver": 22374,
+              "asserts": 1447414,
+              "pushes": 2483874,
+              "first": 214752,
+              "check": 1446457,
+              "checks": 56
+            },
+            "warm": {
+              "calls": 232,
+              "total": 49931704,
+              "prep": 2532257,
+              "context": 0,
+              "context_allocations": 0,
+              "solver": 0,
+              "asserts": 732535,
+              "pushes": 192159,
+              "first": 2842084,
+              "check": 23725085,
+              "checks": 1624
+            }
+          }
+        ]
+      }
+    },
+    "uint64_unique_randomize_test": {
+      "fresh": {
+        "simulation_ns": 466914961,
+        "sites": [
+          {
+            "line": 505,
+            "cold": {
+              "calls": 8,
+              "total": 7926460,
+              "prep": 7102793,
+              "context": 4775128,
+              "context_allocations": 8,
+              "solver": 7666,
+              "asserts": 1239666,
+              "pushes": 990418,
+              "first": 240041,
+              "check": 403832,
+              "checks": 24
+            },
+            "warm": {
+              "calls": 144,
+              "total": 26891077,
+              "prep": 15535040,
+              "context": 0,
+              "context_allocations": 0,
+              "solver": 0,
+              "asserts": 2347159,
+              "pushes": 11466013,
+              "first": 2435038,
+              "check": 5154908,
+              "checks": 432
+            }
+          },
+          {
+            "line": 645,
+            "cold": {
+              "calls": 8,
+              "total": 6933918,
+              "prep": 6338291,
+              "context": 4473832,
+              "context_allocations": 8,
+              "solver": 3251,
+              "asserts": 980419,
+              "pushes": 812753,
+              "first": 165291,
+              "check": 306209,
+              "checks": 24
+            },
+            "warm": {
+              "calls": 32,
+              "total": 3574586,
+              "prep": 1540753,
+              "context": 0,
+              "context_allocations": 0,
+              "solver": 0,
+              "asserts": 330752,
+              "pushes": 888707,
+              "first": 403291,
+              "check": 919089,
+              "checks": 104
+            }
+          },
+          {
+            "line": 767,
+            "cold": {
+              "calls": 8,
+              "total": 7574876,
+              "prep": 6537000,
+              "context": 4547707,
+              "context_allocations": 8,
+              "solver": 2624,
+              "asserts": 868417,
+              "pushes": 1024373,
+              "first": 225417,
+              "check": 507964,
+              "checks": 32
+            },
+            "warm": {
+              "calls": 160,
+              "total": 41496415,
+              "prep": 21878125,
+              "context": 0,
+              "context_allocations": 0,
+              "solver": 0,
+              "asserts": 2645124,
+              "pushes": 16954194,
+              "first": 1430202,
+              "check": 9099614,
+              "checks": 680
+            }
+          },
+          {
+            "line": 941,
+            "cold": {
+              "calls": 8,
+              "total": 8041335,
+              "prep": 6156167,
+              "context": 4406919,
+              "context_allocations": 8,
+              "solver": 2832,
+              "asserts": 185625,
+              "pushes": 690791,
+              "first": 606375,
+              "check": 1153333,
+              "checks": 32
+            },
+            "warm": {
+              "calls": 264,
+              "total": 124319579,
+              "prep": 67045587,
+              "context": 0,
+              "context_allocations": 0,
+              "solver": 0,
+              "asserts": 12155339,
+              "pushes": 47088650,
+              "first": 11429073,
+              "check": 28828440,
+              "checks": 1056
+            }
+          }
+        ]
+      },
+      "pooled": {
+        "simulation_ns": 464032918,
+        "sites": [
+          {
+            "line": 505,
+            "cold": {
+              "calls": 8,
+              "total": 4183624,
+              "prep": 3473750,
+              "context": 1335084,
+              "context_allocations": 1,
+              "solver": 16501,
+              "asserts": 1169834,
+              "pushes": 876500,
+              "first": 200208,
+              "check": 354873,
+              "checks": 24
+            },
+            "warm": {
+              "calls": 144,
+              "total": 26497921,
+              "prep": 15335749,
+              "context": 0,
+              "context_allocations": 0,
+              "solver": 0,
+              "asserts": 2335765,
+              "pushes": 11337958,
+              "first": 2458836,
+              "check": 5158279,
+              "checks": 432
+            }
+          },
+          {
+            "line": 645,
+            "cold": {
+              "calls": 8,
+              "total": 3256251,
+              "prep": 2698959,
+              "context": 1113458,
+              "context_allocations": 1,
+              "solver": 12499,
+              "asserts": 841542,
+              "pushes": 680464,
+              "first": 149502,
+              "check": 286461,
+              "checks": 24
+            },
+            "warm": {
+              "calls": 32,
+              "total": 3540003,
+              "prep": 1513213,
+              "context": 0,
+              "context_allocations": 0,
+              "solver": 0,
+              "asserts": 330500,
+              "pushes": 885751,
+              "first": 398294,
+              "check": 907214,
+              "checks": 104
+            }
+          },
+          {
+            "line": 767,
+            "cold": {
+              "calls": 8,
+              "total": 3986835,
+              "prep": 2966708,
+              "context": 1138000,
+              "context_allocations": 1,
+              "solver": 14044,
+              "asserts": 827837,
+              "pushes": 915206,
+              "first": 209042,
+              "check": 493210,
+              "checks": 32
+            },
+            "warm": {
+              "calls": 160,
+              "total": 44727794,
+              "prep": 24479453,
+              "context": 0,
+              "context_allocations": 0,
+              "solver": 0,
+              "asserts": 2662804,
+              "pushes": 19528075,
+              "first": 1439876,
+              "check": 9637640,
+              "checks": 680
+            }
+          },
+          {
+            "line": 941,
+            "cold": {
+              "calls": 8,
+              "total": 4658293,
+              "prep": 2797085,
+              "context": 1191042,
+              "context_allocations": 1,
+              "solver": 15707,
+              "asserts": 155542,
+              "pushes": 566708,
+              "first": 582709,
+              "check": 1131042,
+              "checks": 32
+            },
+            "warm": {
+              "calls": 264,
+              "total": 135899450,
+              "prep": 77604215,
+              "context": 0,
+              "context_allocations": 0,
+              "solver": 0,
+              "asserts": 11943535,
+              "pushes": 57891728,
+              "first": 11619040,
+              "check": 29292789,
+              "checks": 1056
+            }
+          }
+        ]
+      }
+    },
+    "relation_inlining_test": {
+      "fresh": {
+        "simulation_ns": 61692793,
+        "sites": [
+          {
+            "line": 310,
+            "cold": {
+              "calls": 8,
+              "total": 8378792,
+              "prep": 7085875,
+              "context": 4117416,
+              "context_allocations": 8,
+              "solver": 6207,
+              "asserts": 1305586,
+              "pushes": 1541374,
+              "first": 169750,
+              "check": 774248,
+              "checks": 32
+            },
+            "warm": {
+              "calls": 152,
+              "total": 19537290,
+              "prep": 1514417,
+              "context": 0,
+              "context_allocations": 0,
+              "solver": 0,
+              "asserts": 644461,
+              "pushes": 120842,
+              "first": 2496784,
+              "check": 9791526,
+              "checks": 608
+            }
+          }
+        ]
+      },
+      "pooled": {
+        "simulation_ns": 57120291,
+        "sites": [
+          {
+            "line": 310,
+            "cold": {
+              "calls": 8,
+              "total": 5538833,
+              "prep": 4178749,
+              "context": 1292667,
+              "context_allocations": 1,
+              "solver": 19292,
+              "asserts": 1272922,
+              "pushes": 1496209,
+              "first": 169250,
+              "check": 821625,
+              "checks": 32
+            },
+            "warm": {
+              "calls": 152,
+              "total": 20736826,
+              "prep": 1573919,
+              "context": 0,
+              "context_allocations": 0,
+              "solver": 0,
+              "asserts": 707003,
+              "pushes": 122645,
+              "first": 2578755,
+              "check": 10726973,
+              "checks": 608
+            }
+          }
+        ]
+      }
+    },
+    "signed_remainder_constraint_test": {
+      "fresh": {
+        "simulation_ns": 51558001,
+        "sites": [
+          {
+            "line": 351,
+            "cold": {
+              "calls": 8,
+              "total": 7424333,
+              "prep": 6870874,
+              "context": 4486416,
+              "context_allocations": 8,
+              "solver": 5916,
+              "asserts": 1069167,
+              "pushes": 1196915,
+              "first": 18082,
+              "check": 133081,
+              "checks": 32
+            },
+            "warm": {
+              "calls": 0,
+              "total": 0,
+              "prep": 0,
+              "context": 0,
+              "context_allocations": 0,
+              "solver": 0,
+              "asserts": 0,
+              "pushes": 0,
+              "first": 0,
+              "check": 0,
+              "checks": 0
+            }
+          },
+          {
+            "line": 451,
+            "cold": {
+              "calls": 8,
+              "total": 6577501,
+              "prep": 6130543,
+              "context": 4238292,
+              "context_allocations": 8,
+              "solver": 2668,
+              "asserts": 866081,
+              "pushes": 937921,
+              "first": 13210,
+              "check": 101795,
+              "checks": 32
+            },
+            "warm": {
+              "calls": 0,
+              "total": 0,
+              "prep": 0,
+              "context": 0,
+              "context_allocations": 0,
+              "solver": 0,
+              "asserts": 0,
+              "pushes": 0,
+              "first": 0,
+              "check": 0,
+              "checks": 0
+            }
+          },
+          {
+            "line": 551,
+            "cold": {
+              "calls": 8,
+              "total": 6765417,
+              "prep": 6346249,
+              "context": 4425876,
+              "context_allocations": 8,
+              "solver": 2168,
+              "asserts": 841335,
+              "pushes": 988295,
+              "first": 11000,
+              "check": 91916,
+              "checks": 32
+            },
+            "warm": {
+              "calls": 0,
+              "total": 0,
+              "prep": 0,
+              "context": 0,
+              "context_allocations": 0,
+              "solver": 0,
+              "asserts": 0,
+              "pushes": 0,
+              "first": 0,
+              "check": 0,
+              "checks": 0
+            }
+          }
+        ]
+      },
+      "pooled": {
+        "simulation_ns": 31385541,
+        "sites": [
+          {
+            "line": 351,
+            "cold": {
+              "calls": 8,
+              "total": 4691875,
+              "prep": 4030750,
+              "context": 1545625,
+              "context_allocations": 1,
+              "solver": 23627,
+              "asserts": 1162664,
+              "pushes": 1195832,
+              "first": 18291,
+              "check": 184916,
+              "checks": 32
+            },
+            "warm": {
+              "calls": 0,
+              "total": 0,
+              "prep": 0,
+              "context": 0,
+              "context_allocations": 0,
+              "solver": 0,
+              "asserts": 0,
+              "pushes": 0,
+              "first": 0,
+              "check": 0,
+              "checks": 0
+            }
+          },
+          {
+            "line": 451,
+            "cold": {
+              "calls": 8,
+              "total": 3519293,
+              "prep": 3081501,
+              "context": 1180916,
+              "context_allocations": 1,
+              "solver": 16500,
+              "asserts": 884212,
+              "pushes": 928126,
+              "first": 9958,
+              "check": 96208,
+              "checks": 32
+            },
+            "warm": {
+              "calls": 0,
+              "total": 0,
+              "prep": 0,
+              "context": 0,
+              "context_allocations": 0,
+              "solver": 0,
+              "asserts": 0,
+              "pushes": 0,
+              "first": 0,
+              "check": 0,
+              "checks": 0
+            }
+          },
+          {
+            "line": 551,
+            "cold": {
+              "calls": 8,
+              "total": 3605583,
+              "prep": 3169374,
+              "context": 1278375,
+              "context_allocations": 1,
+              "solver": 13126,
+              "asserts": 837792,
+              "pushes": 968663,
+              "first": 11292,
+              "check": 97042,
+              "checks": 32
+            },
+            "warm": {
+              "calls": 0,
+              "total": 0,
+              "prep": 0,
+              "context": 0,
+              "context_allocations": 0,
+              "solver": 0,
+              "asserts": 0,
+              "pushes": 0,
+              "first": 0,
+              "check": 0,
+              "checks": 0
+            }
+          }
+        ]
+      }
+    },
+    "axilite_constraint_test": {
+      "fresh": {
+        "simulation_ns": 28026748,
+        "sites": [
+          {
+            "line": 326,
+            "cold": {
+              "calls": 8,
+              "total": 8435790,
+              "prep": 7414209,
+              "context": 4506166,
+              "context_allocations": 8,
+              "solver": 5626,
+              "asserts": 1301581,
+              "pushes": 1493333,
+              "first": 166794,
+              "check": 596046,
+              "checks": 24
+            },
+            "warm": {
+              "calls": 24,
+              "total": 2472832,
+              "prep": 396126,
+              "context": 0,
+              "context_allocations": 0,
+              "solver": 0,
+              "asserts": 112459,
+              "pushes": 23206,
+              "first": 343707,
+              "check": 1053124,
+              "checks": 72
+            }
+          }
+        ]
+      },
+      "pooled": {
+        "simulation_ns": 20272124,
+        "sites": [
+          {
+            "line": 326,
+            "cold": {
+              "calls": 8,
+              "total": 5090750,
+              "prep": 4066709,
+              "context": 1366917,
+              "context_allocations": 1,
+              "solver": 15541,
+              "asserts": 1204667,
+              "pushes": 1396545,
+              "first": 155792,
+              "check": 613751,
+              "checks": 24
+            },
+            "warm": {
+              "calls": 24,
+              "total": 2589873,
+              "prep": 391791,
+              "context": 0,
+              "context_allocations": 0,
+              "solver": 0,
+              "asserts": 115625,
+              "pushes": 22996,
+              "first": 343877,
+              "check": 1153291,
+              "checks": 72
+            }
+          }
+        ]
+      }
+    },
+    "randomize_range_boundary_test": {
+      "fresh": {
+        "simulation_ns": 1132214585,
+        "sites": [
+          {
+            "line": 421,
+            "cold": {
+              "calls": 8,
+              "total": 9532790,
+              "prep": 8382207,
+              "context": 4546999,
+              "context_allocations": 8,
+              "solver": 8584,
+              "asserts": 1459500,
+              "pushes": 2220959,
+              "first": 276625,
+              "check": 535831,
+              "checks": 32
+            },
+            "warm": {
+              "calls": 792,
+              "total": 106792197,
+              "prep": 7718882,
+              "context": 0,
+              "context_allocations": 0,
+              "solver": 0,
+              "asserts": 3479616,
+              "pushes": 765780,
+              "first": 16351873,
+              "check": 48749591,
+              "checks": 3168
+            }
+          },
+          {
+            "line": 556,
+            "cold": {
+              "calls": 8,
+              "total": 9769249,
+              "prep": 7376457,
+              "context": 4535209,
+              "context_allocations": 8,
+              "solver": 3042,
+              "asserts": 1052958,
+              "pushes": 1560629,
+              "first": 543167,
+              "check": 1319127,
+              "checks": 40
+            },
+            "warm": {
+              "calls": 792,
+              "total": 239391507,
+              "prep": 12518410,
+              "context": 0,
+              "context_allocations": 0,
+              "solver": 0,
+              "asserts": 4663858,
+              "pushes": 735201,
+              "first": 39667584,
+              "check": 120292941,
+              "checks": 3960
+            }
+          },
+          {
+            "line": 696,
+            "cold": {
+              "calls": 8,
+              "total": 7156083,
+              "prep": 6539414,
+              "context": 4605666,
+              "context_allocations": 8,
+              "solver": 2043,
+              "asserts": 950377,
+              "pushes": 892667,
+              "first": 163916,
+              "check": 303040,
+              "checks": 24
+            },
+            "warm": {
+              "calls": 792,
+              "total": 74347581,
+              "prep": 32012403,
+              "context": 0,
+              "context_allocations": 0,
+              "solver": 0,
+              "asserts": 5972866,
+              "pushes": 21711509,
+              "first": 5004530,
+              "check": 15225284,
+              "checks": 2568
+            }
+          },
+          {
+            "line": 810,
+            "cold": {
+              "calls": 8,
+              "total": 8624918,
+              "prep": 7889376,
+              "context": 5255583,
+              "context_allocations": 8,
+              "solver": 2667,
+              "asserts": 981500,
+              "pushes": 1538545,
+              "first": 173376,
+              "check": 232123,
+              "checks": 32
+            },
+            "warm": {
+              "calls": 792,
+              "total": 102007702,
+              "prep": 37822861,
+              "context": 0,
+              "context_allocations": 0,
+              "solver": 0,
+              "asserts": 5855503,
+              "pushes": 26654112,
+              "first": 6565802,
+              "check": 22506354,
+              "checks": 3168
+            }
+          }
+        ]
+      },
+      "pooled": {
+        "simulation_ns": 1063141500,
+        "sites": [
+          {
+            "line": 421,
+            "cold": {
+              "calls": 8,
+              "total": 6086793,
+              "prep": 5005627,
+              "context": 1347209,
+              "context_allocations": 1,
+              "solver": 20751,
+              "asserts": 1446622,
+              "pushes": 2079247,
+              "first": 254210,
+              "check": 512834,
+              "checks": 32
+            },
+            "warm": {
+              "calls": 792,
+              "total": 101826339,
+              "prep": 7554625,
+              "context": 0,
+              "context_allocations": 0,
+              "solver": 0,
+              "asserts": 3621324,
+              "pushes": 730459,
+              "first": 15919619,
+              "check": 45585104,
+              "checks": 3168
+            }
+          },
+          {
+            "line": 556,
+            "cold": {
+              "calls": 8,
+              "total": 6186833,
+              "prep": 3713834,
+              "context": 1066500,
+              "context_allocations": 1,
+              "solver": 10876,
+              "asserts": 990833,
+              "pushes": 1487294,
+              "first": 519000,
+              "check": 1338709,
+              "checks": 40
+            },
+            "warm": {
+              "calls": 792,
+              "total": 232117794,
+              "prep": 11853537,
+              "context": 0,
+              "context_allocations": 0,
+              "solver": 0,
+              "asserts": 4787827,
+              "pushes": 677820,
+              "first": 37971716,
+              "check": 115790189,
+              "checks": 3960
+            }
+          },
+          {
+            "line": 696,
+            "cold": {
+              "calls": 8,
+              "total": 3826710,
+              "prep": 3214877,
+              "context": 1332459,
+              "context_allocations": 1,
+              "solver": 8458,
+              "asserts": 983875,
+              "pushes": 817043,
+              "first": 163333,
+              "check": 305831,
+              "checks": 24
+            },
+            "warm": {
+              "calls": 792,
+              "total": 71897382,
+              "prep": 31018555,
+              "context": 0,
+              "context_allocations": 0,
+              "solver": 0,
+              "asserts": 6095645,
+              "pushes": 20883910,
+              "first": 4908547,
+              "check": 14810875,
+              "checks": 2568
+            }
+          },
+          {
+            "line": 810,
+            "cold": {
+              "calls": 8,
+              "total": 4037125,
+              "prep": 3334082,
+              "context": 1080750,
+              "context_allocations": 1,
+              "solver": 9958,
+              "asserts": 973751,
+              "pushes": 1193167,
+              "first": 130915,
+              "check": 193666,
+              "checks": 32
+            },
+            "warm": {
+              "calls": 792,
+              "total": 98833048,
+              "prep": 36424138,
+              "context": 0,
+              "context_allocations": 0,
+              "solver": 0,
+              "asserts": 5975062,
+              "pushes": 25699523,
+              "first": 6524427,
+              "check": 22485161,
+              "checks": 3168
+            }
+          }
+        ]
+      }
+    },
+    "randomize_rotating_preferences_test": {
+      "fresh": {
+        "simulation_ns": 61756374,
+        "sites": [
+          {
+            "line": 275,
+            "cold": {
+              "calls": 8,
+              "total": 9335792,
+              "prep": 8116251,
+              "context": 4315417,
+              "context_allocations": 8,
+              "solver": 6417,
+              "asserts": 1328044,
+              "pushes": 2339332,
+              "first": 298376,
+              "check": 496499,
+              "checks": 32
+            },
+            "warm": {
+              "calls": 152,
+              "total": 18310967,
+              "prep": 1527543,
+              "context": 0,
+              "context_allocations": 0,
+              "solver": 0,
+              "asserts": 663337,
+              "pushes": 124371,
+              "first": 3468416,
+              "check": 6550952,
+              "checks": 608
+            }
+          }
+        ]
+      },
+      "pooled": {
+        "simulation_ns": 52969125,
+        "sites": [
+          {
+            "line": 275,
+            "cold": {
+              "calls": 8,
+              "total": 5866166,
+              "prep": 4712084,
+              "context": 1239167,
+              "context_allocations": 1,
+              "solver": 18001,
+              "asserts": 1176709,
+              "pushes": 2185212,
+              "first": 276459,
+              "check": 474416,
+              "checks": 32
+            },
+            "warm": {
+              "calls": 152,
+              "total": 18209127,
+              "prep": 1462954,
+              "context": 0,
+              "context_allocations": 0,
+              "solver": 0,
+              "asserts": 631458,
+              "pushes": 125667,
+              "first": 3474127,
+              "check": 6524264,
+              "checks": 608
+            }
+          }
+        ]
+      }
+    }
+  },
+  "samples": [
+    {
+      "seed": 7,
+      "fixtures": {
+        "component_method_randomize_test": {
+          "fresh": 16115875,
+          "pooled": 12575416
+        },
+        "keep_constraints_test": {
+          "fresh": 68128084,
+          "pooled": 64058209
+        },
+        "wrapping_keep_constraint_test": {
+          "fresh": 22158125,
+          "pooled": 14663875
+        },
+        "soft_constraint_randomize_test": {
+          "fresh": 20816417,
+          "pooled": 13985250
+        },
+        "uint64_unique_randomize_test": {
+          "fresh": 244953917,
+          "pooled": 263381416
+        },
+        "relation_inlining_test": {
+          "fresh": 36522041,
+          "pooled": 32464459
+        },
+        "axilite_constraint_test": {
+          "fresh": 18233958,
+          "pooled": 14626625
+        },
+        "signed_remainder_constraint_test": {
+          "fresh": 30086667,
+          "pooled": 19091792
+        },
+        "randomize_range_boundary_test": {
+          "fresh": 547700708,
+          "pooled": 533815458
+        },
+        "randomize_rotating_preferences_test": {
+          "fresh": 34960333,
+          "pooled": 30190583
+        }
+      }
+    },
+    {
+      "seed": 19,
+      "fixtures": {
+        "component_method_randomize_test": {
+          "pooled": 12982583,
+          "fresh": 16517625
+        },
+        "keep_constraints_test": {
+          "pooled": 62089959,
+          "fresh": 66116250
+        },
+        "wrapping_keep_constraint_test": {
+          "pooled": 14702791,
+          "fresh": 22880125
+        },
+        "soft_constraint_randomize_test": {
+          "pooled": 14523375,
+          "fresh": 21030041
+        },
+        "uint64_unique_randomize_test": {
+          "pooled": 237570583,
+          "fresh": 238618750
+        },
+        "relation_inlining_test": {
+          "pooled": 31954417,
+          "fresh": 34015417
+        },
+        "axilite_constraint_test": {
+          "pooled": 14528000,
+          "fresh": 17519792
+        },
+        "signed_remainder_constraint_test": {
+          "pooled": 18277709,
+          "fresh": 29765166
+        },
+        "randomize_range_boundary_test": {
+          "pooled": 530354375,
+          "fresh": 546255125
+        },
+        "randomize_rotating_preferences_test": {
+          "pooled": 31198875,
+          "fresh": 33948000
+        }
+      }
+    },
+    {
+      "seed": 73,
+      "fixtures": {
+        "component_method_randomize_test": {
+          "fresh": 15882875,
+          "pooled": 12752209
+        },
+        "keep_constraints_test": {
+          "fresh": 64586250,
+          "pooled": 62497500
+        },
+        "wrapping_keep_constraint_test": {
+          "fresh": 21053750,
+          "pooled": 13618667
+        },
+        "soft_constraint_randomize_test": {
+          "fresh": 20556709,
+          "pooled": 15018792
+        },
+        "uint64_unique_randomize_test": {
+          "fresh": 234839000,
+          "pooled": 235184959
+        },
+        "relation_inlining_test": {
+          "fresh": 35183250,
+          "pooled": 31656834
+        },
+        "axilite_constraint_test": {
+          "fresh": 17316167,
+          "pooled": 14371708
+        },
+        "signed_remainder_constraint_test": {
+          "fresh": 29662041,
+          "pooled": 17994458
+        },
+        "randomize_range_boundary_test": {
+          "fresh": 549080583,
+          "pooled": 543484416
+        },
+        "randomize_rotating_preferences_test": {
+          "fresh": 36034750,
+          "pooled": 31472709
+        }
+      }
+    },
+    {
+      "seed": 7,
+      "fixtures": {
+        "component_method_randomize_test": {
+          "pooled": 12932375,
+          "fresh": 16440458
+        },
+        "keep_constraints_test": {
+          "pooled": 62084583,
+          "fresh": 70084709
+        },
+        "wrapping_keep_constraint_test": {
+          "pooled": 15134292,
+          "fresh": 24861500
+        },
+        "soft_constraint_randomize_test": {
+          "pooled": 15056792,
+          "fresh": 22200583
+        },
+        "uint64_unique_randomize_test": {
+          "pooled": 242867041,
+          "fresh": 237496500
+        },
+        "relation_inlining_test": {
+          "pooled": 32055916,
+          "fresh": 33696208
+        },
+        "axilite_constraint_test": {
+          "pooled": 14177083,
+          "fresh": 17159917
+        },
+        "signed_remainder_constraint_test": {
+          "pooled": 17319458,
+          "fresh": 28390250
+        },
+        "randomize_range_boundary_test": {
+          "pooled": 535408709,
+          "fresh": 551882875
+        },
+        "randomize_rotating_preferences_test": {
+          "pooled": 33104792,
+          "fresh": 35101250
+        }
+      }
+    },
+    {
+      "seed": 19,
+      "fixtures": {
+        "component_method_randomize_test": {
+          "fresh": 16822084,
+          "pooled": 15982500
+        },
+        "keep_constraints_test": {
+          "fresh": 64038541,
+          "pooled": 61422333
+        },
+        "wrapping_keep_constraint_test": {
+          "fresh": 20380083,
+          "pooled": 13543958
+        },
+        "soft_constraint_randomize_test": {
+          "fresh": 19802917,
+          "pooled": 12977166
+        },
+        "uint64_unique_randomize_test": {
+          "fresh": 229228000,
+          "pooled": 280848500
+        },
+        "relation_inlining_test": {
+          "fresh": 33937834,
+          "pooled": 31458125
+        },
+        "axilite_constraint_test": {
+          "fresh": 17226250,
+          "pooled": 14429084
+        },
+        "signed_remainder_constraint_test": {
+          "fresh": 27774125,
+          "pooled": 17495666
+        },
+        "randomize_range_boundary_test": {
+          "fresh": 556439500,
+          "pooled": 519801583
+        },
+        "randomize_rotating_preferences_test": {
+          "fresh": 33654875,
+          "pooled": 30218958
+        }
+      }
+    },
+    {
+      "seed": 73,
+      "fixtures": {
+        "component_method_randomize_test": {
+          "pooled": 12111792,
+          "fresh": 15229583
+        },
+        "keep_constraints_test": {
+          "pooled": 61361291,
+          "fresh": 63014625
+        },
+        "wrapping_keep_constraint_test": {
+          "pooled": 12963333,
+          "fresh": 19784500
+        },
+        "soft_constraint_randomize_test": {
+          "pooled": 12897666,
+          "fresh": 19549083
+        },
+        "uint64_unique_randomize_test": {
+          "pooled": 228312792,
+          "fresh": 229613042
+        },
+        "relation_inlining_test": {
+          "pooled": 32169666,
+          "fresh": 34724917
+        },
+        "axilite_constraint_test": {
+          "pooled": 14292291,
+          "fresh": 17079250
+        },
+        "signed_remainder_constraint_test": {
+          "pooled": 17482292,
+          "fresh": 27250958
+        },
+        "randomize_range_boundary_test": {
+          "pooled": 525350208,
+          "fresh": 540817792
+        },
+        "randomize_rotating_preferences_test": {
+          "pooled": 30006709,
+          "fresh": 33376166
+        }
+      }
+    },
+    {
+      "seed": 7,
+      "fixtures": {
+        "component_method_randomize_test": {
+          "fresh": 14867667,
+          "pooled": 11893333
+        },
+        "keep_constraints_test": {
+          "fresh": 64432333,
+          "pooled": 61296166
+        },
+        "wrapping_keep_constraint_test": {
+          "fresh": 21086291,
+          "pooled": 13381417
+        },
+        "soft_constraint_randomize_test": {
+          "fresh": 20081417,
+          "pooled": 13148375
+        },
+        "uint64_unique_randomize_test": {
+          "fresh": 229008167,
+          "pooled": 232357000
+        },
+        "relation_inlining_test": {
+          "fresh": 33914083,
+          "pooled": 30876625
+        },
+        "axilite_constraint_test": {
+          "fresh": 16984625,
+          "pooled": 14088084
+        },
+        "signed_remainder_constraint_test": {
+          "fresh": 27896041,
+          "pooled": 16790709
+        },
+        "randomize_range_boundary_test": {
+          "fresh": 535218667,
+          "pooled": 519046209
+        },
+        "randomize_rotating_preferences_test": {
+          "fresh": 33250083,
+          "pooled": 30688458
+        }
+      }
+    }
+  ]
+}

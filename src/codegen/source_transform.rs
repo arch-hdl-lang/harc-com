@@ -246,7 +246,7 @@ pub(crate) fn normalize_vec_record_elem_fields(
     std::borrow::Cow::Owned(normalized)
 }
 
-fn collect_txn_keeps(items: &[TxnBodyItem]) -> Vec<Expr> {
+pub(crate) fn collect_txn_keeps(items: &[TxnBodyItem]) -> Vec<Expr> {
     let mut out = Vec::new();
     collect_txn_keeps_with_guard(items, None, &mut out);
     out
@@ -274,15 +274,133 @@ fn collect_txn_keeps_with_guard(items: &[TxnBodyItem], guard: Option<Expr>, out:
     }
 }
 
-fn guarded_keep_expr(guard: Expr, keep: Expr, span: Span) -> Expr {
-    if let ExprKind::ForEachConstraint { var, iter, body } = &*keep.kind {
-        return Expr::new(
+/// Walk `expr` and replace each `ExprKind::Ident(name)` whose name is
+/// in `subst` with the corresponding substitute expression (cloned in
+/// place). Used by `expand_relation_calls` to bind each relation's
+/// formal parameter to the actual call argument before the body is
+/// added to the Z3 solver block.
+///
+/// The substitute can be any expression — a bare ident (the common
+/// case: `R(pkt)` → `pkt`), a field access (`R(env.agent.txn)`), or
+/// a deeper subtree. Field-access names (`Field { name, .. }`) are
+/// attribute references, not bindings, so they're never substituted.
+pub(crate) fn substitute_idents(expr: &Expr, subst: &std::collections::HashMap<String, Expr>) -> Expr {
+    let span = expr.span;
+    let new_kind: ExprKind = match &*expr.kind {
+        ExprKind::Ident(id) => {
+            if let Some(replacement) = subst.get(&id.name) {
+                // Splice the replacement's *kind* in at the current
+                // span. Keeping the original ident's span preserves
+                // source attribution in any future diagnostic.
+                return Expr::new((*replacement.kind).clone(), span);
+            }
+            ExprKind::Ident(id.clone())
+        }
+        ExprKind::Field { target, name } => ExprKind::Field {
+            target: substitute_idents(target, subst),
+            name: name.clone(),
+        },
+        ExprKind::Index { target, index } => ExprKind::Index {
+            target: substitute_idents(target, subst),
+            index: substitute_idents(index, subst),
+        },
+        ExprKind::BitSlice { target, hi, lo } => ExprKind::BitSlice {
+            target: substitute_idents(target, subst),
+            hi: substitute_idents(hi, subst),
+            lo: substitute_idents(lo, subst),
+        },
+        ExprKind::Call { callee, args } => ExprKind::Call {
+            callee: substitute_idents(callee, subst),
+            args: args
+                .iter()
+                .map(|a| match a {
+                    CallArg::Expr(e) => CallArg::Expr(substitute_idents(e, subst)),
+                    CallArg::Named { name, value } => CallArg::Named {
+                        name: name.clone(),
+                        value: substitute_idents(value, subst),
+                    },
+                })
+                .collect(),
+        },
+        ExprKind::ForEachConstraint { var, iter, body } => {
+            let mut scoped = subst.clone();
+            scoped.remove(&var.name);
             ExprKind::ForEachConstraint {
                 var: var.clone(),
+                iter: substitute_idents(iter, subst),
+                body: body.iter().map(|e| substitute_idents(e, &scoped)).collect(),
+            }
+        }
+        ExprKind::Cast { expr, ty } => ExprKind::Cast {
+            expr: substitute_idents(expr, subst),
+            ty: ty.clone(),
+        },
+        ExprKind::Unary { op, expr } => ExprKind::Unary {
+            op: *op,
+            expr: substitute_idents(expr, subst),
+        },
+        ExprKind::Binary { op, lhs, rhs } => ExprKind::Binary {
+            op: *op,
+            lhs: substitute_idents(lhs, subst),
+            rhs: substitute_idents(rhs, subst),
+        },
+        ExprKind::Ternary {
+            cond,
+            then_branch,
+            else_branch,
+        } => ExprKind::Ternary {
+            cond: substitute_idents(cond, subst),
+            then_branch: substitute_idents(then_branch, subst),
+            else_branch: substitute_idents(else_branch, subst),
+        },
+        ExprKind::Paren(inner) => ExprKind::Paren(substitute_idents(inner, subst)),
+        ExprKind::Membership { expr, set } => ExprKind::Membership {
+            expr: substitute_idents(expr, subst),
+            set: substitute_idents(set, subst),
+        },
+        ExprKind::SetLit(items) => {
+            ExprKind::SetLit(items.iter().map(|x| substitute_idents(x, subst)).collect())
+        }
+        ExprKind::RangeLit { lo, hi, end } => ExprKind::RangeLit {
+            end: *end,
+            lo: lo.as_ref().map(|x| substitute_idents(x, subst)),
+            hi: hi.as_ref().map(|x| substitute_idents(x, subst)),
+        },
+        // Literals, ImplicitSelf, and the spec-§5 / §6 / §8 forms
+        // (HashHash, SeqRepeat, DistLit, etc.) don't bind names and
+        // aren't expected inside constraint bodies; pass through
+        // verbatim. If a relation body happens to contain one of these
+        // shapes, the downstream constraint translator will reject it
+        // with a clear "not supported" error, same as it would for an
+        // un-inlined body.
+        other => other.clone(),
+    };
+    Expr::new(new_kind, span)
+}
+
+pub(crate) const GUARDED_FOREACH_PREFIX: &str = "$harc_when_";
+
+fn guarded_keep_expr(guard: Expr, keep: Expr, span: Span) -> Expr {
+    if let ExprKind::ForEachConstraint { var, iter, body } = &*keep.kind {
+        // The guard is outside the loop's scope. Give the loop a compiler-only
+        // name before moving the guard into its body so it cannot capture a
+        // transaction field or constant with the same spelling as the binder.
+        let fresh = Ident {
+            name: format!("{GUARDED_FOREACH_PREFIX}{}", var.name),
+            span: var.span,
+        };
+        let renamed = std::collections::HashMap::from([
+            (var.name.clone(), Expr::new(ExprKind::Ident(fresh.clone()), var.span)),
+        ]);
+        return Expr::new(
+            ExprKind::ForEachConstraint {
+                var: fresh,
                 iter: iter.clone(),
                 body: body
                     .iter()
-                    .map(|clause| guarded_keep_expr(guard.clone(), clause.clone(), clause.span))
+                    .map(|clause| {
+                        guarded_keep_expr(guard.clone(), substitute_idents(clause, &renamed), clause.span)
+                    })
                     .collect(),
             },
             span,
@@ -412,7 +530,8 @@ pub(crate) fn prefix_record_keep_expr(
                 .map(|e| prefix_record_keep_expr(e, prefix, field_names))
                 .collect(),
         ),
-        ExprKind::RangeLit { lo, hi } => ExprKind::RangeLit {
+        ExprKind::RangeLit { lo, hi, end } => ExprKind::RangeLit {
+            end: *end,
             lo: lo
                 .as_ref()
                 .map(|e| prefix_record_keep_expr(e, prefix, field_names)),

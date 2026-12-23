@@ -71,7 +71,7 @@ fn record_covergroup_reads_at(
                             expr,
                         )?;
                     }
-                    crate::ir::CovBinValue::Range { lo, hi } => {
+                    crate::ir::CovBinValue::Range { lo, hi, .. } => {
                         for bound in [lo, hi].into_iter().flatten() {
                             if let crate::ir::CovBinBound::Runtime(expr) = bound {
                                 record_expr_reads_at(
@@ -1091,7 +1091,7 @@ fn analyze_impl(
                                 expr,
                             )?;
                         }
-                        crate::ir::CovBinValue::Range { lo, hi } => {
+                        crate::ir::CovBinValue::Range { lo, hi, .. } => {
                             for bound in [lo, hi].into_iter().flatten() {
                                 if let crate::ir::CovBinBound::Runtime(expr) = bound {
                                     record_expr_reads_at(
