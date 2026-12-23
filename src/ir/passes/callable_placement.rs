@@ -7,7 +7,7 @@ use crate::ir::{
     Terminator, TestCallableMember, TestId, TestSchema, TestbenchId, TestbenchSchema,
     TestbenchTypeId, TransactorId, TransactorMethodTarget,
 };
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -219,11 +219,13 @@ impl CallableCatalog {
         })?;
         let testbench = testbench_for_test(prog, test)?;
         let instances = concrete_component_instances(prog, testbench)?;
+        let ref_bindings = collect_ref_bindings(prog, self, test, testbench, &instances);
         let context = EffectContext {
             prog,
             test,
             testbench,
             instances: &instances,
+            ref_bindings: ref_bindings.as_ref(),
         };
         let root_receivers = effect_root_receivers(&context, root_callable)?;
         let mut queue = root_receivers
@@ -371,6 +373,14 @@ struct EffectContext<'a> {
     test: &'a TestSchema,
     testbench: &'a TestbenchSchema,
     instances: &'a [EffectReceiver],
+    ref_bindings: Option<&'a RefBindings<'a>>,
+}
+
+type RefBindings<'a> = BTreeMap<(ComponentId, &'a str), RefTargets>;
+
+enum RefTargets {
+    Known(BTreeSet<EffectReceiver>),
+    Dynamic,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -765,6 +775,7 @@ fn event_dispatch_dependencies(
         test,
         testbench,
         instances,
+        ..
     } = *context;
     let mut dependencies = BTreeSet::new();
     let mut pending = VecDeque::from([(source, event.to_string())]);
@@ -1128,6 +1139,85 @@ fn concrete_component_instances(
     Ok(out)
 }
 
+/// Collect every possible direct binding for each schema field in this test.
+/// A value copy preserves the field's target. Fall back to the full test
+/// inventory if a store's destination cannot be resolved.
+fn collect_ref_bindings<'a>(
+    prog: &'a TbProgram,
+    catalog: &CallableCatalog,
+    test: &TestSchema,
+    testbench: &TestbenchSchema,
+    instances: &[EffectReceiver],
+) -> Option<RefBindings<'a>> {
+    if !prog
+        .components
+        .iter()
+        .any(|schema| schema.fields.iter().any(|field| field.is_ref))
+    {
+        return None;
+    }
+    let mut bindings = BTreeMap::new();
+    for callable in catalog.callables() {
+        match callable.owner {
+            CallableOwner::Test { id, .. } if id != test.id => continue,
+            CallableOwner::TestbenchType(id) if id != testbench.type_id => continue,
+            _ => {}
+        }
+        let function = prog.function(callable.function);
+        for statement in function.blocks.iter().flat_map(|block| &block.stmts) {
+            let Stmt::ComponentSubAssign {
+                dst,
+                field,
+                src,
+                is_ref: true,
+            } = statement
+            else {
+                continue;
+            };
+            if !matches!(
+                callable.owner,
+                CallableOwner::Test { .. } | CallableOwner::TestbenchType(_)
+            ) {
+                return None;
+            }
+            let ComponentBase::Path(path) = dst else {
+                return None;
+            };
+            let owner = testbench_connect_endpoint(prog, testbench, path)
+                .ok()?
+                .component()?;
+            let schema = prog.components.get(owner.index())?;
+            let target_field = schema.field(field)?;
+            let ComponentFieldKind::Sub {
+                component: target_type,
+                ..
+            } = target_field.kind
+            else {
+                // Scoreboard refs do not participate in component event dispatch.
+                continue;
+            };
+            let candidate = match src {
+                ComponentBase::Path(path) => instances.iter().find(|instance| {
+                    matches!(instance, EffectReceiver::Component { path: owned_path, component, .. }
+                        if owned_path == path && *component == target_type)
+                }),
+                _ => None,
+            };
+            let targets = bindings
+                .entry((owner, field.as_str()))
+                .or_insert_with(|| RefTargets::Known(BTreeSet::new()));
+            match (targets, candidate) {
+                (RefTargets::Known(known), Some(candidate)) => {
+                    known.insert(candidate.clone());
+                }
+                (targets, None) => *targets = RefTargets::Dynamic,
+                (RefTargets::Dynamic, Some(_)) => {}
+            }
+        }
+    }
+    Some(bindings)
+}
+
 fn component_receivers_for_base(
     context: &EffectContext<'_>,
     function: &TbFunction,
@@ -1181,6 +1271,7 @@ fn component_receivers_for_base(
         let Some(ComponentFieldSchema {
             kind: ComponentFieldKind::Sub { component: child, .. },
             is_ref,
+            name,
             ..
         }) = schema.field(segment)
         else {
@@ -1190,16 +1281,23 @@ fn component_receivers_for_base(
             )));
         };
         if *is_ref {
-            // A reference can point at any test-owned instance of its type.
-            // Use possible targets' paths and modes for fanout and visited
-            // nodes, even when the same reference is followed again.
             if !receivers.is_empty() {
-                receivers = context
-                    .instances
-                    .iter()
-                    .filter(|candidate| candidate.component() == Some(*child))
-                    .cloned()
-                    .collect();
+                // Copies carry the pointer unchanged, so consider bindings from
+                // all instances of this schema field. A binding through another
+                // reference may point at any test-owned instance of the type.
+                let targets = context
+                    .ref_bindings
+                    .map(|bindings| bindings.get(&(component, name.as_str())));
+                receivers = match targets {
+                    Some(Some(RefTargets::Known(targets))) => targets.iter().cloned().collect(),
+                    Some(None) => Vec::new(),
+                    Some(Some(RefTargets::Dynamic)) | None => context
+                        .instances
+                        .iter()
+                        .filter(|candidate| candidate.component() == Some(*child))
+                        .cloned()
+                        .collect(),
+                };
             }
         } else {
             for receiver in &mut receivers {

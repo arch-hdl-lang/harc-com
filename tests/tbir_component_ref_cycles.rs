@@ -118,6 +118,59 @@ end test Example
 }
 
 #[test]
+fn callbacks_through_refs_use_the_fields_bound_targets() {
+    let source = r#"
+agent Leaf
+    owner : ref Branch
+    pulse : out event<uint<8>>
+end agent Leaf
+agent Branch
+    source : Leaf
+end agent Branch
+test Example
+    let dut : Top
+    let left : Branch
+    let right : Branch
+    on 1 cycles
+        emit left.source.owner.source.pulse(1)
+    end on
+    run
+        left.source.owner = ref left
+        on right.source.pulse(v)
+            wait 1 cycle
+            log(info, "value=${v}")
+        end on
+        wait 2 cycles
+    end run
+end test Example
+"#;
+    lower::lower_program(&merged(source)).expect("the ref cannot reach the waiting sibling");
+
+    for binding in [
+        "left.source.owner = ref right",
+        "left.source.owner = ref left
+        left.source.owner = ref right",
+        "right.source.owner = ref right
+        left.source.owner = ref right.source.owner",
+        "right.source.owner = ref right
+        left.source = right.source",
+    ] {
+        let source = source.replace("left.source.owner = ref left", binding);
+        let error = lower::lower_program(&merged(&source))
+            .expect_err("a reference that can reach a waiting sibling must be rejected")
+            .to_string();
+        assert!(
+            error.contains("may advance simulation time"),
+            "{binding}: {error}"
+        );
+        assert!(
+            error.contains("Example_on_event_run_"),
+            "{binding}: {error}"
+        );
+    }
+}
+
+#[test]
 fn reference_cycle_simulates_in_both_layouts() {
     let present = Command::new("verilator")
         .arg("--version")
