@@ -29,7 +29,7 @@ pub(crate) use implementation::{
     transactor_has_target_threads, transactor_is_always_on_dut_event_host,
     transactor_is_analysis_source, transactor_is_component, transactor_is_dut_poking_bfm,
     transactor_is_event_driven, transactor_is_function_library, transactor_is_passive_helper,
-    transactor_is_reactive_monitor, validate_mode_metadata, CompSource,
+    transactor_is_reactive_monitor, validate_mode_metadata, validate_owned_component_cycles, CompSource,
 };
 
 /// Return the bare self-event name subscribed by a non-periodic

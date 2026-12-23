@@ -3925,6 +3925,7 @@ fn lower_program_impl(
         prog.components.push(schema);
     }
     components::validate_mode_metadata(&prog.components)?;
+    components::validate_owned_component_cycles(&prog.components)?;
     // Pass 1b: resolve `connect` edges (env + agent components — both carry
     // a `connect` block wiring their sub-components), now that every
     // component schema (fields + methods) exists. An agent's

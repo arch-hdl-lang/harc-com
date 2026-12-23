@@ -18,6 +18,7 @@ fn collect_component_covergroups(
         ))
     })?;
     for field in &schema.fields {
+        if field.is_ref { continue; }
         match &field.kind {
             crate::ir::ComponentFieldKind::Covgroup { covgroup } => {
                 out.insert(*covgroup);
