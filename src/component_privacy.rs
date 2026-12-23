@@ -1,6 +1,6 @@
 //! Type-scoped access checks for component members. Run before desugaring.
 use crate::{ast::*, lexer::Span};
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap};
 
 #[derive(Debug, Clone)]
 pub struct PrivacyError {
@@ -265,14 +265,6 @@ impl Model {
             }
         }
         m
-    }
-    fn for_test(&self, name: &str, global_applies: &std::collections::HashSet<String>) -> Self {
-        let mut scoped = self.clone();
-        let mut seen = global_applies.clone();
-        for apply in self.test_applies.get(name).into_iter().flatten() {
-            scoped.activate(apply, &mut seen);
-        }
-        scoped
     }
     fn activate(&mut self, apply: &ApplyDecl, seen: &mut std::collections::HashSet<String>) {
         let name = apply
@@ -1144,18 +1136,56 @@ pub fn diagnostics(files: &[SourceFile]) -> Vec<PrivacyError> {
 }
 fn diagnostics_normalized(files: &[SourceFile]) -> Vec<PrivacyError> {
     let mut errors = Vec::new();
-    let mut model = Model::build(files);
-    let mut global_applies = std::collections::HashSet::new();
+    let model = Model::build(files);
+    // Unapplied extensions are absent from the base member table. A private
+    // member introduced by an aspect still requires privacy checking.
+    let private_extension = || {
+        model.packages.values().flatten().any(|(item, _)| {
+            let Item::Extend(ExtendDecl {
+                body: ExtendBody::Component(items),
+                ..
+            }) = item else {
+                return false;
+            };
+            items.iter().any(|member| match member {
+                ComponentItem::Field(field) => field.visibility == MemberVisibility::Private,
+                ComponentItem::Hookable(method) => method.visibility == MemberVisibility::Private,
+                _ => false,
+            })
+        })
+    };
+    if !model.has_private && !private_extension() {
+        return errors;
+    }
+    let mut file_applies: HashMap<SourceId, Vec<ApplyDecl>> = HashMap::new();
+    let mut test_sources = HashMap::new();
     for file in files {
-        for item in &file.items {
-            if let Item::Apply(apply) = item {
-                model.activate(apply, &mut global_applies);
+        for (i, item) in file.items.iter().enumerate() {
+            match item {
+                Item::Apply(a) => file_applies.entry(file.item_source(i)).or_default().push(a.clone()),
+                Item::Test(t) => { test_sources.insert(t.name.name.clone(), file.item_source(i)); }
+                _ => {}
             }
         }
     }
-    if !model.has_private {
-        return errors;
-    }
+    let scoped_test = |name: &str| {
+        let mut applies = test_sources
+            .get(name)
+            .and_then(|source| file_applies.get(source))
+            .into_iter()
+            .flatten()
+            .chain(model.test_applies.get(name).into_iter().flatten())
+            .peekable();
+        if applies.peek().is_none() {
+            return Cow::Borrowed(&model);
+        }
+        let mut scoped = model.clone();
+        let mut seen = std::collections::HashSet::new();
+        for apply in applies {
+            scoped.activate(apply, &mut seen);
+        }
+        Cow::Owned(scoped)
+    };
     for file in files {
         for (i, item) in file.items.iter().enumerate() {
             let test_name = match item {
@@ -1166,9 +1196,9 @@ fn diagnostics_normalized(files: &[SourceFile]) -> Vec<PrivacyError> {
                 }
                 _ => None,
             };
-            let scoped = test_name.map(|name| model.for_test(name, &global_applies));
+            let scoped = test_name.map(|name| scoped_test(name));
             let mut w = Walk {
-                model: scoped.as_ref().unwrap_or(&model),
+                model: scoped.as_deref().unwrap_or(&model),
                 owner: None,
                 implicit: None,
                 scopes: vec![HashMap::new()],
@@ -1188,7 +1218,7 @@ fn diagnostics_normalized(files: &[SourceFile]) -> Vec<PrivacyError> {
             let Item::Test(test) = item else {
                 continue;
             };
-            let scoped = model.for_test(&test.name.name, &global_applies);
+            let scoped = scoped_test(&test.name.name);
             let implicit = test.for_testbench.as_ref().map(|n| n.name.clone());
             let mut scope = HashMap::new();
             if let Some(lets) = scoped.test_lets.get(&test.name.name) {
