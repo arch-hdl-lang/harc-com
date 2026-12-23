@@ -834,6 +834,7 @@ mod tests {
                 testbench_record_locals: Vec::new(),
                 ret: None,
                 implicit_returns: vec![],
+            assignment_sources: Vec::new(),
             }],
             ..Default::default()
         }
@@ -1020,6 +1021,7 @@ mod tests {
             testbench_record_locals: Vec::new(),
             ret: None,
             implicit_returns: vec![],
+            assignment_sources: Vec::new(),
         });
         let table = run(&prog, &TargetProfile::single_site());
         assert!(table.blocks.contains_key(&(FunctionId(0), BlockId(0))));

@@ -1,0 +1,189 @@
+//! Recover SV sizing input from retained source, never from folded legacy literals.
+use crate::ast::{BinaryOp, Expr as AstExpr, ExprKind, UnaryOp};
+use crate::ir::integer_semantics::SizingError;
+use crate::ir::{BinOp, Expr, IrType, LocalId, UnOp};
+
+fn literal(text: &str) -> Result<Expr, SizingError> {
+    let text = text.replace('_', "");
+    let (width, signed, radix, digits) = if let Some((width, body)) = text.split_once('\'') {
+        let width: u32 = width
+            .parse()
+            .map_err(|_| SizingError("invalid sized literal width"))?;
+        if width == 0 || width > 1024 {
+            return Err(SizingError(
+                "literal width outside supported 1..=1024 range",
+            ));
+        }
+        let (signed, body) = if body.starts_with(['s', 'S']) {
+            (true, &body[1..])
+        } else {
+            (false, body)
+        };
+        let (base, digits) = body
+            .split_at_checked(1)
+            .ok_or(SizingError("missing literal base"))?;
+        let radix = match base {
+            "h" | "H" => 16,
+            "b" | "B" => 2,
+            "d" | "D" => 10,
+            "o" | "O" => 8,
+            _ => return Err(SizingError("unsupported literal base")),
+        };
+        (Some(width), signed, radix, digits)
+    } else if let Some(digits) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        (None, false, 16, digits)
+    } else if let Some(digits) = text.strip_prefix("0b").or_else(|| text.strip_prefix("0B")) {
+        (None, false, 2, digits)
+    } else {
+        (None, true, 10, text.as_str())
+    };
+    // Intentionally fail before narrowing: values above u64 require typed wide
+    // literal leaves in the resolver, not a masked host-carrier approximation.
+    let mut value = u64::from_str_radix(digits, radix).map_err(|_| {
+        SizingError("literal value is unsupported (invalid digits, X/Z, or above 64 bits)")
+    })?;
+    let width = match width {
+        Some(width) => width,
+        None => {
+            // SV permits implementation variation for large unsized numbers.
+            // Even leading zero digits can affect Icarus and Verilator
+            // differently. Do not silently choose a simulator-specific policy.
+            let digit_bits = match radix {
+                16 => digits.len().saturating_mul(4),
+                2 => digits.len(),
+                _ => 0,
+            };
+            if (signed && value > i32::MAX as u64)
+                || (!signed && (value > u32::MAX as u64 || digit_bits > 32))
+            {
+                return Err(SizingError(
+                    "unsized literal width is implementation-dependent; use an explicitly sized literal",
+                ));
+            }
+            32
+        }
+    };
+    if width < 64 {
+        value &= (1u64 << width) - 1;
+    }
+    Ok(Expr::Literal {
+        value,
+        ty: if signed {
+            IrType::SInt(Some(width))
+        } else {
+            IrType::UInt(Some(width))
+        },
+    })
+}
+
+/// Translate retained source with its lexical local bindings. Unsupported syntax
+/// stays unresolved; it is never replaced by legacy folded or inferred values.
+pub fn lower(
+    expr: &AstExpr,
+    local: &impl Fn(&str) -> Option<LocalId>,
+) -> Result<Expr, SizingError> {
+    let child = |e| lower(e, local).map(Box::new);
+    Ok(match &*expr.kind {
+        ExprKind::Int(text) => literal(text)?,
+        ExprKind::Bool(value) => Expr::Literal {
+            value: u64::from(*value),
+            ty: IrType::Bool,
+        },
+        ExprKind::Ident(name) => Expr::Local(local(&name.name).ok_or(SizingError(
+            "source identifier has no captured local binding",
+        ))?),
+        ExprKind::Paren(inner) => lower(inner, local)?,
+        ExprKind::Unary { op, expr } => Expr::Unary(
+            match op {
+                UnaryOp::Neg => UnOp::Neg,
+                UnaryOp::Not | UnaryOp::NotKw => UnOp::Not,
+                UnaryOp::BitNot => UnOp::BitNot,
+            },
+            child(expr)?,
+        ),
+        ExprKind::Binary { op, lhs, rhs } => Expr::Binary(
+            match op {
+                BinaryOp::Add => BinOp::Add,
+                BinaryOp::Sub => BinOp::Sub,
+                BinaryOp::Mul => BinOp::Mul,
+                BinaryOp::Div => BinOp::Div,
+                BinaryOp::Mod => BinOp::Mod,
+                BinaryOp::Eq => BinOp::Eq,
+                BinaryOp::Ne => BinOp::Ne,
+                BinaryOp::Lt => BinOp::Lt,
+                BinaryOp::Le => BinOp::Le,
+                BinaryOp::Gt => BinOp::Gt,
+                BinaryOp::Ge => BinOp::Ge,
+                BinaryOp::AndAnd | BinaryOp::AndKw => BinOp::And,
+                BinaryOp::OrOr | BinaryOp::OrKw => BinOp::Or,
+                BinaryOp::BitAnd => BinOp::BitAnd,
+                BinaryOp::BitOr => BinOp::BitOr,
+                BinaryOp::BitXor => BinOp::BitXor,
+                BinaryOp::Shl => BinOp::Shl,
+                BinaryOp::Shr => BinOp::Shr,
+                _ => {
+                    return Err(SizingError(
+                        "source operator not supported by SV sizing preview",
+                    ))
+                }
+            },
+            child(lhs)?,
+            child(rhs)?,
+        ),
+        ExprKind::Ternary {
+            cond,
+            then_branch,
+            else_branch,
+        } => Expr::Ternary(child(cond)?, child(then_branch)?, child(else_branch)?),
+        _ => {
+            return Err(SizingError(
+                "source expression not supported by SV sizing preview",
+            ))
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn ty(text: &str) -> IrType {
+        match literal(text).unwrap() {
+            Expr::Literal { ty, .. } => ty,
+            _ => unreachable!(),
+        }
+    }
+    #[test]
+    fn lexical_kind_controls_signedness_not_value() {
+        assert_eq!(ty("15"), IrType::SInt(Some(32)));
+        assert_eq!(ty("2147483647"), IrType::SInt(Some(32)));
+        assert_eq!(ty("0xffffffff"), IrType::UInt(Some(32)));
+        assert_eq!(ty("0x0f"), IrType::UInt(Some(32)));
+        assert_eq!(ty("0b1111"), IrType::UInt(Some(32)));
+        assert_eq!(ty("8'hff"), IrType::UInt(Some(8)));
+        assert_eq!(ty("8'shff"), IrType::SInt(Some(8)));
+        assert_eq!(ty("129'h1"), IrType::UInt(Some(129)));
+    }
+    #[test]
+    fn literal_width_and_value_are_not_host_truncated() {
+        assert!(literal("0x100000000").is_err());
+        assert!(literal("0x0000000001").is_err());
+        assert_eq!(ty("36'h100000000"), IrType::UInt(Some(36)));
+        assert!(literal("2147483648").is_err());
+        assert!(literal("4294967296").is_err());
+        assert!(literal("0x10000000000000000").is_err());
+        assert!(literal("0'h0").is_err());
+        assert!(literal("8'hxx").is_err());
+        match literal("4'hff").unwrap() {
+            Expr::Literal { value, .. } => assert_eq!(value, 15),
+            _ => unreachable!(),
+        }
+    }
+    #[test]
+    fn captured_names_and_unary_minus_survive_source_translation() {
+        let e = crate::parser::parse_expr_fragment_complete("x + -1").unwrap();
+        let translated = lower(&e, &|name| (name == "x").then_some(LocalId(7))).unwrap();
+        assert!(matches!(translated, Expr::Binary(BinOp::Add, a, b)
+            if matches!(*a, Expr::Local(LocalId(7))) && matches!(*b, Expr::Unary(UnOp::Neg, _))));
+        assert!(lower(&e, &|_| None).is_err());
+    }
+}

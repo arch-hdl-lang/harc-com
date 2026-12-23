@@ -7,31 +7,47 @@ changes must compare HARC results against these cases before switching defaults.
 
 ### Implemented inspection stage
 
-`harc dump-ir --pass sv-integer-sizing <files.harc>` now provides a read-only
-preview for assignments in lowered TB-IR. It resolves supported integral
-expressions in declared helper return contexts with parameter leaves and prints
-operation types and explicit value
-conversions. The ordinary dump and executable IR remain unchanged. This is not
-an SV simulation mode.
+`harc dump-ir --pass sv-integer-sizing <files.harc>` provides a read-only
+preview for ordinary local declarations, assignments, and helper returns.
+Lowering preserves the original expression AST (including literal spelling and
+source spans), lexical local bindings, and declared-versus-inferred status in an
+assignment side table. The preview reconstructs source expressions and prints
+resolved operation types and explicit value conversions. Executable expressions
+and runtime semantics remain unchanged. Retaining ASTs and bindings adds compile-time
+memory overhead in normal lowering as well as in the preview; this stage does not
+claim a memory or performance improvement.
 
-Each local assignment is reported as resolved or `UNRESOLVED`; successful command
-exit means the inspection ran, not that all expressions conform. The report counts
-both outcomes. Non-assignment statements, argument contexts, DUT stores, and
-terminators are not analyzed in this stage. Other assignments remain unresolved:
-the IR does not distinguish declared locals from types inferred under legacy
-rules, which must not become fabricated SV assignment contexts. Parameter leaves
-and helper return slots retain declared signature types. Literal and width-cast
-nodes are rejected by this integration because lowering can manufacture them and
-does not retain sufficient source provenance. The resolver API separately accepts
-explicitly supplied sized literals and width conversions, and rejects unknown
-widths and unsupported forms. Port signedness is not guessed. Existing source
-lowering restrictions still apply before this inspection pass, so this command
-cannot yet analyze every source expression that the future contract will admit.
+Declared locals use their declared context. Inferred locals get an SV type from
+their source initializer without destination context; subsequent assignments use
+that fixed type. Legacy inferred types and folded literals are not substituted.
+Binding capture precedes declarations, preserving shadowing and self-shadowing
+initializers. Block coordinates are remapped when lowering removes unreachable
+blocks. The side table is valid for freshly lowered IR; clients that mutate
+statements, local types, or block layout must discard it before running the
+preview. The CLI runs the preview directly after lowering and verification.
+
+Each local assignment is reported as resolved or `UNRESOLVED`; command success
+means inspection completed, not full conformance. Calls, fields/ports, width
+methods/casts, wrapping operators, and non-local destinations remain unsupported
+by the source adapter. Literal values above 64 bits are retained in the source
+metadata but explicitly unresolved until typed wide literal values are supported;
+a wider declared literal width is supported when the value fits. Unsized literals
+are resolved only in the common 32-bit subset: positive decimal values through
+`2147483647`, and based literals whose value and digit count fit 32 bits. Larger
+unsized values or longer based spellings require explicit size. Local probes on
+Icarus 12.0 and Verilator 5.048 found `$bits(2147483648)` to be 33 versus 32 and
+`$bits('h0000000001)` to be 40 versus 32. The preview deliberately avoids choosing
+one implementation's permitted unsized-width policy; this remains a target
+contract decision before enabling the broader literal domain. Implicit default
+initialization has no source expression and is reported unresolved, while its
+declared type remains available for subsequent assignments. Existing source
+lowering restrictions still apply before this pass, including rejection of an
+untyped local initialized solely from an unsized literal.
 
 The typed expression representation is separate from executable `Expr` until
 the emitter can consume resolved operations. In this preview existing `Shr`
 means the proposed logical shift, not today's signed runtime behavior. Full
-arithmetic-shift syntax, literal provenance, all use-site contexts, and codegen
+arithmetic-shift syntax, wide literal values, all use-site contexts, and codegen
 integration remain subsequent steps; the preview must not be used as evidence
 of runtime conformance.
 

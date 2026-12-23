@@ -22,49 +22,110 @@ pub struct SizingReport {
     pub assignments: Vec<AssignmentSizing>,
 }
 
-fn source_provenance(expr: &Expr) -> Result<(), SizingError> {
-    crate::ir::visit::try_walk_expr(expr, &mut |node| match node {
-        Expr::Literal { .. } | Expr::WideLiteral(_) | Expr::WidthCast { .. } => Err(SizingError(
-            "literal/conversion source provenance unavailable in legacy IR",
-        )),
-        _ => Ok(()),
-    })
+fn scalar_type(expr: &TypedExpr) -> IrType {
+    if expr.ty.signed {
+        IrType::SInt(Some(expr.ty.width))
+    } else {
+        IrType::UInt(Some(expr.ty.width))
+    }
 }
 
+fn source_expression(source: &crate::ir::AssignmentSource) -> Result<Expr, SizingError> {
+    crate::ir::integer_source::lower(
+        source.expression.as_ref().ok_or(SizingError(
+            "implicit initialization has no source expression",
+        ))?,
+        &|name| source.bindings.get(name).copied(),
+    )
+}
+
+/// Inspect freshly lowered IR. A caller that mutates statement/layout/type
+/// information must clear assignment_sources first: their coordinates and
+/// source bindings describe the original lowering, not rewritten expressions.
 pub fn run(program: &TbProgram) -> SizingReport {
     let mut report = SizingReport::default();
     for function in &program.functions {
-        let leaf_type = |expr: &Expr| match expr {
-            Expr::Local(id) if id.index() < function.params.len() => function
-                .locals
-                .get(id.index())
-                .map(|local| local.ty.clone()),
-            // Port metadata does not carry a complete signedness contract here.
-            // Fail closed instead of fabricating unsigned types for port reads.
+        // Source declaration types are authoritative; legacy inferred local
+        // types are not. Infer the latter again from captured source trees.
+        let mut types = std::collections::HashMap::new();
+        for (index, parameter) in function.params.iter().enumerate() {
+            types.insert(LocalId(index as u32), parameter.ty.clone());
+        }
+        if let Some(ret) = function.ret {
+            if let Some(local) = function.locals.get(ret.index()) {
+                types.insert(ret, local.ty.clone());
+            }
+        }
+        for source in &function.assignment_sources {
+            if source.declaration == Some(true) {
+                if let Some(local) = function.locals.get(source.destination.index()) {
+                    types.insert(source.destination, local.ty.clone());
+                }
+            }
+        }
+        // Usually one sweep suffices (source order); a fixed point also handles
+        // CFG block order without interpreting control flow or changing types
+        // on later assignments. Missing/cyclic dependencies remain unresolved.
+        loop {
+            let mut progress = false;
+            for source in &function.assignment_sources {
+                if source.declaration != Some(false) || types.contains_key(&source.destination) {
+                    continue;
+                }
+                let leaf = |expr: &Expr| match expr {
+                    Expr::Local(id) => types.get(id).cloned(),
+                    _ => None,
+                };
+                if let Ok(expr) =
+                    source_expression(source).and_then(|expr| resolve(&expr, &leaf, None))
+                {
+                    types.insert(source.destination, scalar_type(&expr));
+                    progress = true;
+                }
+            }
+            if !progress {
+                break;
+            }
+        }
+        let leaf = |expr: &Expr| match expr {
+            Expr::Local(id) => types.get(id).cloned(),
             _ => None,
         };
         for (block_index, block) in function.blocks.iter().enumerate() {
             for (statement, stmt) in block.stmts.iter().enumerate() {
-                if let Stmt::Assign(destination, expr) = stmt {
-                    let target = function
-                        .locals
-                        .get(destination.index())
-                        .map(|local| local.ty.clone())
-                        .unwrap_or(IrType::Unknown);
+                if let Stmt::Assign(destination, _) = stmt {
+                    let sources: Vec<_> = function
+                        .assignment_sources
+                        .iter()
+                        .filter(|source| {
+                            source.block == BlockId(block_index as u32)
+                                && source.statement == statement
+                                && source.destination == *destination
+                        })
+                        .collect();
+                    let result = if let [source] = sources.as_slice() {
+                        source_expression(source).and_then(|expr| {
+                            if source.declaration == Some(false) {
+                                resolve(&expr, &leaf, None)
+                            } else {
+                                let destination = types
+                                    .get(destination)
+                                    .cloned()
+                                    .ok_or(SizingError("source destination type is unresolved"))?;
+                                resolve(&expr, &leaf, Some(destination))
+                            }
+                        })
+                    } else {
+                        Err(SizingError(
+                            "missing or ambiguous assignment source provenance",
+                        ))
+                    };
                     report.assignments.push(AssignmentSizing {
                         function: function.id,
                         block: BlockId(block_index as u32),
                         statement,
                         destination: *destination,
-                        // Legacy local inference is not SV source inference.
-                        // Return slots have a declared signature context; other
-                        // locals need declaration provenance before this pass
-                        // may use their type as an authoritative SV context.
-                        result: if function.ret == Some(*destination) {
-                            source_provenance(expr).and_then(|()| resolve(expr, &leaf_type, Some(target)))
-                        } else {
-                            Err(SizingError("source declaration provenance unavailable; only declared return-slot contexts are supported"))
-                        },
+                        result,
                     });
                 }
             }
@@ -77,7 +138,7 @@ impl Display for SizingReport {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         writeln!(
             f,
-            "sv-integer-sizing (preview; declared return contexts only; runtime unchanged)"
+            "sv-integer-sizing (preview; source local assignments; runtime unchanged)"
         )?;
         let mut unresolved = 0;
         for row in &self.assignments {
