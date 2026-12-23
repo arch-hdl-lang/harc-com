@@ -977,35 +977,6 @@ impl Rewrite<'_> {
                     if let Some(types) = self.registry.test_types.get(&text) {
                         self.scopes.last_mut().unwrap().extend(types.clone());
                     }
-                    // A public field-only extension is parsed using the
-                    // shared transaction field grammar. Its resolved target
-                    // identifies whether these are component fields.
-                    if id.is_some() {
-                        if let ExtendBody::TxnLike(items) = &mut e.body {
-                            if plain_extension_fields(items) {
-                                let fields = std::mem::take(items).into_iter().map(|item| {
-                                    let TxnBodyItem::Field(f) = item else {
-                                        unreachable!("field-only extension");
-                                    };
-                                    ComponentItem::Field(ComponentField {
-                                        visibility: MemberVisibility::Public,
-                                        name: f.name,
-                                        direction: None,
-                                        ty: f.ty,
-                                        is_ref: false,
-                                        is_const: false,
-                                        bound_to: None,
-                                        default: f.default,
-                                        probes: Vec::new(),
-                                        bind_remap: Vec::new(),
-                                        span: f.span,
-                                        doc: f.doc,
-                                    })
-                                }).collect();
-                                e.body = ExtendBody::Component(fields);
-                            }
-                        }
-                    }
                     match &mut e.body {
                         ExtendBody::Component(xs) => self.component_items(xs),
                         ExtendBody::Test(xs) => self.test_items(xs),
@@ -1178,6 +1149,61 @@ fn needs_component_normalization(items: &[Item], in_package: bool) -> bool {
         _ => in_package && component_name(i).is_some(),
     })
 }
+/// Plain fields are parsed using the shared transaction field grammar.
+/// Classify their resolved component targets before indexing any members.
+fn classify_field_extensions(rw: &mut Rewrite<'_>, items: &mut [Item]) {
+    let imports = rw.imports.clone();
+    for item in items.iter() {
+        if let Item::Use(u) = item {
+            rw.import(u);
+        }
+    }
+    for item in items {
+        match item {
+            Item::Package(p) => {
+                let old = rw.package.clone();
+                rw.package = if old.is_empty() {
+                    p.name.name.clone()
+                } else {
+                    format!("{old}.{}", p.name.name)
+                };
+                classify_field_extensions(rw, &mut p.items);
+                rw.package = old;
+            }
+            Item::Extend(ExtendDecl { target, body, .. }) => {
+                let ExtendBody::TxnLike(items) = body else {
+                    continue;
+                };
+                if !plain_extension_fields(items) || rw.resolve(&apply_path(target)).is_none() {
+                    continue;
+                }
+                let fields = std::mem::take(items).into_iter().map(|item| {
+                    let TxnBodyItem::Field(f) = item else {
+                        unreachable!("field-only extension");
+                    };
+                    ComponentItem::Field(ComponentField {
+                        visibility: MemberVisibility::Public,
+                        name: f.name,
+                        direction: None,
+                        ty: f.ty,
+                        is_ref: false,
+                        is_const: false,
+                        bound_to: None,
+                        default: f.default,
+                        probes: Vec::new(),
+                        bind_remap: Vec::new(),
+                        span: f.span,
+                        doc: f.doc,
+                    })
+                }).collect();
+                *body = ExtendBody::Component(fields);
+            }
+            _ => {}
+        }
+    }
+    rw.imports = imports;
+}
+
 fn signatures(
     rw: &mut Rewrite<'_>,
     items: &[Item],
@@ -1273,6 +1299,17 @@ pub fn normalize(files: &mut [SourceFile]) -> Result<(), NamespaceError> {
         for (i, item) in f.items.iter().enumerate() {
             registry.collect(std::slice::from_ref(item), "", f.item_source(i))?;
         }
+    }
+    for f in files.iter_mut().filter(|f| !f.items.is_empty()) {
+        let mut rw = Rewrite {
+            registry: &registry,
+            package: String::new(),
+            scopes: vec![HashMap::new()],
+            imports: HashMap::new(),
+            source: f.item_source(0),
+            error: None,
+        };
+        classify_field_extensions(&mut rw, &mut f.items);
     }
     let mut member_types = HashMap::new();
     let mut hook_params = HashMap::new();

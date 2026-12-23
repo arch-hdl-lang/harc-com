@@ -484,3 +484,44 @@ end package Empty
     let diagnostics = semantic::check(&[extensions, valid]);
     assert!(diagnostics.is_empty(), "{diagnostics:#?}");
 }
+
+#[test]
+fn plain_extension_fields_shadow_imports_in_owner_methods() {
+    let file = parse(r#"package P
+    agent Leaf
+    end agent Leaf
+end package P
+use P.Leaf
+agent Owner
+    function get() -> uint<8>
+        return Leaf
+    end function get
+end agent Owner
+extend Owner
+    Leaf : uint<8> default 9
+end extend Owner
+package Expand
+    extend P.Leaf
+        extra : uint<8> default 4
+    end extend P.Leaf
+end package Expand
+agent Branch
+    apply Expand
+    child : Leaf
+end agent Branch
+test Example
+    let dut : Top
+    let holder : Owner
+    let choice : Branch
+    run
+        assert holder.get() == 9 else fail("field shadow")
+    end run
+end test Example
+"#);
+    let diagnostics = semantic::check(std::slice::from_ref(&file));
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    let merged = merge::merge_for_sim(vec![file], None).unwrap();
+    let program = lower::lower_program(&merged).unwrap();
+    verify::verify_program(&program).unwrap();
+    harc::codegen::cpp_tb::emit(&merged).unwrap();
+}
