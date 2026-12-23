@@ -27,6 +27,7 @@ REJECTIONS = {
     "axilite_sb_test.harc": "E_NAME: unknown identifier `sb`",  # omitted scoreboard member
     # This fixture is exercised successfully by the opt-in SV simulation tests.
     "sv_integer_control_test.harc": "E_SCALAR: narrowing a 9-bit value to 8 bits requires an explicit cast or width method",
+    "sv_integer_ports_test.harc": "E_SCALAR: narrowing a 9-bit value to 8 bits requires an explicit cast or width method",
     "transactor_hookable_call_graph_edge_test.harc": "E_MEMBER: unknown method `produce_value` on `HelperCommon`",  # deliberately synthetic topo-sort input
 }
 
