@@ -2441,6 +2441,7 @@ fn relabel_point_as_bin(e: LowerError, bin: &str) -> LowerError {
             v1,
         },
         LowerError::Invalid(m) => LowerError::Invalid(m.replace(&from, &to)),
+        LowerError::UnboundComponentRef(m) => LowerError::UnboundComponentRef(m.replace(&from, &to)),
     }
 }
 

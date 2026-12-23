@@ -1689,6 +1689,29 @@ fn report_component_copy_warnings(files: &[harc::ast::SourceFile]) {
     }
 }
 
+fn validate_component_bindings(file: &harc::ast::SourceFile) -> Result<()> {
+    // Binding analysis uses resolved component paths and the same CFG as
+    // simulation. Check only its diagnostic here: check also accepts
+    // declarations and constructs outside the simulator subset.
+    let has_component_refs = file.items.iter().any(|item| {
+        use harc::ast::{ComponentItem, Item};
+        let is_ref = |item: &ComponentItem| matches!(item, ComponentItem::Field(f) if f.is_ref);
+        match item {
+            Item::Agent(c) | Item::Env(c) | Item::Scoreboard(c) | Item::Sequencer(c) => c.items.iter().any(is_ref),
+            Item::Transactor(c) => c.items.iter().any(is_ref) || c.when_active.as_ref().is_some_and(|items| items.iter().any(is_ref)),
+            _ => false,
+        }
+    });
+    if has_component_refs && file.items.iter().any(|i| matches!(i, harc::ast::Item::Test(_))) {
+        if let Err(harc::ir::lower::LowerError::UnboundComponentRef(message)) =
+            harc::ir::lower::lower_program(file)
+        {
+            return Err(miette::miette!("{message}"));
+        }
+    }
+    Ok(())
+}
+
 fn cmd_check(files: Vec<PathBuf>, ast: bool) -> Result<()> {
     let mut total_items = 0;
     let mut parsed_files = Vec::with_capacity(files.len());
@@ -1721,6 +1744,7 @@ fn cmd_check(files: Vec<PathBuf>, ast: bool) -> Result<()> {
     let merged =
         harc::codegen::merge::merge_for_check(parsed_files).map_err(|e| miette::miette!("{e}"))?;
     validate_semantics(&merged)?;
+    validate_component_bindings(&merged)?;
     if !ast {
         println!(
             "ok: {} file(s), {} top-level item(s)",
@@ -3251,6 +3275,11 @@ fn cmd_sim(
         dut_bus_port_overrides,
         cosim: cosim_opts.clone(),
     };
+    // The legacy emitter does not lower through TB-IR itself. Apply the
+    // shared binding check before either legacy layout emits code.
+    if matches!(codegen, CodegenKind::V1) {
+        validate_component_bindings(&codegen_source)?;
+    }
     let mut cpp_paths = Vec::new();
     let mut probe_stub_path = None;
     let mut runtime_headers_published = false;

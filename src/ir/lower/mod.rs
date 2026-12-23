@@ -93,6 +93,8 @@ pub enum LowerError {
     /// backend (v1 either rejects it too or silently mis-evaluates
     /// it), never a TB-IR subset gap, so no `--codegen v1` suggestion.
     Invalid(String),
+    /// A reachable access to an explicit component handle before binding.
+    UnboundComponentRef(String),
 }
 
 /// What `--codegen v1` does with a construct TB-IR does not implement.
@@ -168,7 +170,7 @@ impl std::fmt::Display for LowerError {
                 }
                 write!(f, "; {}", v1.clause())
             }
-            LowerError::Invalid(msg) => write!(f, "{msg}"),
+            LowerError::Invalid(msg) | LowerError::UnboundComponentRef(msg) => write!(f, "{msg}"),
         }
     }
 }
@@ -4396,6 +4398,8 @@ fn lower_program_impl(
         &side_tables.synchronous_callbacks,
         &diagnostics,
     )?;
+    crate::ir::component_ref_binding::validate(&prog)
+        .map_err(LowerError::UnboundComponentRef)?;
     Ok(prog)
 }
 

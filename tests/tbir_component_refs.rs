@@ -6,6 +6,53 @@ use std::process::Command;
 
 const SOURCE: &str = include_str!("fixtures/component_ref_handles_test.harc");
 
+#[test]
+fn connected_event_checks_only_the_fired_receiver() {
+    let source = r#"
+scoreboard Board
+    count : uint<32>
+    function increment()
+        count = count +% 1
+    end function increment
+end scoreboard Board
+agent Source
+    pulse : out event<uint<8>>
+end agent Source
+agent Sink
+    owner : ref Board
+    incoming : event<uint<8>>
+    on incoming(v)
+        owner.increment()
+    end on
+end agent Sink
+env Pipeline
+    source : Source
+    sink : Sink
+    connect
+        source.pulse -> sink.incoming
+    end connect
+end env Pipeline
+test Example
+    let dut : Top
+    let board : Board
+    let pipeline : Pipeline
+    run
+        // BIND
+        emit pipeline.source.pulse(1)
+    end run
+end test Example
+"#;
+    let err = lower::lower_program(&merged(source))
+        .expect_err("connected sink is unbound")
+        .to_string();
+    assert!(
+        err.contains("unbound component ref") && err.contains("pipeline.sink.owner"),
+        "{err}"
+    );
+    let bound = source.replace("// BIND", "pipeline.sink.owner = ref board");
+    lower::lower_program(&merged(&bound)).expect("connected sink is bound");
+}
+
 fn merged(src: &str) -> harc::ast::SourceFile {
     merge::merge_for_sim(vec![parse_source(src).expect("parse")], None).expect("merge")
 }
@@ -41,6 +88,59 @@ fn invalid_bindings_are_rejected() {
     }
 }
 
+fn binding_flow(body: &str) -> String {
+    let prefix = SOURCE.split("    run\n").next().unwrap();
+    format!("{prefix}    run\n{body}\n    end run\nend impl HandleTest\n")
+}
+
+#[test]
+fn binding_flow_checks_paths_copies_and_control_flow() {
+    for (body, expected) in [
+        ("        env.checker.record_error()\n        env.checker.sb = ref sb", Some("env.checker.sb")),
+        ("        if sb.count == 0\n            env.checker.sb = ref sb\n        end if\n        env.checker.record_error()", Some("env.checker.sb")),
+        ("        if sb.count == 0\n            env.checker.sb = ref sb\n        else\n            env.checker.sb = ref sb\n        end if\n        env.checker.record_error()", None),
+        ("        while sb.count == 0\n            env.checker.sb = ref sb\n            break\n        end while\n        env.checker.record_error()", Some("env.checker.sb")),
+        ("        env.checker.sb = ref sb\n        copy.checker = env.checker\n        copy.checker.record_error()", None),
+        ("        env.checker.sb = ref sb\n        env.checker = other.checker\n        env.checker.record_error()", Some("env.checker.sb")),
+        ("        other.checker.sb = ref env.checker.sb\n        env.checker.sb = ref sb", Some("env.checker.sb")),
+        ("        env.checker.sb = ref sb\n        other.checker.sb = ref env.checker.sb\n        env.checker.sb = ref sb\n        other.checker.record_error()", None),
+    ] {
+        let file = merged(&binding_flow(body));
+        let result = lower::lower_program(&file);
+        if let Some(path) = expected {
+            let error = result.expect_err(body).to_string();
+            assert!(error.contains("unbound component ref") && error.contains(path), "{body}: {error}");
+        } else {
+            result.expect(body);
+        }
+    }
+}
+
+#[test]
+fn check_and_sim_reject_before_emission() {
+    let dir = std::env::temp_dir().join(format!("harc_ref_check_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("unbound.harc");
+    std::fs::write(
+        &source,
+        binding_flow("        env.checker.record_error()\n        env.checker.sb = ref sb"),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_harc"))
+        .arg("check")
+        .arg(&source)
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success()
+            && log.contains("unbound component ref")
+            && log.contains("env.checker.sb"),
+        "{log}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn handles_simulate_and_fail_closed() {
     let present = Command::new("verilator")
@@ -64,6 +164,11 @@ fn handles_simulate_and_fail_closed() {
             "unbound",
             SOURCE.replace("env.checker.sb = ref sb", "// intentionally unbound"),
             Some("unbound component ref"),
+        ),
+        (
+            "runtime_guard",
+            binding_flow("        on 1 cycles\n            env.checker.record_error()\n        end on\n        wait 2 cycles"),
+            Some("HARC: unbound component ref:"),
         ),
         (
             "failure",
@@ -105,7 +210,9 @@ fn handles_simulate_and_fail_closed() {
 
 #[test]
 fn method_cannot_overwrite_handle_with_value() {
-    let file = merged(&SOURCE.replace("emit ticker.incoming(1)", "sb = sb"));
+    let source = SOURCE.replace("emit ticker.incoming(1)", "sb = sb")
+        .replace("other.checker.notify()", "env.checker.sb = ref sb\n        other.checker.sb = ref sb\n        other.checker.notify()");
+    let file = merged(&source);
     let prog = lower::lower_program(&file).expect("method value assignment lowers");
     let error = tbir::emit(&prog, &file, &cpp_tb::EmitOpts::default()).unwrap_err();
     assert!(
