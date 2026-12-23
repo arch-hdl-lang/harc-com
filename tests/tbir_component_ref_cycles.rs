@@ -7,14 +7,17 @@ use std::process::Command;
 const SOURCE: &str = r#"
 agent Leaf
     private secret : uint<8> default 3
-    branch : ref Branch
+    owner : ref Branch
     incoming : event<uint<8>>
     seen : uint<8>
     on incoming(v)
         seen = seen +% 1
+        if v > 0
+            emit owner.leaf.incoming(0)
+        end if
     end on
     function read_other() -> uint<8>
-        return branch.leaf.secret
+        return owner.leaf.secret
     end function read_other
     function set_secret(v: uint<8>)
         secret = v
@@ -27,17 +30,19 @@ test Example
     let dut : Top
     let original : Leaf
     let choice : Branch
+    on 1 cycles
+        emit choice.leaf.incoming(1)
+    end on
     run
         let nested : Branch
         nested.leaf.set_secret(7)
-        choice.leaf.branch = ref choice
-        original.branch = ref choice
+        choice.leaf.owner = ref choice
+        original.owner = ref choice
         choice.leaf.set_secret(9)
         assert original.read_other() == 9 else fail("alias lost")
         assert choice.leaf.read_other() == 9 else fail("back reference lost")
-        emit choice.leaf.incoming(1)
-        wait 1 cycle
-        assert choice.leaf.seen == 1 else fail("duplicate or missing owned handler")
+        wait until choice.leaf.seen != 0 timeout 4 cycles
+        assert choice.leaf.seen == 2 else fail("duplicate or missing owned handler")
     end run
 end test Example
 "#;
@@ -53,19 +58,63 @@ fn reference_cycle_lowers_and_emits() {
     verify::verify_program(&prog).expect("verify");
     let cpp = tbir::emit(&prog, &file, &cpp_tb::EmitOpts::default()).expect("emit");
     assert!(cpp.contains("struct Branch;"));
-    assert!(cpp.contains("Branch* branch = nullptr"));
+    assert!(cpp.contains("Branch* owner = nullptr"));
     assert!(cpp.contains("nested.leaf._last_in_cycle = 0"));
-    assert!(!cpp.contains("nested.leaf.branch._last_in_cycle"));
+    assert!(!cpp.contains("nested.leaf.owner._last_in_cycle"));
 }
 
 #[test]
 fn owned_cycles_are_rejected() {
-    let file = merged(&SOURCE.replace("branch : ref Branch", "branch : Branch"));
+    let file = merged(&SOURCE.replace("owner : ref Branch", "owner : Branch"));
     let error = lower::lower_program(&file).expect_err("by-value cycle");
     assert!(
         error.to_string().contains("by-value component cycle"),
         "{error}"
     );
+}
+
+#[test]
+fn callback_through_a_reference_checks_the_targets_event_fanout() {
+    let source = r#"
+agent Leaf
+    owner : ref Pipeline
+    pulse : out event<uint<8>>
+    on 1 cycles
+        emit owner.source.pulse(1)
+    end on
+end agent Leaf
+transactor Sink
+    when active
+        hookable consume(value: uint<8>)
+            wait 1 cycle
+            log(info, "value=${value}")
+        end consume
+    end when
+end transactor Sink
+env Pipeline
+    source : Leaf
+    sink : Sink
+    connect
+        source.pulse -> sink.consume
+    end connect
+end env Pipeline
+test Example
+    let dut : Top
+    let pipeline : Pipeline active
+    run
+        pipeline.source.owner = ref pipeline
+        wait 2 cycles
+    end run
+end test Example
+"#;
+    let passive = merged(&source.replace("Pipeline active", "Pipeline passive"));
+    lower::lower_program(&passive).expect("a passive target has no waiting subscriber");
+    let error = lower::lower_program(&merged(source))
+        .expect_err("a periodic callback must reject a waiting subscriber through a ref")
+        .to_string();
+    assert!(error.contains("periodic handler"), "{error}");
+    assert!(error.contains("may advance simulation time"), "{error}");
+    assert!(error.contains(" -> comp_method_"), "{error}");
 }
 
 #[test]
