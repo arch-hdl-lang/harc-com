@@ -4400,6 +4400,20 @@ impl TbirRandomizeEmitter {
             );
             writeln!(self.out, ");").ok();
         }
+        let has_dependent_stages = guarded_stages.len() > 1;
+        if has_dependent_stages {
+            self.pad(depth + 1);
+            writeln!(
+                self.out,
+                "z3::expr_vector _when_vars(_ctx), _when_values(_ctx);"
+            )
+            .ok();
+            self.pad(depth + 1);
+            writeln!(
+                self.out,
+                "auto _when_possible = [&](z3::expr guard) {{ return !guard.substitute(_when_vars, _when_values).simplify().is_false(); }};"
+            ).ok();
+        }
         let mut cache_offset = 0;
         for (level, stage) in guarded_stages.iter().enumerate() {
             if !stage.discriminators.is_empty() {
@@ -4416,14 +4430,32 @@ impl TbirRandomizeEmitter {
                 } else {
                     writeln!(self.out, "// dependent when discriminator stage {level}").ok();
                     self.pad(depth + 1);
-                    writeln!(self.out, "if (_s.check() == z3::sat) {{").ok();
+                    // Only replace terms that were actually pinned. A model can
+                    // assign other fields arbitrarily, including inactive selectors.
+                    write!(self.out, "if ((").ok();
+                    let mut separator = "";
+                    for parent in stage.discriminators.iter().flat_map(|d| &d.active_parents) {
+                        write!(self.out, "{separator}_when_possible(").ok();
+                        self.emit_constraint_bool_expr_w(
+                            parent,
+                            &field_info,
+                            solver_width,
+                            target_root,
+                            blocking,
+                            &list_unroll_bounds,
+                        );
+                        write!(self.out, ")").ok();
+                        separator = " || ";
+                    }
+                    writeln!(self.out, ") && _s.check() == z3::sat) {{").ok();
                 }
                 self.pad(depth + 2);
                 writeln!(self.out, "z3::model _when_m = _s.get_model();").ok();
                 for discriminator in &stage.discriminators {
                     let c_name = c_ident(&discriminator.field.name);
                     self.pad(depth + 2);
-                    if !discriminator.active_parents.is_empty() {
+                    let guarded = !discriminator.active_parents.is_empty();
+                    if guarded {
                         write!(self.out, "if (").ok();
                         for (index, parent) in discriminator.active_parents.iter().enumerate() {
                             if index != 0 {
@@ -4440,13 +4472,33 @@ impl TbirRandomizeEmitter {
                             );
                             write!(self.out, ", true).is_true()").ok();
                         }
-                        write!(self.out, ") ").ok();
+                        writeln!(self.out, ") {{").ok();
+                        self.pad(depth + 3);
                     }
-                    writeln!(
-                        self.out,
-                        "_s.add(_z_{c_name} == _when_m.eval(_z_{c_name}, true));"
-                    )
-                    .ok();
+                    if has_dependent_stages {
+                        writeln!(
+                            self.out,
+                            "auto _when_value_{c_name} = _when_m.eval(_z_{c_name}, true);"
+                        )
+                        .ok();
+                        let pin_depth = depth + if guarded { 3 } else { 2 };
+                        self.pad(pin_depth);
+                        writeln!(self.out, "_s.add(_z_{c_name} == _when_value_{c_name});").ok();
+                        self.pad(pin_depth);
+                        writeln!(self.out, "_when_vars.push_back(_z_{c_name});").ok();
+                        self.pad(pin_depth);
+                        writeln!(self.out, "_when_values.push_back(_when_value_{c_name});").ok();
+                    } else {
+                        writeln!(
+                            self.out,
+                            "_s.add(_z_{c_name} == _when_m.eval(_z_{c_name}, true));"
+                        )
+                        .ok();
+                    }
+                    if guarded {
+                        self.pad(depth + 2);
+                        writeln!(self.out, "}}").ok();
+                    }
                 }
                 self.pad(depth + 1);
                 writeln!(self.out, "}}").ok();
