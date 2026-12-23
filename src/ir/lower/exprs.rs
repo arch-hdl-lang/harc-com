@@ -1456,7 +1456,7 @@ impl FuncBuilder<'_> {
                 .expr_value_prelude_summary(cond)
                 .merge(self.expr_value_prelude_summary(then_branch))
                 .merge(self.expr_value_prelude_summary(else_branch)),
-            ExprKind::RangeLit { lo, hi } => {
+            ExprKind::RangeLit { lo, hi, .. } => {
                 let lo = lo
                     .as_ref()
                     .map(|value| self.expr_value_prelude_summary(value))
@@ -5939,7 +5939,12 @@ impl FuncBuilder<'_> {
         //     impl-for desugaring prepends `_tb`), so the instance name
         //     is the middle segment.
         let instance = match &*target.kind {
-            ExprKind::Ident(root) => root.name.clone(),
+            ExprKind::Ident(root) => {
+                if self.lookup(&root.name).is_some() {
+                    return None;
+                }
+                root.name.clone()
+            }
             ExprKind::Field {
                 target: inner,
                 name: mid,
@@ -6037,7 +6042,12 @@ impl FuncBuilder<'_> {
             return None;
         };
         let instance = match &*target.kind {
-            ExprKind::Ident(root) => root.name.clone(),
+            ExprKind::Ident(root) => {
+                if self.lookup(&root.name).is_some() {
+                    return None;
+                }
+                root.name.clone()
+            }
             ExprKind::Field {
                 target: inner,
                 name: mid,

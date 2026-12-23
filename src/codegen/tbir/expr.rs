@@ -1949,11 +1949,13 @@ fn width_cast_cpp(
     src_width: Option<u32>,
     inner: &Expr,
 ) -> Result<String, EmitError> {
-    let low_bits = matches!(kind, WidthCastKind::Trunc) && width <= 64;
+    let low_bits = matches!(kind, WidthCastKind::Trunc | WidthCastKind::TruncMethod) && width <= 64;
     let e = with_low_bits_only(low_bits, || expr_cpp(cx, inner))?;
     if let Some(words) = super::wide_scalar_words(width) {
         return match kind {
-            WidthCastKind::Trunc => Ok(format!("harc_rt::harc_wide_trunc<{words}>({e}, {width})")),
+            WidthCastKind::Trunc | WidthCastKind::TruncMethod => {
+                Ok(format!("harc_rt::harc_wide_trunc<{words}>({e}, {width})"))
+            }
             WidthCastKind::Zext => Ok(match src_width {
                 Some(sw) => format!("harc_rt::harc_wide_zext<{words}>({e}, {sw})"),
                 None => format!("harc_rt::harc_wide_zext<{words}>({e})"),
@@ -2005,7 +2007,7 @@ fn width_cast_cpp(
         None => plain_cast(e),
     };
     Ok(match kind {
-        WidthCastKind::Trunc => trunc_shape(&e),
+        WidthCastKind::Trunc | WidthCastKind::TruncMethod => trunc_shape(&e),
         WidthCastKind::Zext => zext_shape(&e),
         WidthCastKind::Sext => match src_width {
             // `sw == width` is the `as sint<W>` cast: take the low `W` bits

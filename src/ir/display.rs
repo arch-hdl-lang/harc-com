@@ -1200,9 +1200,14 @@ fn bin_value_str(v: &CovBinValue) -> String {
     }
     match v {
         CovBinValue::Eq(x) => bound_str(x),
-        CovBinValue::Range { lo, hi } => format!(
-            "[{}..{}]",
+        CovBinValue::Range {
+            lo,
+            hi,
+            upper_exclusive,
+        } => format!(
+            "[{}{}{}]",
             lo.as_ref().map(bound_str).unwrap_or_default(),
+            if *upper_exclusive { "..<" } else { ".." },
             hi.as_ref().map(bound_str).unwrap_or_default()
         ),
     }
@@ -1538,7 +1543,7 @@ pub(crate) fn expr_str(func: &TbFunction, e: &Expr) -> String {
             inner,
         } => {
             let k = match kind {
-                WidthCastKind::Trunc => "trunc",
+                WidthCastKind::Trunc | WidthCastKind::TruncMethod => "trunc",
                 WidthCastKind::Zext => "zext",
                 WidthCastKind::Sext => "sext",
                 WidthCastKind::Resize => "resize",
@@ -1634,7 +1639,7 @@ fn cover_expr_str(e: &Expr) -> String {
             kind, width, inner, ..
         } => {
             let k = match kind {
-                WidthCastKind::Trunc => "trunc",
+                WidthCastKind::Trunc | WidthCastKind::TruncMethod => "trunc",
                 WidthCastKind::Zext => "zext",
                 WidthCastKind::Sext => "sext",
                 WidthCastKind::Resize => "resize",
