@@ -489,6 +489,7 @@ mod tests {
                 testbench_record_locals: Vec::new(),
                 ret: None,
                 implicit_returns: vec![],
+            assignment_sources: Vec::new(),
             }],
             ..Default::default()
         }
@@ -675,6 +676,7 @@ mod tests {
             testbench_record_locals: Vec::new(),
             ret: None,
             implicit_returns: vec![],
+            assignment_sources: Vec::new(),
         });
         let meta = run(&prog).expect("tags");
         assert!(meta.state_enum.contains_key(&FunctionId(0)));

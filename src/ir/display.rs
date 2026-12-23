@@ -571,6 +571,7 @@ static EMPTY_CHECK_SCOPE: std::sync::LazyLock<TbFunction> =
         ret: None,
         testbench_record_locals: Vec::new(),
         implicit_returns: Vec::new(),
+            assignment_sources: Vec::new(),
     });
 
 impl Display for TbFunction {

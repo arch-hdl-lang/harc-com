@@ -3910,6 +3910,7 @@ fn validate_test_function(
         testbench_record_locals: _,
         ret: _,
         implicit_returns: _,
+        assignment_sources: _, // Read-only source sizing metadata; no runtime effect.
     } = function;
     let expected_kind = FunctionKind::TestBody {
         test: test.id,
