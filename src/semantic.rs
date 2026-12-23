@@ -119,6 +119,7 @@ struct Signature {
 type Scope = BTreeMap<String, Ty>;
 #[derive(Default)]
 struct Checker {
+    in_constraint: bool,
     globals: Scope,
     calls: BTreeMap<String, Signature>,
     members: BTreeMap<String, Scope>,
@@ -127,15 +128,35 @@ struct Checker {
     components: BTreeMap<String, (Item, SourceId)>,
     checked_components: std::collections::BTreeSet<String>,
     extensions: BTreeMap<String, Vec<(Vec<ComponentItem>, SourceId)>>,
-    packages: BTreeMap<String, (PackageDecl, SourceId)>,
+    packages: BTreeMap<String, Vec<(Item, SourceId)>>,
     active_packages: std::collections::BTreeSet<String>,
+    file_applies: BTreeMap<SourceId, Vec<ApplyDecl>>,
     constants: HashMap<String, ConstVal>,
     return_type: Option<Ty>,
     functions: HashMap<String, FunctionDecl>,
 }
 /// Check all supplied files together, preserving their original source spans.
 pub fn check(files: &[SourceFile]) -> Vec<Diagnostic> {
+    let mut normalized = files.to_vec();
+    if let Err(e) = crate::component_namespace::normalize(&mut normalized) {
+        return vec![Diagnostic { code: "E_NAMESPACE", message: e.message, site: SourceSite::new(e.source, e.span), declaration: None }];
+    }
+    let files = normalized.as_slice();
+    fn index_packages(items: &[Item], prefix: &str, source: SourceId, out: &mut BTreeMap<String, Vec<(Item, SourceId)>>) {
+        for item in items {
+            if let Item::Package(p) = item {
+                let name = if prefix.is_empty() { p.name.name.clone() } else { format!("{prefix}.{}", p.name.name) };
+                out.entry(name.clone()).or_default().extend(p.items.iter().cloned().map(|i| (i, source)));
+                index_packages(&p.items, &name, source, out);
+            }
+        }
+    }
     let mut c = Checker::default();
+    for file in files {
+        for (i, item) in file.items.iter().enumerate() {
+            index_packages(std::slice::from_ref(item), "", file.item_source(i), &mut c.packages);
+        }
+    }
     for file in files {
         for item in &file.items {
             if let Item::Function(f) = item {
@@ -197,10 +218,24 @@ pub fn check(files: &[SourceFile]) -> Vec<Diagnostic> {
     for file in files {
         for (i, item) in file.items.iter().enumerate() {
             if let Item::Apply(apply) = item {
-                c.source = file.item_source(i);
-                c.activate(apply);
+                c.file_applies.entry(file.item_source(i)).or_default().push(apply.clone());
             }
         }
+    }
+    // Validate file applies even when their source has no test. Activation
+    // here is temporary and cannot affect declarations in another source.
+    let test_sources: std::collections::HashSet<_> = files.iter().flat_map(|f|
+        f.items.iter().enumerate().filter_map(|(i, item)|
+            matches!(item, Item::Test(_)).then_some(f.item_source(i))
+        )
+    ).collect();
+    for (source, applies) in c.file_applies.clone() {
+        if test_sources.contains(&source) { continue; }
+        let saved = (c.globals.clone(), c.calls.clone(), c.members.clone(),
+            c.extensions.clone(), c.active_packages.clone());
+        c.source = source;
+        for apply in applies { c.activate(&apply); }
+        (c.globals, c.calls, c.members, c.extensions, c.active_packages) = saved;
     }
     for file in files {
         for (i, item) in file.items.iter().enumerate() {
@@ -216,6 +251,12 @@ pub fn check(files: &[SourceFile]) -> Vec<Diagnostic> {
             c.item(&item);
         }
     }
+    c.errors.extend(crate::component_privacy::diagnostics(files).into_iter().map(|e| Diagnostic {
+        code: "E_PRIVATE",
+        message: e.message,
+        site: SourceSite::new(e.source, e.span),
+        declaration: None,
+    }));
     c.errors
         .sort_by_key(|d| (d.site.source_id, d.site.span.start));
     c.errors
@@ -353,7 +394,7 @@ impl Checker {
                     self.membership_bounds(expected, e, scope);
                 }
             }
-            ExprKind::RangeLit { lo, hi } => {
+            ExprKind::RangeLit { lo, hi, .. } => {
                 for e in [lo, hi].into_iter().flatten() {
                     self.membership_bounds(expected, e, scope);
                 }
@@ -491,8 +532,7 @@ impl Checker {
             }
             Item::Package(p) => {
                 let saved_constants = self.enter_constants(&p.name.name);
-                self.packages
-                    .insert(p.name.name.clone(), (p.clone(), self.source));
+
                 let outer = std::mem::take(&mut self.globals);
                 let outer_calls = std::mem::take(&mut self.calls);
                 for item in &p.items {
@@ -559,6 +599,12 @@ impl Checker {
             }
         }
     }
+    fn constraint(&mut self, e: &Expr, scope: &Scope) {
+        let previous = std::mem::replace(&mut self.in_constraint, true);
+        self.expr(e, scope);
+        self.in_constraint = previous;
+    }
+
     fn constraints(&mut self, target: &Expr, body: &[Expr], scope: &Scope) {
         let target_ty = self.expr(target, scope);
         let mut local = scope.clone();
@@ -568,7 +614,7 @@ impl Checker {
             }
         }
         for e in body {
-            self.expr(e, &local);
+            self.constraint(e, &local);
         }
     }
     fn record_body(&mut self, items: &[TxnBodyItem], scope: &Scope) {
@@ -581,7 +627,7 @@ impl Checker {
                     }
                 }
                 TxnBodyItem::Keep(k) => {
-                    self.expr(&k.expr, scope);
+                    self.constraint(&k.expr, scope);
                 }
                 TxnBodyItem::When(w) => {
                     self.expr(&w.discriminant, scope);
@@ -652,7 +698,7 @@ impl Checker {
         if !self.active_packages.insert(name.clone()) {
             return;
         }
-        let Some((package, source)) = self.packages.get(&name).cloned() else {
+        let Some(items) = self.packages.get(&name).cloned() else {
             self.error(
                 "E_NAME",
                 format!("unknown aspect package `{name}`"),
@@ -662,8 +708,8 @@ impl Checker {
             return;
         };
         let previous_source = self.source;
-        self.source = source;
-        for item in &package.items {
+        for (item, source) in &items {
+            self.source = *source;
             match item {
                 Item::Extend(extension) => {
                     if let ExtendBody::Component(items) = &extension.body {
@@ -681,7 +727,7 @@ impl Checker {
                         self.extensions
                             .entry(owner.name)
                             .or_default()
-                            .push((items.clone(), source));
+                            .push((items.clone(), *source));
                     }
                 }
                 Item::Apply(apply) => self.activate(apply),
@@ -699,6 +745,9 @@ impl Checker {
                 self.extensions.clone(),
                 self.active_packages.clone(),
             );
+            for apply in self.file_applies.get(&self.source).cloned().unwrap_or_default() {
+                self.activate(&apply);
+            }
             for (i, item) in t.items.iter().enumerate() {
                 if let TestItem::Apply(apply) = item {
                     let source = self.source;
@@ -1184,6 +1233,27 @@ impl Checker {
                 Ty::Unknown
             }
             ExprKind::Call { callee, args } => {
+                if self.in_constraint && !scope.contains_key("sum")
+                    && matches!(callee.kind.as_ref(), ExprKind::Ident(id) if id.name == "sum")
+                {
+                    if let [CallArg::Expr(arg)] = args.as_slice() {
+                        let list = if let ExprKind::Index { target, index } = arg.kind.as_ref() {
+                            self.expr(index, scope);
+                            if !matches!(index.kind.as_ref(), ExprKind::RangeLit { .. }) {
+                                self.error("E_SUM", "constraint sum requires a list range".into(), index.span, None);
+                            }
+                            target
+                        } else {
+                            arg
+                        };
+                        match self.expr(list, scope) {
+                            Ty::Unknown | Ty::Error => {}
+                            Ty::Named(name) if matches!(name.as_str(), "list" | "List") => {}
+                            _ => self.error("E_SUM", "constraint sum requires a list".into(), list.span, None),
+                        }
+                        return Ty::Unknown;
+                    }
+                }
                 let mut receiver_type = None;
                 if let ExprKind::Field { target, name } = callee.kind.as_ref() {
                     if matches!(name.name.as_str(), "trunc" | "zext" | "sext" | "resize") {
@@ -1496,7 +1566,7 @@ impl Checker {
                 }
                 Ty::Unknown
             }
-            ExprKind::RangeLit { lo, hi } => {
+            ExprKind::RangeLit { lo, hi, .. } => {
                 for e in [lo, hi].into_iter().flatten() {
                     self.expr(e, scope);
                 }

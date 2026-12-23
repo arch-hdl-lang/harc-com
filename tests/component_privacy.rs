@@ -1,0 +1,271 @@
+use harc::{component_privacy, parser::parse_source_named};
+
+const TYPES: &str = r#"
+agent Vault
+    private value : uint<8> default 7
+    private hookable change(v: uint<8>)
+        value = v
+    end change
+    hookable set(v: uint<8>)
+        change(v)
+    end set
+    function read_value() -> uint<8>
+        return value
+    end function read_value
+end agent Vault
+agent Host
+    vault : ref Vault
+end agent Host
+"#;
+
+fn parse(name: &str, text: &str) -> harc::ast::SourceFile {
+    parse_source_named(name, text).unwrap_or_else(|e| panic!("{name}: {e}"))
+}
+
+fn test_source(body: &str) -> String {
+    format!("test Example\n    let v : Vault\n    let h : Host\n    run\n{body}\n    end run\nend test Example\n")
+}
+
+#[test]
+fn rejects_external_reads_writes_calls_references_hooks_and_interpolation() {
+    for body in [
+        "        v.value = 1",
+        "        let x : uint<8> = v.value",
+        "        v.change(1)",
+        "        h.vault.value = 1",
+        "        h.vault = ref v\n        h.vault.change(1)",
+        "        let alias : Vault = v\n        alias.value = 1",
+        "        on v.change pre\n            log(info, \"hook\")\n        end on",
+        "        on Vault.change post\n            log(info, \"hook\")\n        end on",
+        "        log(info, \"value ${v.value}\")",
+    ] {
+        let files = [
+            parse("types.harc", TYPES),
+            parse("use.harc", &test_source(body)),
+        ];
+        let err = component_privacy::validate(&files).expect_err(body);
+        assert!(
+            err.message.contains("private component member `Vault."),
+            "{body}: {err:?}"
+        );
+        assert!(err.render(&files).starts_with("use.harc:"), "{err:?}");
+        assert!(harc::codegen::merge::merge_for_sim(files.to_vec(), None).is_err());
+    }
+}
+
+#[test]
+fn owner_extensions_and_same_type_instances_have_access() {
+    let extension = r#"
+extend Vault
+    function update_other(other: Vault, v: uint<8>)
+        other.value = v
+        other.change(v)
+    end function update_other
+end extend Vault
+"#;
+    let files = [
+        parse("types.harc", TYPES),
+        parse("extension.harc", extension),
+    ];
+    component_privacy::validate(&files).expect("component extension may access owner state");
+    let pretty = harc::pretty::print(&files[0]);
+    assert!(pretty.contains("private value :"), "{pretty}");
+    assert!(pretty.contains("private hookable change"), "{pretty}");
+    component_privacy::validate(&[parse("pretty.harc", &pretty), files[1].clone()]).unwrap();
+}
+
+#[test]
+fn testbench_binding_and_other_component_do_not_grant_access() {
+    let tb = r#"
+testbench Bench
+    private count : uint<8> default 0
+    private hookable bump()
+        count = count + 1
+    end bump
+    function get_count() -> uint<8>
+        return count
+    end function get_count
+end testbench Bench
+impl Example for Bench
+    run
+        count = 1
+    end run
+end impl Example
+"#;
+    let files = [parse("bench.harc", tb)];
+    let err = component_privacy::validate(&files).unwrap_err();
+    assert!(err.message.contains("Bench.count"), "{err:?}");
+
+    let aspect = r#"
+extend Host
+    on vault.change pre
+        log(info, "hook")
+    end on
+end extend Host
+"#;
+    let files = [parse("types.harc", TYPES), parse("aspect.harc", aspect)];
+    let err = component_privacy::validate(&files).unwrap_err();
+    assert!(err.message.contains("Vault.change"), "{err:?}");
+}
+
+#[test]
+fn unrelated_public_names_and_shadowed_locals_are_allowed() {
+    let source = r#"
+agent Public
+    value : uint<8> default 0
+    hookable change(v: uint<8>)
+        value = v
+    end change
+end agent Public
+agent Shadow
+    private value : uint<8> default 1
+    function f(value: uint<8>) -> uint<8>
+        return value
+    end function f
+end agent Shadow
+test Example
+    let p : Public
+    run
+        p.value = 2
+        p.change(3)
+    end run
+end test Example
+"#;
+    component_privacy::validate(&[parse("public.harc", source)]).unwrap();
+}
+
+#[test]
+fn cli_and_library_entry_points_reject_before_codegen() {
+    let text = format!("{TYPES}\n{}", test_source("        v.value = 1"));
+    let file = parse("bad.harc", &text);
+    let err = harc::ir::lower::lower_program(&file).unwrap_err();
+    assert!(format!("{err:?}").contains("Vault.value"));
+    let err = harc::codegen::cpp_tb::emit(&file).unwrap_err();
+    assert!(err.to_string().contains("Vault.value"));
+    let dir = std::env::temp_dir().join(format!("harc-privacy-check-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("bad.harc");
+    std::fs::write(&path, text).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_harc"))
+        .arg("check")
+        .arg(&path)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("bad.harc:") && stderr.contains("Vault.value"),
+        "{stderr}"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn private_state_is_observable_through_public_api_on_both_backends() {
+    let available = std::process::Command::new("verilator")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    assert!(
+        available || std::env::var_os("HARC_REQUIRE_VERILATOR").is_none(),
+        "HARC_REQUIRE_VERILATOR requires verilator"
+    );
+    if !available {
+        return;
+    }
+    // v1 does not support component refs; the runtime case exercises
+    // visibility with owned fields on both backends.
+    let runtime_types = TYPES.split("agent Host").next().unwrap();
+    let source = format!(
+        r#"
+domain SysDomain
+    freq_mhz: 100
+end domain SysDomain
+{runtime_types}
+test PrivacyTest
+    let dut : Top
+    let vault : Vault
+    clock clk = SysDomain
+    run
+        dut.rst = 1
+        dut.en = 0
+        wait 1 cycle
+        dut.rst = 0
+        vault.set(42)
+        assert vault.read_value() == 42 else fail("wrong private state")
+        log(info, "PRIVACY RUNTIME PASSED")
+    end run
+end test PrivacyTest
+"#
+    );
+    let dir = std::env::temp_dir().join(format!("harc-privacy-runtime-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("privacy.harc");
+    std::fs::write(&path, source).unwrap();
+    for backend in ["v1", "tbir"] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_harc"))
+            .arg("sim")
+            .arg("--codegen")
+            .arg(backend)
+            .arg("--sv")
+            .arg(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/dut/top_counter.sv"))
+            .arg("--top")
+            .arg("Top")
+            .arg("--outdir")
+            .arg(dir.join(backend))
+            .arg(&path)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{backend}: {stdout}\n{stderr}");
+        assert!(
+            stdout.contains("PRIVACY RUNTIME PASSED") || stderr.contains("PRIVACY RUNTIME PASSED"),
+            "{backend}: {stdout}\n{stderr}"
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn private_members_in_component_extensions_keep_the_same_owner() {
+    let extension = r#"
+extend Vault
+    private hookable clear()
+        value = 0
+    end clear
+    function reset()
+        clear()
+    end function reset
+end extend Vault
+"#;
+    let files = [
+        parse("types.harc", TYPES),
+        parse("extension.harc", extension),
+    ];
+    component_privacy::validate(&files).unwrap();
+    let bad = parse("bad.harc", &test_source("        v.clear()"));
+    let err = component_privacy::validate(&[files[0].clone(), files[1].clone(), bad]).unwrap_err();
+    assert!(err.message.contains("Vault.clear"), "{err:?}");
+}
+
+#[test]
+fn hook_extension_is_checked_with_the_extension_owner() {
+    let good = r#"
+extend Vault
+    on Vault.change pre
+        value = 0
+    end on
+end extend Vault
+"#;
+    let files = [parse("types.harc", TYPES), parse("hook.harc", good)];
+    component_privacy::validate(&files).unwrap();
+    let merged = harc::codegen::merge::merge_for_sim(files.to_vec(), None).unwrap_err();
+    // There is no test in this small source; reaching that check means the
+    // component extension was resolved instead of treated as a test extension.
+    assert!(merged.contains("no `test`"), "{merged}");
+    let bad = good.replace("extend Vault", "extend Host");
+    let err =
+        component_privacy::validate(&[files[0].clone(), parse("bad-hook.harc", &bad)]).unwrap_err();
+    assert!(err.message.contains("Vault.change"), "{err:?}");
+}

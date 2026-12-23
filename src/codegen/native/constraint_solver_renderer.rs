@@ -336,7 +336,8 @@ impl Emitter {
                     .map(|x| self.expand_relation_subtree(budget, active, depth, x))
                     .collect(),
             ),
-            ExprKind::RangeLit { lo, hi } => ExprKind::RangeLit {
+            ExprKind::RangeLit { lo, hi, end } => ExprKind::RangeLit {
+                end: *end,
                 lo: lo
                     .as_ref()
                     .map(|x| self.expand_relation_subtree(budget, active, depth, x)),
@@ -428,7 +429,8 @@ impl Emitter {
                     .map(|item| self.enum_variants_as_ints(item))
                     .collect(),
             ),
-            ExprKind::RangeLit { lo, hi } => ExprKind::RangeLit {
+            ExprKind::RangeLit { lo, hi, end } => ExprKind::RangeLit {
+                end: *end,
                 lo: lo.as_ref().map(|e| self.enum_variants_as_ints(e)),
                 hi: hi.as_ref().map(|e| self.enum_variants_as_ints(e)),
             },
@@ -677,6 +679,44 @@ impl Emitter {
         )
         .ok();
 
+        // Static formulas use solver variables even for non-random fields;
+        // their current values are pinned separately inside the call scope.
+        let static_leaf = |expr: &Expr| match &*expr.kind {
+            ExprKind::Ident(id) => {
+                field_info.contains_key(&id.name)
+                    || self.consts.contains_key(&id.name)
+                    || self.enum_variants.contains_key(&id.name)
+            }
+            ExprKind::Field { .. } => {
+                expr_field_path(expr, target_root).is_some_and(|field| field_info.contains_key(&field))
+            }
+            ExprKind::Call { .. } => list_len_call_field_name(expr, &field_info, target_root).is_some(),
+            _ => false,
+        };
+        let reusable_base = fields.iter().all(|f| {
+            field_attr_range(f).is_none_or(|(lo, hi)| {
+                crate::codegen::solver_preferences::solver_static_expr(lo, &static_leaf)
+                    && crate::codegen::solver_preferences::solver_static_expr(hi, &static_leaf)
+            })
+        });
+        let static_hard: Vec<bool> = hard_constraints
+            .iter()
+            .map(|c| {
+                reusable_base && crate::codegen::solver_preferences::solver_static_expr(c, &static_leaf)
+            })
+            .collect();
+        let static_guarded_ranges: std::collections::HashSet<String> = fields
+            .iter()
+            .filter(|f| {
+                reusable_base
+                    && field_attr_range(f).is_some()
+                    && f.when_guard.as_ref().is_some_and(|guard| {
+                        crate::codegen::solver_preferences::solver_static_expr(guard, &static_leaf)
+                    })
+            })
+            .map(|f| f.name.clone())
+            .collect();
+
         // Context + solver. We use `z3::solver` (not `optimize`) so UNSAT
         // is reported faithfully — `optimize` can return a "best partial"
         // model when soft+hard constraints conflict, hiding real UNSAT.
@@ -684,9 +724,20 @@ impl Emitter {
         // preferences; persistent no-repeat history is reserved for explicit
         // `[unique]` fields.
         self.pad(depth + 1);
-        writeln!(self.out, "z3::context _ctx;").ok();
+        let context_cache = self.per_run_cell(
+            format!("{cache_tag}_z3_context"),
+            "HarcZ3ContextCache",
+            None,
+        );
+        writeln!(
+            self.out,
+            "HarcZ3ContextLease _harc_ctx_lease({context_cache});"
+        )
+        .ok();
         self.pad(depth + 1);
-        writeln!(self.out, "z3::solver _s(_ctx);").ok();
+        writeln!(self.out, "auto& _ctx = _harc_ctx_lease.context();").ok();
+        self.pad(depth + 1);
+        writeln!(self.out, "auto& _s = _harc_ctx_lease.solver();").ok();
         self.pad(depth + 1);
         writeln!(self.out, "z3::params _p(_ctx);").ok();
         self.pad(depth + 1);
@@ -698,12 +749,22 @@ impl Emitter {
         self.pad(depth + 1);
         writeln!(self.out, "_s.set(_p);").ok();
 
+        if !reusable_base {
+            self.pad(depth + 1);
+            writeln!(
+                self.out,
+                "HarcZ3SolverCall _harc_solver_call(_harc_ctx_lease);"
+            )
+            .ok();
+        }
+
         // All Z3 vars in this solve use one common bit-vector width so
         // binops with literals and across fields don't trip Z3's sort
         // compatibility checks. The common width grows past 64 when a
         // wide field participates; each narrower field then gets a range
         // constraint enforcing its declared width.
         let mut guarded_field_ranges = Vec::new();
+        let mut dynamic_pins = String::new();
         for f in &fields {
             let c_name = c_ident(&f.name);
             if let Some(list) = &f.list {
@@ -715,6 +776,10 @@ impl Emitter {
                     c_name, c_name, solver_width
                 )
                 .ok();
+                if reusable_base {
+                    self.pad(depth + 1);
+                    writeln!(self.out, "if (_harc_ctx_lease.initializing()) {{").ok();
+                }
                 self.pad(depth + 1);
                 writeln!(
                     self.out,
@@ -722,6 +787,11 @@ impl Emitter {
                     c_name, max_len, solver_width
                 )
                 .ok();
+                if reusable_base {
+                    self.pad(depth + 1);
+                    writeln!(self.out, "}}").ok();
+                }
+                let pin_start = self.out.len();
                 if f.non_random {
                     self.pad(depth + 1);
                     write!(
@@ -733,6 +803,9 @@ impl Emitter {
                     self.emit_target_field_access(target, f);
                     writeln!(self.out, ".size()), {}));", solver_width).ok();
                 }
+                if reusable_base {
+                    dynamic_pins.push_str(&self.out.split_off(pin_start));
+                }
                 for i in 0..max_len {
                     self.pad(depth + 1);
                     writeln!(
@@ -741,6 +814,10 @@ impl Emitter {
                         c_name, c_name, solver_width
                     )
                     .ok();
+                    if reusable_base {
+                        self.pad(depth + 1);
+                        writeln!(self.out, "if (_harc_ctx_lease.initializing()) {{").ok();
+                    }
                     if list.elem_signed && list.elem_width < solver_width {
                         let (lo_expr, hi_expr) = signed_domain_bound_exprs(list.elem_width);
                         self.pad(depth + 1);
@@ -762,12 +839,17 @@ impl Emitter {
                     } else if !list.elem_signed && list.elem_width < solver_width {
                         self.pad(depth + 1);
                         writeln!(
-                            self.out,
-                            "_s.add(z3::ult(_z_{}_{i}, z3::shl(_ctx.bv_val((uint64_t)1, {}), _ctx.bv_val((uint64_t){}, {}))));",
-                            c_name, solver_width, list.elem_width, solver_width
-                        )
-                        .ok();
+                        self.out,
+                        "_s.add(z3::ult(_z_{}_{i}, z3::shl(_ctx.bv_val((uint64_t)1, {}), _ctx.bv_val((uint64_t){}, {}))));",
+                        c_name, solver_width, list.elem_width, solver_width
+                    )
+                    .ok();
                     }
+                    if reusable_base {
+                        self.pad(depth + 1);
+                        writeln!(self.out, "}}").ok();
+                    }
+                    let pin_start = self.out.len();
                     if f.non_random {
                         self.pad(depth + 1);
                         write!(self.out, "if (").ok();
@@ -781,12 +863,8 @@ impl Emitter {
                             }
                             self.emit_target_field_access(target, f);
                             if list.elem_signed {
-                                writeln!(
-                                    self.out,
-                                    "[{i}], {}, {}));",
-                                    list.elem_width, solver_width
-                                )
-                                .ok();
+                                writeln!(self.out, "[{i}], {}, {}));", list.elem_width, solver_width)
+                                    .ok();
                             } else {
                                 writeln!(self.out, "[{i}], {}));", solver_width).ok();
                             }
@@ -799,29 +877,36 @@ impl Emitter {
                             }
                             self.emit_target_field_access(target, f);
                             if list.elem_signed {
-                                writeln!(
-                                    self.out,
-                                    "[{i}], {}, {}));",
-                                    list.elem_width, solver_width
-                                )
-                                .ok();
+                                writeln!(self.out, "[{i}], {}, {}));", list.elem_width, solver_width)
+                                    .ok();
                             } else {
                                 writeln!(self.out, "[{i}], {}));", solver_width).ok();
                             }
                         }
                     }
+                    if reusable_base {
+                        dynamic_pins.push_str(&self.out.split_off(pin_start));
+                    }
+                }
+                if reusable_base {
+                    self.pad(depth + 1);
+                    writeln!(self.out, "if (_harc_ctx_lease.initializing()) {{").ok();
                 }
                 if field_attr_unique(f) && field_attr_unique_scope(f).is_none() {
                     for i in 0..max_len {
                         for j in (i + 1)..max_len {
                             self.pad(depth + 1);
                             writeln!(
-                                self.out,
-                                "_s.add(z3::ule(_z_{c_name}_len, _ctx.bv_val((uint64_t){j}, {solver_width})) || (_z_{c_name}_{i} != _z_{c_name}_{j}));   // [unique] within this randomize call"
-                            )
-                            .ok();
+                            self.out,
+                            "_s.add(z3::ule(_z_{c_name}_len, _ctx.bv_val((uint64_t){j}, {solver_width})) || (_z_{c_name}_{i} != _z_{c_name}_{j}));   // [unique] within this randomize call"
+                        )
+                        .ok();
                         }
                     }
+                }
+                if reusable_base {
+                    self.pad(depth + 1);
+                    writeln!(self.out, "}}").ok();
                 }
                 continue;
             }
@@ -835,6 +920,10 @@ impl Emitter {
                 c_name, c_name, solver_width
             )
             .ok();
+            if reusable_base {
+                self.pad(depth + 1);
+                writeln!(self.out, "if (_harc_ctx_lease.initializing()) {{").ok();
+            }
             if let Some(n) = f.enum_variants {
                 self.pad(depth + 1);
                 writeln!(
@@ -866,12 +955,13 @@ impl Emitter {
             } else if !f.signed && f.width < solver_width {
                 self.pad(depth + 1);
                 writeln!(
-                    self.out,
-                    "_s.add(z3::ult(_z_{}, z3::shl(_ctx.bv_val((uint64_t)1, {}), _ctx.bv_val((uint64_t){}, {}))));",
-                    c_name, solver_width, f.width, solver_width
-                )
-                .ok();
+                self.out,
+                "_s.add(z3::ult(_z_{}, z3::shl(_ctx.bv_val((uint64_t)1, {}), _ctx.bv_val((uint64_t){}, {}))));",
+                c_name, solver_width, f.width, solver_width
+            )
+            .ok();
             }
+            let pin_start = self.out.len();
             if f.non_random {
                 self.pad(depth + 1);
                 if f.width <= 64 {
@@ -910,21 +1000,28 @@ impl Emitter {
                     }
                 }
             }
+            if reusable_base {
+                dynamic_pins.push_str(&self.out.split_off(pin_start));
+            }
             if let Some((lo, hi)) = field_attr_range(f) {
                 if f.when_guard.is_some() {
                     guarded_field_ranges.push((f, lo, hi));
-                    continue;
+                } else {
+                    self.emit_solver_range_constraint(
+                        f,
+                        lo,
+                        hi,
+                        &field_info,
+                        target_root,
+                        blocking,
+                        solver_width,
+                        depth + 1,
+                    );
                 }
-                self.emit_solver_range_constraint(
-                    f,
-                    lo,
-                    hi,
-                    &field_info,
-                    target_root,
-                    blocking,
-                    solver_width,
-                    depth + 1,
-                );
+            }
+            if reusable_base {
+                self.pad(depth + 1);
+                writeln!(self.out, "}}").ok();
             }
         }
 
@@ -934,9 +1031,124 @@ impl Emitter {
                 .copied()
                 .partition(|c| guarded_constraint_guard(c).is_some());
 
-        // Translated base constraints. Guarded `when` branch constraints
-        // are added after a discriminator-only solve below.
+        let mut dynamic_base = Vec::new();
         for c in &base_hard_constraints {
+            let is_static = hard_constraints
+                .iter()
+                .zip(&static_hard)
+                .any(|(candidate, is_static)| std::ptr::eq(*candidate, *c) && *is_static);
+            if !is_static {
+                dynamic_base.push(*c);
+                continue;
+            }
+            self.pad(depth + 1);
+            writeln!(self.out, "if (_harc_ctx_lease.initializing()) {{").ok();
+            if let ExprKind::ForEachConstraint { var, iter, body } = &*c.kind {
+                self.emit_foreach_constraint_clauses(
+                    ty,
+                    var,
+                    iter,
+                    body,
+                    &field_info,
+                    target_root,
+                    blocking,
+                    &list_unroll_bounds,
+                    solver_width,
+                    depth + 1,
+                );
+            } else {
+                self.pad(depth + 1);
+                write!(self.out, "_s.add(").ok();
+                self.emit_constraint_expr_with_list_bounds(
+                    c,
+                    &field_info,
+                    solver_width,
+                    target_root,
+                    blocking,
+                    &list_unroll_bounds,
+                );
+                writeln!(self.out, ");").ok();
+            }
+            self.pad(depth + 1);
+            writeln!(self.out, "}}").ok();
+        }
+        let has_cached_guards = !static_guarded_ranges.is_empty()
+            || guarded_branch_constraints.iter().any(|c| {
+                hard_constraints
+                    .iter()
+                    .zip(&static_hard)
+                    .any(|(candidate, yes)| std::ptr::eq(*candidate, *c) && *yes)
+            });
+        if has_cached_guards {
+            self.pad(depth + 1);
+            writeln!(self.out, "if (_harc_ctx_lease.initializing()) {{").ok();
+            self.pad(depth + 1);
+            writeln!(
+                self.out,
+                "auto& _harc_guarded = _harc_ctx_lease.guarded_assertions();"
+            )
+            .ok();
+            for c in &guarded_branch_constraints {
+                if !hard_constraints
+                    .iter()
+                    .zip(&static_hard)
+                    .any(|(candidate, yes)| std::ptr::eq(*candidate, *c) && *yes)
+                {
+                    continue;
+                }
+                self.pad(depth + 1);
+                write!(self.out, "_harc_guarded.push_back(").ok();
+                self.emit_constraint_expr_with_list_bounds(
+                    c,
+                    &field_info,
+                    solver_width,
+                    target_root,
+                    blocking,
+                    &list_unroll_bounds,
+                );
+                writeln!(self.out, ");").ok();
+            }
+            for (f, lo, hi) in &guarded_field_ranges {
+                if !static_guarded_ranges.contains(&f.name) {
+                    continue;
+                }
+                let guard = f.when_guard.as_ref().unwrap();
+                self.pad(depth + 1);
+                write!(self.out, "_harc_guarded.push_back(!(").ok();
+                self.emit_constraint_bool_expr_w(
+                    guard,
+                    &field_info,
+                    solver_width,
+                    target_root,
+                    blocking,
+                    &list_unroll_bounds,
+                );
+                write!(self.out, ") || ").ok();
+                self.emit_solver_range_constraint_expr(
+                    f,
+                    lo,
+                    hi,
+                    &field_info,
+                    target_root,
+                    blocking,
+                    solver_width,
+                    &list_unroll_bounds,
+                );
+                writeln!(self.out, ");").ok();
+            }
+            self.pad(depth + 1);
+            writeln!(self.out, "}}").ok();
+        }
+        if reusable_base {
+            self.pad(depth + 1);
+            writeln!(
+                self.out,
+                "HarcZ3SolverCall _harc_solver_call(_harc_ctx_lease);"
+            )
+            .ok();
+        }
+        self.out.push_str(&dynamic_pins);
+        for c in &dynamic_base {
             if let ExprKind::ForEachConstraint { var, iter, body } = &*c.kind {
                 self.emit_foreach_constraint_clauses(
                     ty,
@@ -989,18 +1201,17 @@ impl Emitter {
             if !discriminator_fields.is_empty() {
                 self.pad(depth + 1);
                 writeln!(
-                    self.out,
-                    "// discriminator-first when-subtype solve: pick guard fields before branch-local constraints"
-                )
-                .ok();
+                self.out,
+                "// discriminator-first when-subtype solve: pick guard fields before branch-local constraints"
+            )
+            .ok();
                 self.pad(depth + 1);
                 writeln!(self.out, "auto _when_r = _s.check();").ok();
                 self.pad(depth + 1);
                 writeln!(self.out, "if (_when_r == z3::sat) {{").ok();
                 self.pad(depth + 2);
                 writeln!(self.out, "z3::model _when_m = _s.get_model();").ok();
-                let mut discriminator_fields: Vec<String> =
-                    discriminator_fields.into_iter().collect();
+                let mut discriminator_fields: Vec<String> = discriminator_fields.into_iter().collect();
                 discriminator_fields.sort();
                 for field in discriminator_fields {
                     let Some(info) = field_info.get(&field) else {
@@ -1021,7 +1232,18 @@ impl Emitter {
                 self.pad(depth + 1);
                 writeln!(self.out, "}}").ok();
             }
+            if has_cached_guards {
+                self.pad(depth + 1);
+                writeln!(self.out, "_s.add(_harc_ctx_lease.guarded_assertions());").ok();
+            }
             for c in &guarded_branch_constraints {
+                if hard_constraints
+                    .iter()
+                    .zip(&static_hard)
+                    .any(|(candidate, yes)| std::ptr::eq(*candidate, *c) && *yes)
+                {
+                    continue;
+                }
                 if let ExprKind::ForEachConstraint { var, iter, body } = &*c.kind {
                     self.emit_foreach_constraint_clauses(
                         ty,
@@ -1050,6 +1272,9 @@ impl Emitter {
                 writeln!(self.out, ");").ok();
             }
             for (f, lo, hi) in &guarded_field_ranges {
+                if static_guarded_ranges.contains(&f.name) {
+                    continue;
+                }
                 let Some(guard) = &f.when_guard else {
                     continue;
                 };
@@ -2537,16 +2762,16 @@ impl Emitter {
             return false;
         };
 
-        let (field, lo, hi) = match &*arg.kind {
+        let (field, lo, hi, end) = match &*arg.kind {
             ExprKind::Index { target, index } => {
                 let Some(field) = list_field_name_from_expr(target, field_info, target_root) else {
                     return false;
                 };
                 match &*index.kind {
-                    ExprKind::RangeLit { lo, hi } => (field, lo.as_ref(), hi.as_ref()),
+                    ExprKind::RangeLit { lo, hi, end } => (field, lo.as_ref(), hi.as_ref(), end.unwrap_or(RangeEnd::Inclusive)),
                     _ => {
                         self.errors.push(
-                            "`sum(list[index])` constraints require a range slice like `sum(items[0..items.len()])`".into(),
+                            "`sum(list[index])` constraints require a range slice like `sum(items[0..<items.len()])`".into(),
                         );
                         write!(self.out, "_ctx.bool_val(true)").ok();
                         return true;
@@ -2557,13 +2782,14 @@ impl Emitter {
                 let Some(field) = list_field_name_from_expr(arg, field_info, target_root) else {
                     return false;
                 };
-                (field, None, None)
+                (field, None, None, RangeEnd::Inclusive)
             }
         };
         self.emit_constraint_list_sum(
             &field,
             lo,
             hi,
+            end,
             field_info,
             width,
             target_root,
@@ -2577,6 +2803,7 @@ impl Emitter {
         field: &str,
         lo: Option<&Expr>,
         hi: Option<&Expr>,
+        end: RangeEnd,
         field_info: &std::collections::HashMap<String, TxnFieldInfo>,
         width: u32,
         target_root: Option<&str>,
@@ -2588,27 +2815,32 @@ impl Emitter {
         };
         let max_len = list_unroll_bounds.get(field).copied().unwrap_or(0);
         let c_field = c_ident(field);
-        let lo_const = lo.and_then(const_usize_expr).unwrap_or(0);
+        let lo_const = lo.and_then(const_usize_expr);
         let hi_const = hi.and_then(const_usize_expr);
         let hi_is_len = hi
             .and_then(|h| list_len_call_field_name(h, field_info, target_root))
             .as_deref()
             == Some(field);
+        if (lo.is_some() && lo_const.is_none())
+            || (hi.is_some() && hi_const.is_none() && !hi_is_len) {
+            self.errors.push("constraint sum bounds require nonnegative integer literals or the list length as the upper endpoint".into());
+            return;
+        }
         write!(self.out, "(").ok();
         let mut emitted = false;
         for i in 0..max_len {
-            if i < lo_const {
+            if i < lo_const.unwrap_or(0) {
                 continue;
             }
             if let Some(hi) = hi_const {
-                if i >= hi {
+                if i > hi || (i == hi && end != RangeEnd::Inclusive) {
                     continue;
                 }
             }
             if emitted {
                 write!(self.out, " + ").ok();
             }
-            if hi_is_len || hi.is_none() {
+            if hi_is_len || hi.is_none() || end == RangeEnd::Inclusive {
                 write!(
                     self.out,
                     "z3::ite(z3::ugt(_z_{}_len, _ctx.bv_val((uint64_t){i}, {})), _z_{}_{i}, _ctx.bv_val((uint64_t)0, {}))",
@@ -2624,6 +2856,24 @@ impl Emitter {
             write!(self.out, "_ctx.bv_val((uint64_t)0, {width})").ok();
         }
         write!(self.out, ")").ok();
+    }
+
+    fn captured_scalar_field_info(
+        &self,
+        e: &Expr,
+        target_root: Option<&str>,
+    ) -> Option<&TxnFieldInfo> {
+        let root = expr_field_root(e)?;
+        if target_root == Some(root.as_str()) {
+            return None;
+        }
+        let record = self.let_types.get(&root)?;
+        let path = expr_field_path(e, None)?;
+        let field = path.strip_prefix(&format!("{root}."))?;
+        self.txn_fields
+            .get(record)
+            .and_then(|fields| fields.iter().find(|info| info.name == field))
+            .filter(|info| info.list.is_none() && info.width != 0)
     }
 
     fn emit_constraint_bool_expr_w(
@@ -2691,6 +2941,29 @@ impl Emitter {
                             .ok();
                         } else {
                             self.reject_non_flag_field(&field);
+                        }
+                        return;
+                    } else if blocking
+                        && target_root
+                            .zip(expr_field_root(e).as_deref())
+                            .is_some_and(|(target, root)| root != target)
+                    {
+                        if let Some(info) = self.captured_scalar_field_info(e, target_root) {
+                            if is_flag_field(info) {
+                                // Captured flags are host values, not solver
+                                // bit-vectors. Numeric captures still require
+                                // an explicit comparison in Boolean position.
+                                write!(self.out, "_ctx.bool_val((bool)(").ok();
+                                self.emit_expr(e);
+                                write!(self.out, "))").ok();
+                            } else {
+                                self.reject_non_flag_field(&field);
+                            }
+                        } else {
+                            self.errors.push(format!(
+                                "constraint references unknown captured field `{field}`"
+                            ));
+                            write!(self.out, "_ctx.bool_val(true)").ok();
                         }
                         return;
                     }
@@ -3130,7 +3403,7 @@ impl Emitter {
                     if let Some(info) = field_info.get(&field) {
                         if info.list.is_some() {
                             self.errors.push(format!(
-                                "constraint references list field `{}` as a scalar; use `{}.len()`, `{}[index]`, or `sum({}[0..{}.len()])`",
+                                "constraint references list field `{}` as a scalar; use `{}.len()`, `{}[index]`, or `sum({}[0..<{}.len()])`",
                                 field, field, field, field, field
                             ));
                             write!(self.out, "_ctx.bool_val(true)").ok();
@@ -3192,7 +3465,7 @@ impl Emitter {
                         .is_some()
                     {
                         self.errors.push(format!(
-                            "constraint references list field `{}` as a scalar; use `{}.len()`, `{}[index]`, or `sum({}[0..{}.len()])`",
+                            "constraint references list field `{}` as a scalar; use `{}.len()`, `{}[index]`, or `sum({}[0..<{}.len()])`",
                             id.name, id.name, id.name, id.name, id.name
                         ));
                         write!(self.out, "_ctx.bool_val(true)").ok();
@@ -3585,7 +3858,7 @@ impl Emitter {
         list_unroll_bounds: &std::collections::HashMap<String, usize>,
     ) {
         match &*rhs.kind {
-            ExprKind::RangeLit { lo, hi } => {
+            ExprKind::RangeLit { lo, hi, .. } => {
                 write!(self.out, "(").ok();
                 let mut has_any = false;
                 let signed = self.constraint_expr_signedness(lhs, field_info, target_root)

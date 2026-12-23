@@ -1,0 +1,24 @@
+transaction Packet
+    !mode : uint<8>
+    a : uint<8> with [range(0, 15)]
+    b : uint<8> with [range(0, 15)]
+    keep a + b == 15
+    keep a <= mode
+end transaction Packet
+test PinnedBenchmark
+    let dut : Top
+    run
+        let checksum : uint<32> = 0
+        for i in 0 ..< 500
+            let p : Packet
+            p.mode = (i % 16).trunc<8>()
+            randomize(p)
+            assert p.mode == i % 16
+            assert p.a <= p.mode
+            assert p.a + p.b == 15
+            checksum = (checksum + p.a).trunc<32>()
+        end for
+        log(info, "CHECKSUM ${checksum}")
+        wait 1 cycle
+    end run
+end test PinnedBenchmark

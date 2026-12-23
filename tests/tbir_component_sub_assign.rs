@@ -781,10 +781,25 @@ fn verifier_rejects_corrupt_component_copy_bases_fields_and_types() {
         local: input_owner,
         path: vec!["primary".to_string()],
     };
+    verify::verify_program(&local_path_call)
+        .expect("a nested component local is a valid receiver for its own method");
+    let call_base = local_path_call.functions[load_nested.index()]
+        .blocks
+        .iter_mut()
+        .flat_map(|block| &mut block.stmts)
+        .find_map(|stmt| match stmt {
+            ir::Stmt::ComponentCall { method, base, .. } if method == "set" => Some(base),
+            _ => None,
+        })
+        .expect("nested state set call");
+    *call_base = ir::ComponentBase::LocalPath {
+        local: input_owner,
+        path: vec!["missing".to_string()],
+    };
     let errors = verify::verify_program(&local_path_call)
-        .expect_err("a whole-value local path must not become a call receiver");
+        .expect_err("a nonexistent nested component cannot be a call receiver");
     assert!(
-        format!("{errors:?}").contains("cannot be component call receivers"),
+        format!("{errors:?}").contains("has no field `missing`"),
         "{errors:?}"
     );
 
