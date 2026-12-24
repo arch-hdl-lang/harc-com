@@ -469,6 +469,14 @@ impl Analysis<'_> {
                     forget(state);
                 }
             }
+            Stmt::Assign(local, Expr::ComponentValue { base }) => {
+                let dst = vec![Self::local_name(cx.function.id, *local)];
+                if let Some(src) = self.base(cx, state, base)? {
+                    self.copy(cx, state, &dst, &src);
+                } else {
+                    forget(state);
+                }
+            }
             Stmt::ComponentCall {
                 base,
                 function,
