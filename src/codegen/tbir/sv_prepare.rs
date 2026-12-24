@@ -9,8 +9,7 @@ fn unsupported(message: &str) -> EmitError {
 }
 
 fn annotate_port(port: &mut ir::PortRef, opts: &EmitOpts, write: bool) -> Result<(), EmitError> {
-    if port.lane.is_some()
-        || port.port_path.len() != 1
+    if port.port_path.len() != 1
         || !matches!(port.origin, ir::PortOrigin::Dut)
         || !matches!(port.access, ir::PortAccess::Port)
     {
@@ -23,21 +22,41 @@ fn annotate_port(port: &mut ir::PortRef, opts: &EmitOpts, write: bool) -> Result
     let entry = interface
         .port(&port.port_path[0])
         .ok_or_else(|| unsupported("DUT port is absent from the interface catalog"))?;
-    if entry.unpacked_elements().is_some()
-        || !matches!(
-            entry.value_type(),
-            IrType::Bool | IrType::UInt(Some(1..=64)) | IrType::SInt(Some(1..=64))
-        )
-    {
+    if port.lane.is_some() && !entry.index_is_zero_based() {
+        return Err(unsupported("SV indexed ports currently require zero-based unpacked ranges or descending packed ranges ending at zero"));
+    }
+    let (width, ty) = if port.lane.is_some() {
+        if let Some(width) = entry.packed_lane_width() {
+            if entry.resolved_width().is_none_or(|w| w > 128) {
+                return Err(unsupported(
+                    "packed indexed DUT storage must have width 1..=128",
+                ));
+            }
+            (Some(width), entry.packed_lane_type().cloned().unwrap_or(IrType::UInt(Some(width))))
+        } else if entry.unpacked_elements().is_some() {
+            (entry.resolved_width(), entry.value_type().clone())
+        } else {
+            return Err(unsupported("DUT port has no indexed shape"));
+        }
+    } else {
+        if entry.unpacked_elements().is_some() {
+            return Err(unsupported("unpacked DUT port requires an index"));
+        }
+        (entry.resolved_width(), entry.value_type().clone())
+    };
+    if !matches!(
+        ty,
+        IrType::Bool | IrType::UInt(Some(1..=128)) | IrType::SInt(Some(1..=128))
+    ) {
         return Err(unsupported(
-            "DUT access requires a resolved scalar port type of width 1..=64",
+            "DUT access requires a resolved scalar port type of width 1..=128",
         ));
     }
     if write && entry.direction() != ir::PortDirection::In {
         return Err(unsupported("cannot write a DUT output port"));
     }
-    port.width = entry.resolved_width();
-    port.value_type = Some(entry.value_type().clone());
+    port.width = width;
+    port.value_type = Some(ty);
     port.direction = Some(entry.direction());
     Ok(())
 }
@@ -269,7 +288,7 @@ pub fn prepare(program: &TbProgram, opts: &EmitOpts) -> Result<TbProgram, EmitEr
         for local in &function.locals {
             if !matches!(
                 local.ty,
-                IrType::Bool | IrType::UInt(Some(1..=64)) | IrType::SInt(Some(1..=64))
+                IrType::Bool | IrType::UInt(Some(1..=128)) | IrType::SInt(Some(1..=128))
             ) {
                 return Err(unsupported(&format!(
                     "local {} has unsupported type {:?}",

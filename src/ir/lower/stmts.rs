@@ -198,6 +198,7 @@ impl FuncBuilder<'_> {
                     for arg in args { if let crate::ast::CallArg::Expr(e) = arg { names(e, out); } }
                 }
                 ExprKind::Field { target, .. } => names(target, out),
+                ExprKind::Index { target, index } => { names(target,out); names(index,out); }
                 _ => {}
             }
         }
@@ -211,6 +212,16 @@ impl FuncBuilder<'_> {
 
     pub(crate) fn source_ports(&self, expression: &AstExpr) -> std::collections::BTreeMap<String, crate::ir::PortRef> {
         fn walk(b: &FuncBuilder<'_>, e: &AstExpr, out: &mut std::collections::BTreeMap<String, crate::ir::PortRef>) {
+            if let ExprKind::Index { target, index } = e.kind.as_ref() {
+                if let Ok(Some(mut port)) = b.as_port_ref(target) {
+                    if let Some(key) = crate::ir::integer_source::port_key(target) {
+                        port.lane = Some(crate::ir::LaneIndex::Const(0));
+                        out.insert(format!("{key}[]"), port);
+                    }
+                    walk(b, index, out);
+                    return;
+                }
+            }
             if let Ok(Some(port)) = b.as_port_ref(e) {
                 if let Some(key) = crate::ir::integer_source::port_key(e) { out.insert(key, port); }
                 return;
@@ -253,7 +264,8 @@ impl FuncBuilder<'_> {
             _ => None,
         };
         let write_source = match &s.kind {
-            StmtKind::Assign { target, value } if self.as_port_ref(target)?.is_some() =>
+            StmtKind::Assign { target, value } if self.as_port_ref(target)?.is_some()
+                || matches!(target.kind.as_ref(), ExprKind::Index { target, .. } if self.as_port_ref(target)?.is_some()) =>
                 Some((value.clone(), self.source_bindings(value), self.source_ports(value))),
             _ => None,
         };
@@ -2315,7 +2327,7 @@ impl FuncBuilder<'_> {
         // conversions. Only supported scalar local storage is deferred; fields,
         // containers and nonintegral assignments retain their existing checks.
         if self.ctx.sv_semantics
-            && dw <= 64
+            && dw <= 128
             && (super::exprs::expr_is_untyped_literal(e)
                 || matches!(
                     self.scalar_assignment_type(e),

@@ -154,5 +154,49 @@
   "typed_cast_context": {
     "width": 64,
     "hex": "0000010000000000"
+  },
+  "indexed_wide": {
+    "width": 128,
+    "hex": "00000010000000000000000000000000"
+  },
+  "indexed_not": {
+    "width": 128,
+    "hex": "ffffffefffffffffffffffffffffffff"
+  },
+  "indexed_negative": {
+    "width": 128,
+    "hex": "ffffffffffffffffffffffffffffffff"
+  },
+  "indexed_packed": {
+    "width": 8,
+    "hex": "80"
+  },
+  "indexed_unsigned": {
+    "width": 1,
+    "hex": "1"
+  },
+  "indexed_element": {
+    "width": 16,
+    "hex": "ff80"
+  },
+  "indexed_oob_packed": {
+    "width": 8,
+    "hex": "00"
+  },
+  "indexed_oob_array": {
+    "width": 8,
+    "hex": "00"
+  },
+  "indexed_oob_constant": {
+    "width": 8,
+    "hex": "00"
+  },
+  "indexed_write_guard_packed": {
+    "width": 8,
+    "hex": "17"
+  },
+  "indexed_write_guard_array": {
+    "width": 8,
+    "hex": "25"
   }
 }

@@ -632,6 +632,13 @@ pub(super) fn probe_read_accessor(cx: &ECx<'_>, p: &PortRef) -> Result<String, E
 }
 
 pub(super) fn port_read(cx: &ECx<'_>, p: &PortRef) -> Result<String, EmitError> {
+    if cx.func.sv_assignments.is_some() {
+        let expr = Expr::Port(p.clone());
+        let ty = port_value_type(cx,p)?;
+        let typed = crate::ir::integer_semantics::resolve(&expr, &|_| ty.clone(), None)
+            .map_err(|e| EmitError(e.to_string()))?;
+        return super::sv_integer::render_sink(&typed, &|leaf| sv_leaf_cpp(cx,leaf));
+    }
     let sig = port_signal(cx, p)?;
     let resolved_type = port_value_type(cx, p)?;
     Ok(match &p.lane {
@@ -2076,6 +2083,22 @@ pub(super) fn fmt_args_cpp(
     for (index, arg) in args.args.iter().enumerate() {
         let span = aligned.then(|| tokens[index]);
         let token = span.map(|(start, end)| &args.fmt[start..end]);
+        if cx.func.sv_assignments.is_some() && arg.wide_hex.is_none() {
+            if let Some(width @ 65..=128) = expr_static_width(cx, &arg.expr) {
+                if let (Some((start,end)), Some(token)) = (span, token) {
+                    if token.ends_with('x') || token.ends_with('X') {
+                        let mut wide = arg.clone();
+                        wide.wide_hex = Some((width.div_ceil(4) as usize, token.ends_with('X')));
+                        rendered.push(fmt_arg_value_cpp(cx,&wide,Some("%s"))?.0);
+                        fmt.push_str(&args.fmt[cursor..start]);
+                        fmt.push_str("%s");
+                        cursor = end;
+                        continue;
+                    }
+                }
+                return Err(EmitError("SV values wider than64 bits require hexadecimal diagnostic formatting".into()));
+            }
+        }
         let (value, unsigned_decimal) = fmt_arg_value_cpp(cx, arg, token)?;
         if let (true, Some((start, end))) = (unsigned_decimal, span) {
             let token = &args.fmt[start..end];
@@ -2453,9 +2476,41 @@ fn truthy_cpp(cx: &ECx<'_>, expr: &Expr, rendered: String) -> String {
 
 /// Typed SV trees consume raw port bit patterns; signed interpretation belongs
 /// to their explicit conversions, not the backend host carrier.
+pub(super) fn sv_index_cpp(cx: &ECx<'_>, port: &PortRef) -> Result<Option<(String, String, Option<u32>)>, EmitError> {
+    let Some(lane) = &port.lane else { return Ok(None); };
+    let expr = match lane {
+        crate::ir::LaneIndex::Const(n) => Expr::Literal { value:*n, ty:crate::ir::IrType::UInt(Some(64)) },
+        crate::ir::LaneIndex::Var(e) => *e.clone(),
+    };
+    let typed = crate::ir::integer_semantics::resolve(&expr, &|e| match e {
+        Expr::Local(id) => local_ir_type(cx,*id).cloned(),
+        Expr::Port(p) => p.value_type.clone(), _ => None,
+    }, None).map_err(|e| EmitError(e.to_string()))?;
+    let mut index = super::sv_integer::render(&typed, &|leaf| sv_leaf_cpp(cx,leaf))?;
+    if typed.ty.signed {
+        index = format!("([](_harc_u128 n) -> _harc_u128 {{ return (n & (static_cast<_harc_u128>(1) << {})) ? ~static_cast<_harc_u128>(0) : n; }}({index}))", typed.ty.width - 1);
+    }
+    let packed = lane_width(cx,port);
+    let bound = if let Some(width) = packed {
+        let plan = cx.dut_access.ok_or_else(|| EmitError("SV indexed access requires a DUT access plan".into()))?;
+        let entry = plan.resolve(port).map_err(|e| EmitError(e.to_string()))?;
+        format!("{}ULL", entry.width() / width)
+    } else { format!("std::size({})", port_signal(cx,port)?) };
+    Ok(Some((index,bound,packed)))
+}
+
 pub(super) fn sv_leaf_cpp(cx: &ECx<'_>, expr: &Expr) -> Result<String, EmitError> {
     match expr {
-        Expr::Port(port) if port.lane.is_none() => Ok(format!("harc_rt::harc_read({})", port_signal(cx, port)?)),
+        Expr::Port(port) => {
+            let signal = port_signal(cx,port)?;
+            if let Some((index,bound,packed)) = sv_index_cpp(cx,port)? {
+                let value = if let Some(width) = packed {
+                    format!("(static_cast<_harc_u128>(harc_rt::harc_read(signal)) >> (static_cast<unsigned>(idx) * {width}))")
+                } else { "harc_rt::harc_read(signal[static_cast<size_t>(idx)])".into() };
+                let bound = if packed.is_some() { bound } else { "std::size(signal)".into() };
+                Ok(format!("([](auto& signal, _harc_u128 idx) -> _harc_u128 {{ return idx < {bound} ? static_cast<_harc_u128>({value}) : 0; }}({signal}, {index}))"))
+            } else { Ok(format!("harc_rt::harc_read({signal})")) }
+        }
         _ => expr_cpp(cx, expr),
     }
 }
