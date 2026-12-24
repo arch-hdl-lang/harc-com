@@ -31,7 +31,16 @@ fn lower(source: &str) -> Result<ir::TbProgram, lower::LowerError> {
 fn nested_local_calls_obey_mode_and_path_verification() {
     for source in [
         NESTED.to_owned(),
-        NESTED.replace("child : Worker", "child : ref Worker"),
+        NESTED
+            .replace("child : Worker", "child : ref Worker")
+            .replace(
+                " let dut : Top\n",
+                " let dut : Top\n let worker : Worker active\n let seed : Container\n",
+            )
+            .replace(
+                "  let container : Container",
+                "  seed.child = ref worker\n  let container : Container = seed",
+            ),
     ] {
         let program = lower(&source).unwrap();
         verify::verify_program(&program).unwrap();
