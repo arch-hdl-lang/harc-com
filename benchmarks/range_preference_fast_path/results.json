@@ -1,0 +1,903 @@
+{
+  "revision": "bdaa3769326510ff6446b22e959d40dd3dc9ed5d",
+  "compiler": "harc 0.3.0 (git bdaa37693265)",
+  "platform": "macOS-26.6.2-arm64-arm-64bit-Mach-O",
+  "z3": "4.15.4.0",
+  "verilator": "Verilator 5.048 2026-04-26 rev vUNKNOWN-built20260426",
+  "trace": {
+    "component_method_randomize_test": {
+      "7": {
+        "matches": true,
+        "randomize_events": 3
+      },
+      "19": {
+        "matches": true,
+        "randomize_events": 3
+      },
+      "73": {
+        "matches": true,
+        "randomize_events": 3
+      }
+    },
+    "keep_constraints_test": {
+      "7": {
+        "matches": true,
+        "randomize_events": 30
+      },
+      "19": {
+        "matches": true,
+        "randomize_events": 30
+      },
+      "73": {
+        "matches": true,
+        "randomize_events": 30
+      }
+    },
+    "wrapping_keep_constraint_test": {
+      "7": {
+        "matches": true,
+        "randomize_events": 2
+      },
+      "19": {
+        "matches": true,
+        "randomize_events": 2
+      },
+      "73": {
+        "matches": true,
+        "randomize_events": 2
+      }
+    },
+    "soft_constraint_randomize_test": {
+      "7": {
+        "matches": true,
+        "randomize_events": 2
+      },
+      "19": {
+        "matches": true,
+        "randomize_events": 2
+      },
+      "73": {
+        "matches": true,
+        "randomize_events": 2
+      }
+    },
+    "uint64_unique_randomize_test": {
+      "7": {
+        "matches": true,
+        "randomize_events": 79
+      },
+      "19": {
+        "matches": true,
+        "randomize_events": 79
+      },
+      "73": {
+        "matches": true,
+        "randomize_events": 79
+      }
+    },
+    "relation_inlining_test": {
+      "7": {
+        "matches": true,
+        "randomize_events": 20
+      },
+      "19": {
+        "matches": true,
+        "randomize_events": 20
+      },
+      "73": {
+        "matches": true,
+        "randomize_events": 20
+      }
+    },
+    "axilite_constraint_test": {
+      "7": {
+        "matches": true,
+        "randomize_events": 4
+      },
+      "19": {
+        "matches": true,
+        "randomize_events": 4
+      },
+      "73": {
+        "matches": true,
+        "randomize_events": 4
+      }
+    },
+    "signed_remainder_constraint_test": {
+      "7": {
+        "matches": true,
+        "randomize_events": 3
+      },
+      "19": {
+        "matches": true,
+        "randomize_events": 3
+      },
+      "73": {
+        "matches": true,
+        "randomize_events": 3
+      }
+    },
+    "randomize_range_boundary_test": {
+      "7": {
+        "matches": true,
+        "randomize_events": 400,
+        "coverage_match": true
+      },
+      "19": {
+        "matches": true,
+        "randomize_events": 400,
+        "coverage_match": true
+      },
+      "73": {
+        "matches": true,
+        "randomize_events": 400,
+        "coverage_match": true
+      }
+    },
+    "randomize_rotating_preferences_test": {
+      "7": {
+        "matches": true,
+        "randomize_events": 20
+      },
+      "19": {
+        "matches": true,
+        "randomize_events": 20
+      },
+      "73": {
+        "matches": true,
+        "randomize_events": 20
+      }
+    },
+    "conflict_preferences": {
+      "7": {
+        "matches": true,
+        "randomize_events": 1500
+      },
+      "19": {
+        "matches": true,
+        "randomize_events": 1500
+      },
+      "73": {
+        "matches": true,
+        "randomize_events": 1500
+      }
+    }
+  },
+  "samples": [
+    {
+      "seed": 7,
+      "fixtures": {
+        "component_method_randomize_test": {
+          "baseline": 8257750,
+          "fast": 8638875
+        },
+        "keep_constraints_test": {
+          "baseline": 15911458,
+          "fast": 16261917
+        },
+        "wrapping_keep_constraint_test": {
+          "baseline": 10518750,
+          "fast": 11640750
+        },
+        "soft_constraint_randomize_test": {
+          "baseline": 10753500,
+          "fast": 9447375
+        },
+        "uint64_unique_randomize_test": {
+          "baseline": 47010208,
+          "fast": 41958083
+        },
+        "relation_inlining_test": {
+          "baseline": 15182041,
+          "fast": 10919500
+        },
+        "axilite_constraint_test": {
+          "baseline": 11057458,
+          "fast": 8036625
+        },
+        "signed_remainder_constraint_test": {
+          "baseline": 14864042,
+          "fast": 11655792
+        },
+        "randomize_range_boundary_test": {
+          "baseline": 96410167,
+          "fast": 67087750
+        },
+        "randomize_rotating_preferences_test": {
+          "baseline": 11892916,
+          "fast": 13026333
+        },
+        "conflict_preferences": {
+          "baseline": 1739061584,
+          "fast": 1698134250
+        }
+      }
+    },
+    {
+      "seed": 19,
+      "fixtures": {
+        "component_method_randomize_test": {
+          "fast": 7644250,
+          "baseline": 7774708
+        },
+        "keep_constraints_test": {
+          "fast": 13614875,
+          "baseline": 14658666
+        },
+        "wrapping_keep_constraint_test": {
+          "fast": 9104208,
+          "baseline": 8957000
+        },
+        "soft_constraint_randomize_test": {
+          "fast": 8916416,
+          "baseline": 8749500
+        },
+        "uint64_unique_randomize_test": {
+          "fast": 41251958,
+          "baseline": 39353333
+        },
+        "relation_inlining_test": {
+          "fast": 9758417,
+          "baseline": 9469667
+        },
+        "axilite_constraint_test": {
+          "fast": 8323209,
+          "baseline": 6872125
+        },
+        "signed_remainder_constraint_test": {
+          "fast": 9968250,
+          "baseline": 10233458
+        },
+        "randomize_range_boundary_test": {
+          "fast": 58652084,
+          "baseline": 85103917
+        },
+        "randomize_rotating_preferences_test": {
+          "fast": 10547250,
+          "baseline": 10699042
+        },
+        "conflict_preferences": {
+          "fast": 1671246750,
+          "baseline": 1707435958
+        }
+      }
+    },
+    {
+      "seed": 73,
+      "fixtures": {
+        "component_method_randomize_test": {
+          "baseline": 7971000,
+          "fast": 8027583
+        },
+        "keep_constraints_test": {
+          "baseline": 13973125,
+          "fast": 13654208
+        },
+        "wrapping_keep_constraint_test": {
+          "baseline": 9478959,
+          "fast": 9050500
+        },
+        "soft_constraint_randomize_test": {
+          "baseline": 9393292,
+          "fast": 9205584
+        },
+        "uint64_unique_randomize_test": {
+          "baseline": 40821000,
+          "fast": 38659625
+        },
+        "relation_inlining_test": {
+          "baseline": 9923000,
+          "fast": 10160875
+        },
+        "axilite_constraint_test": {
+          "baseline": 7596292,
+          "fast": 7369333
+        },
+        "signed_remainder_constraint_test": {
+          "baseline": 11133167,
+          "fast": 11493958
+        },
+        "randomize_range_boundary_test": {
+          "baseline": 81373250,
+          "fast": 57613708
+        },
+        "randomize_rotating_preferences_test": {
+          "baseline": 10187625,
+          "fast": 9310834
+        },
+        "conflict_preferences": {
+          "baseline": 1685124250,
+          "fast": 1568594709
+        }
+      }
+    },
+    {
+      "seed": 7,
+      "fixtures": {
+        "component_method_randomize_test": {
+          "fast": 6798958,
+          "baseline": 7167917
+        },
+        "keep_constraints_test": {
+          "fast": 16257667,
+          "baseline": 13146416
+        },
+        "wrapping_keep_constraint_test": {
+          "fast": 9816125,
+          "baseline": 9163125
+        },
+        "soft_constraint_randomize_test": {
+          "fast": 8173292,
+          "baseline": 8347208
+        },
+        "uint64_unique_randomize_test": {
+          "fast": 37157000,
+          "baseline": 37769625
+        },
+        "relation_inlining_test": {
+          "fast": 9286041,
+          "baseline": 9391875
+        },
+        "axilite_constraint_test": {
+          "fast": 7165167,
+          "baseline": 7088083
+        },
+        "signed_remainder_constraint_test": {
+          "fast": 10179458,
+          "baseline": 10268250
+        },
+        "randomize_range_boundary_test": {
+          "fast": 56780708,
+          "baseline": 76350042
+        },
+        "randomize_rotating_preferences_test": {
+          "fast": 9382042,
+          "baseline": 9016709
+        },
+        "conflict_preferences": {
+          "fast": 1608619959,
+          "baseline": 1589228291
+        }
+      }
+    },
+    {
+      "seed": 19,
+      "fixtures": {
+        "component_method_randomize_test": {
+          "baseline": 7858166,
+          "fast": 7475959
+        },
+        "keep_constraints_test": {
+          "baseline": 13117916,
+          "fast": 13546708
+        },
+        "wrapping_keep_constraint_test": {
+          "baseline": 8499833,
+          "fast": 8622625
+        },
+        "soft_constraint_randomize_test": {
+          "baseline": 7905792,
+          "fast": 7710584
+        },
+        "uint64_unique_randomize_test": {
+          "baseline": 41727333,
+          "fast": 38906750
+        },
+        "relation_inlining_test": {
+          "baseline": 8951167,
+          "fast": 8180167
+        },
+        "axilite_constraint_test": {
+          "baseline": 6139250,
+          "fast": 6308833
+        },
+        "signed_remainder_constraint_test": {
+          "baseline": 9636875,
+          "fast": 9581083
+        },
+        "randomize_range_boundary_test": {
+          "baseline": 76908000,
+          "fast": 54605875
+        },
+        "randomize_rotating_preferences_test": {
+          "baseline": 9188500,
+          "fast": 8703875
+        },
+        "conflict_preferences": {
+          "baseline": 1576427292,
+          "fast": 1571990000
+        }
+      }
+    },
+    {
+      "seed": 73,
+      "fixtures": {
+        "component_method_randomize_test": {
+          "fast": 6956500,
+          "baseline": 7346209
+        },
+        "keep_constraints_test": {
+          "fast": 14319041,
+          "baseline": 13955917
+        },
+        "wrapping_keep_constraint_test": {
+          "fast": 9005625,
+          "baseline": 9172334
+        },
+        "soft_constraint_randomize_test": {
+          "fast": 9183791,
+          "baseline": 8795750
+        },
+        "uint64_unique_randomize_test": {
+          "fast": 39204416,
+          "baseline": 41893792
+        },
+        "relation_inlining_test": {
+          "fast": 13691709,
+          "baseline": 13671041
+        },
+        "axilite_constraint_test": {
+          "fast": 14032375,
+          "baseline": 10717542
+        },
+        "signed_remainder_constraint_test": {
+          "fast": 10455459,
+          "baseline": 9778667
+        },
+        "randomize_range_boundary_test": {
+          "fast": 54744875,
+          "baseline": 78028000
+        },
+        "randomize_rotating_preferences_test": {
+          "fast": 9613167,
+          "baseline": 9094375
+        },
+        "conflict_preferences": {
+          "fast": 1612777917,
+          "baseline": 1600120792
+        }
+      }
+    },
+    {
+      "seed": 7,
+      "fixtures": {
+        "component_method_randomize_test": {
+          "baseline": 6863125,
+          "fast": 6443041
+        },
+        "keep_constraints_test": {
+          "baseline": 12937167,
+          "fast": 13510209
+        },
+        "wrapping_keep_constraint_test": {
+          "baseline": 7843958,
+          "fast": 7904875
+        },
+        "soft_constraint_randomize_test": {
+          "baseline": 8192667,
+          "fast": 18916583
+        },
+        "uint64_unique_randomize_test": {
+          "baseline": 68293125,
+          "fast": 62751041
+        },
+        "relation_inlining_test": {
+          "baseline": 33277459,
+          "fast": 36744709
+        },
+        "axilite_constraint_test": {
+          "baseline": 15432042,
+          "fast": 14148209
+        },
+        "signed_remainder_constraint_test": {
+          "baseline": 17560417,
+          "fast": 16678666
+        },
+        "randomize_range_boundary_test": {
+          "baseline": 95176792,
+          "fast": 139440250
+        },
+        "randomize_rotating_preferences_test": {
+          "baseline": 12270917,
+          "fast": 24246833
+        },
+        "conflict_preferences": {
+          "baseline": 1954176042,
+          "fast": 1860510583
+        }
+      }
+    },
+    {
+      "seed": 19,
+      "fixtures": {
+        "component_method_randomize_test": {
+          "fast": 7322833,
+          "baseline": 7312584
+        },
+        "keep_constraints_test": {
+          "fast": 13904250,
+          "baseline": 15047125
+        },
+        "wrapping_keep_constraint_test": {
+          "fast": 9164834,
+          "baseline": 9250084
+        },
+        "soft_constraint_randomize_test": {
+          "fast": 9067833,
+          "baseline": 9405834
+        },
+        "uint64_unique_randomize_test": {
+          "fast": 41638500,
+          "baseline": 41153750
+        },
+        "relation_inlining_test": {
+          "fast": 10003083,
+          "baseline": 9700209
+        },
+        "axilite_constraint_test": {
+          "fast": 8002500,
+          "baseline": 7541292
+        },
+        "signed_remainder_constraint_test": {
+          "fast": 10505166,
+          "baseline": 11081083
+        },
+        "randomize_range_boundary_test": {
+          "fast": 63228583,
+          "baseline": 87612125
+        },
+        "randomize_rotating_preferences_test": {
+          "fast": 11301166,
+          "baseline": 10414417
+        },
+        "conflict_preferences": {
+          "fast": 1719000042,
+          "baseline": 1883660958
+        }
+      }
+    },
+    {
+      "seed": 73,
+      "fixtures": {
+        "component_method_randomize_test": {
+          "baseline": 7121292,
+          "fast": 7659458
+        },
+        "keep_constraints_test": {
+          "baseline": 15125167,
+          "fast": 14815375
+        },
+        "wrapping_keep_constraint_test": {
+          "baseline": 9712625,
+          "fast": 9267750
+        },
+        "soft_constraint_randomize_test": {
+          "baseline": 9575625,
+          "fast": 9416958
+        },
+        "uint64_unique_randomize_test": {
+          "baseline": 42614750,
+          "fast": 43217125
+        },
+        "relation_inlining_test": {
+          "baseline": 10617958,
+          "fast": 11171500
+        },
+        "axilite_constraint_test": {
+          "baseline": 8413875,
+          "fast": 8039209
+        },
+        "signed_remainder_constraint_test": {
+          "baseline": 11991500,
+          "fast": 11531417
+        },
+        "randomize_range_boundary_test": {
+          "baseline": 97117917,
+          "fast": 74919667
+        },
+        "randomize_rotating_preferences_test": {
+          "baseline": 11319334,
+          "fast": 11497250
+        },
+        "conflict_preferences": {
+          "baseline": 1548635000,
+          "fast": 1466114292
+        }
+      }
+    },
+    {
+      "seed": 7,
+      "fixtures": {
+        "component_method_randomize_test": {
+          "fast": 6941209,
+          "baseline": 6573750
+        },
+        "keep_constraints_test": {
+          "fast": 12817417,
+          "baseline": 12967375
+        },
+        "wrapping_keep_constraint_test": {
+          "fast": 7835167,
+          "baseline": 7928875
+        },
+        "soft_constraint_randomize_test": {
+          "fast": 7900875,
+          "baseline": 7827500
+        },
+        "uint64_unique_randomize_test": {
+          "fast": 37358250,
+          "baseline": 37354333
+        },
+        "relation_inlining_test": {
+          "fast": 8988667,
+          "baseline": 8730208
+        },
+        "axilite_constraint_test": {
+          "fast": 6754625,
+          "baseline": 6853708
+        },
+        "signed_remainder_constraint_test": {
+          "fast": 9842416,
+          "baseline": 9442959
+        },
+        "randomize_range_boundary_test": {
+          "fast": 53402750,
+          "baseline": 74974042
+        },
+        "randomize_rotating_preferences_test": {
+          "fast": 8965083,
+          "baseline": 8530708
+        },
+        "conflict_preferences": {
+          "fast": 1484960958,
+          "baseline": 1473708292
+        }
+      }
+    },
+    {
+      "seed": 19,
+      "fixtures": {
+        "component_method_randomize_test": {
+          "baseline": 7119208,
+          "fast": 6476583
+        },
+        "keep_constraints_test": {
+          "baseline": 12458084,
+          "fast": 12668625
+        },
+        "wrapping_keep_constraint_test": {
+          "baseline": 7858541,
+          "fast": 8190583
+        },
+        "soft_constraint_randomize_test": {
+          "baseline": 7965333,
+          "fast": 7738375
+        },
+        "uint64_unique_randomize_test": {
+          "baseline": 36349000,
+          "fast": 36363917
+        },
+        "relation_inlining_test": {
+          "baseline": 8968458,
+          "fast": 9010792
+        },
+        "axilite_constraint_test": {
+          "baseline": 6894209,
+          "fast": 6631083
+        },
+        "signed_remainder_constraint_test": {
+          "baseline": 9488625,
+          "fast": 9780125
+        },
+        "randomize_range_boundary_test": {
+          "baseline": 74803459,
+          "fast": 53281667
+        },
+        "randomize_rotating_preferences_test": {
+          "baseline": 9032792,
+          "fast": 8836625
+        },
+        "conflict_preferences": {
+          "baseline": 1471181167,
+          "fast": 1498279458
+        }
+      }
+    },
+    {
+      "seed": 73,
+      "fixtures": {
+        "component_method_randomize_test": {
+          "fast": 7199750,
+          "baseline": 6697791
+        },
+        "keep_constraints_test": {
+          "fast": 12647667,
+          "baseline": 12704583
+        },
+        "wrapping_keep_constraint_test": {
+          "fast": 8233791,
+          "baseline": 7763042
+        },
+        "soft_constraint_randomize_test": {
+          "fast": 7899625,
+          "baseline": 7847792
+        },
+        "uint64_unique_randomize_test": {
+          "fast": 36799000,
+          "baseline": 36448209
+        },
+        "relation_inlining_test": {
+          "fast": 9124583,
+          "baseline": 9050708
+        },
+        "axilite_constraint_test": {
+          "fast": 7122875,
+          "baseline": 6822667
+        },
+        "signed_remainder_constraint_test": {
+          "fast": 9657000,
+          "baseline": 9666209
+        },
+        "randomize_range_boundary_test": {
+          "fast": 54542750,
+          "baseline": 74707500
+        },
+        "randomize_rotating_preferences_test": {
+          "fast": 9177708,
+          "baseline": 8927875
+        },
+        "conflict_preferences": {
+          "fast": 1480249334,
+          "baseline": 1459909667
+        }
+      }
+    },
+    {
+      "seed": 7,
+      "fixtures": {
+        "component_method_randomize_test": {
+          "baseline": 6972167,
+          "fast": 6414458
+        },
+        "keep_constraints_test": {
+          "baseline": 12535792,
+          "fast": 12529416
+        },
+        "wrapping_keep_constraint_test": {
+          "baseline": 7930083,
+          "fast": 8074375
+        },
+        "soft_constraint_randomize_test": {
+          "baseline": 7737083,
+          "fast": 7808375
+        },
+        "uint64_unique_randomize_test": {
+          "baseline": 36017584,
+          "fast": 36532334
+        },
+        "relation_inlining_test": {
+          "baseline": 9025542,
+          "fast": 8828000
+        },
+        "axilite_constraint_test": {
+          "baseline": 6886125,
+          "fast": 6843000
+        },
+        "signed_remainder_constraint_test": {
+          "baseline": 10341583,
+          "fast": 10414750
+        },
+        "randomize_range_boundary_test": {
+          "baseline": 78768250,
+          "fast": 56327292
+        },
+        "randomize_rotating_preferences_test": {
+          "baseline": 9154542,
+          "fast": 9023000
+        },
+        "conflict_preferences": {
+          "baseline": 6542728709,
+          "fast": 7382913042
+        }
+      }
+    },
+    {
+      "seed": 19,
+      "fixtures": {
+        "component_method_randomize_test": {
+          "fast": 29607375,
+          "baseline": 19613084
+        },
+        "keep_constraints_test": {
+          "fast": 41038625,
+          "baseline": 35843875
+        },
+        "wrapping_keep_constraint_test": {
+          "fast": 17057083,
+          "baseline": 18739875
+        },
+        "soft_constraint_randomize_test": {
+          "fast": 18517167,
+          "baseline": 22287167
+        },
+        "uint64_unique_randomize_test": {
+          "fast": 89363167,
+          "baseline": 124936334
+        },
+        "relation_inlining_test": {
+          "fast": 19896666,
+          "baseline": 12859084
+        },
+        "axilite_constraint_test": {
+          "fast": 14310208,
+          "baseline": 26051125
+        },
+        "signed_remainder_constraint_test": {
+          "fast": 36012500,
+          "baseline": 16500834
+        },
+        "randomize_range_boundary_test": {
+          "fast": 160793833,
+          "baseline": 159793125
+        },
+        "randomize_rotating_preferences_test": {
+          "fast": 19619625,
+          "baseline": 39410625
+        },
+        "conflict_preferences": {
+          "fast": 2124461750,
+          "baseline": 1836357916
+        }
+      }
+    },
+    {
+      "seed": 73,
+      "fixtures": {
+        "component_method_randomize_test": {
+          "baseline": 14361500,
+          "fast": 9948167
+        },
+        "keep_constraints_test": {
+          "baseline": 23424292,
+          "fast": 28975833
+        },
+        "wrapping_keep_constraint_test": {
+          "baseline": 13334625,
+          "fast": 18612416
+        },
+        "soft_constraint_randomize_test": {
+          "baseline": 18109750,
+          "fast": 16468583
+        },
+        "uint64_unique_randomize_test": {
+          "baseline": 57052209,
+          "fast": 74779583
+        },
+        "relation_inlining_test": {
+          "baseline": 16607667,
+          "fast": 16285875
+        },
+        "axilite_constraint_test": {
+          "baseline": 9801417,
+          "fast": 14448791
+        },
+        "signed_remainder_constraint_test": {
+          "baseline": 14048583,
+          "fast": 14664791
+        },
+        "randomize_range_boundary_test": {
+          "baseline": 117983167,
+          "fast": 84771750
+        },
+        "randomize_rotating_preferences_test": {
+          "baseline": 12895292,
+          "fast": 20898292
+        },
+        "conflict_preferences": {
+          "baseline": 2063618875,
+          "fast": 1700725500
+        }
+      }
+    }
+  ]
+}
