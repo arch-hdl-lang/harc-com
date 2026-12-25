@@ -198,5 +198,45 @@
   "indexed_write_guard_array": {
     "width": 8,
     "hex": "25"
+  },
+  "range_wide_hi": {
+    "width": 128,
+    "hex": "80000000000000000000000000000005"
+  },
+  "range_wide_lo": {
+    "width": 128,
+    "hex": "40000000000000000000000000000002"
+  },
+  "range_signed": {
+    "width": 65,
+    "hex": "1ffffffffffffffff"
+  },
+  "range_extended": {
+    "width": 128,
+    "hex": "fffffffffffffffffffffffffffffffe"
+  },
+  "range_ascending_hi": {
+    "width": 8,
+    "hex": "11"
+  },
+  "range_ascending_lo": {
+    "width": 8,
+    "hex": "44"
+  },
+  "range_negative_hi": {
+    "width": 8,
+    "hex": "55"
+  },
+  "range_negative_lo": {
+    "width": 8,
+    "hex": "88"
+  },
+  "range_ascending_write": {
+    "width": 32,
+    "hex": "aa2233bb"
+  },
+  "range_negative_write": {
+    "width": 32,
+    "hex": "cc6677dd"
   }
 }

@@ -38,17 +38,23 @@ host state, constraints, and other schemas are rejected.
 Calls remain outside the source adapter. Direct whole scalar DUT ports of
 1–128 bits support reads, writes, predicates and hexadecimal diagnostics. The elaborated
 interface catalog supplies width, signedness and direction; missing/unresolved
-metadata and writes to outputs fail explicitly. Packed lane selections and zero-based unpacked element accesses support
-constant and dynamic indices. Packed storage is limited to 128 bits, and each
-indexed packed lane or unpacked element is limited to 64 bits. Unnamed packed
-selections are unsigned. Elements of a named signed type and unpacked elements
-retain their declared signedness.
-Nonzero-based unpacked ranges, ascending/nonzero-based packed ranges, probes
-and aggregate member paths are explicitly rejected. Ordinary local reads stay
+metadata and writes to outputs fail explicitly. Packed lane selections and
+unpacked element accesses support constant and dynamic indices. Packed storage
+and individual unpacked elements are limited to 128 bits. Indexed packed lanes
+are limited to 64 bits. Unnamed packed selections are unsigned. Elements of a
+named signed type and unpacked elements retain their declared signedness.
+Declared packed and unpacked index ranges may ascend or descend and may have
+nonzero or negative bounds. Endpoints must resolve to signed 64-bit constants;
+range lengths must fit 32 bits and agree with the interface shape. Packed indices
+are translated relative to the right bound; unpacked indices are translated
+relative to the numeric minimum for the Verilator storage layout. Only one
+unpacked dimension and direct selection of the outer packed dimension are supported.
+Probes and aggregate member paths remain explicitly rejected. Ordinary local reads stay
 sampled across waits; later DUT changes do not change the saved local.
 Indices are evaluated at their resolved source width before any host narrowing.
-Negative or out-of-range indices read zero and ignore writes, including in log
-and failure messages. This is HARC's deterministic two-state policy, not a claim
+Indices outside the declared range read zero and ignore writes, including in log
+and failure messages. Negative signed indices are valid inside negative ranges.
+Unsigned indices retain their unsigned value and cannot alias negative bounds. This is HARC's deterministic two-state policy, not a claim
 of native four-state/OOB simulator parity. The oracle uses explicit guards for
 these cases because tested simulators differed. Wide `:x`/`:X` diagnostics keep
 all declared bits; non-hexadecimal formatting above 64 bits is rejected.
@@ -65,6 +71,20 @@ fit rules to SV preparation; direct sized literals in predicates retain their
 source width. Other frontend checks remain in force, including legacy
 mixed-sign operand restrictions. `harc check` still uses the existing rules; it
 does not certify SV-mode support.
+
+The range/wide-element regression is `tests/fixtures/sv_integer_ranges_test.harc`:
+
+```sh
+harc sim --integer-semantics sv --sv tests/dut/sv_integer_ranges.sv \
+  --top SvIntegerRanges tests/fixtures/sv_integer_ranges_test.harc \
+  --outdir /tmp/harc-sv-ranges
+```
+
+Range translation is confined to SV mode; legacy index emission and the DPI
+wrapper's 64-bit unpacked-element limit remain unchanged. SV mode continues to
+reject cosimulation. Declarations formerly rejected by SV preparation now execute
+using their declared indices; callers must supply source indices, not zero-based
+storage offsets. Existing supported zero-based accesses retain their behavior.
 
 The indexed/wide regression is `tests/fixtures/sv_integer_indexed_test.harc`:
 

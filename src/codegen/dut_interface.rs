@@ -9,6 +9,7 @@ pub struct CosimPort {
     pub packed_lane_width: Option<u32>,
     pub unpacked_elems: Option<u32>,
     pub index_is_zero_based: bool,
+    pub index_range: Option<(i64, i64)>,
     pub packed_lane_signed: bool,
 }
 
@@ -625,6 +626,7 @@ pub fn dut_interface_catalog_with_parameter_overrides(
                     packed_lane_width,
                     port.unpacked_elems,
                 ).with_zero_based_index(port.index_is_zero_based)
+                    .with_sv_index_range(port.index_range)
                     .with_sv_packed_lane_type(packed_lane_width.map(|w| if port.packed_lane_signed {
                         crate::ir::IrType::SInt(Some(w))
                     } else { crate::ir::IrType::UInt(Some(w)) })),
@@ -741,6 +743,11 @@ fn merge_dut_interface_port(
         (Some(elements), _) | (_, Some(elements)) => Some(elements),
         (None, None) => None,
     };
+    let index_range = match (lhs.sv_index_range(), rhs.sv_index_range()) {
+        (Some(a), Some(b)) if a != b => return conflict(),
+        (_, Some(r)) | (Some(r), _) => Some(r),
+        _ => None,
+    };
     let sv_lane_type = match (lhs.sv_packed_lane_type(), rhs.sv_packed_lane_type()) {
         (Some(a),Some(b)) if a != b => return conflict(),
         (_,Some(t)) | (Some(t),_) => Some(t.clone()),
@@ -766,7 +773,7 @@ fn merge_dut_interface_port(
     Ok(match packed_lane_type {
         Some(lane_type) => merged.with_packed_lane_type(lane_type),
         None => merged,
-    }.with_zero_based_index(lhs.index_is_zero_based() && rhs.index_is_zero_based()).with_sv_packed_lane_type(sv_lane_type))
+    }.with_zero_based_index(lhs.index_is_zero_based() && rhs.index_is_zero_based()).with_sv_packed_lane_type(sv_lane_type).with_sv_index_range(index_range))
 }
 
 fn collect_port_catalog_from_src(
@@ -1122,15 +1129,16 @@ fn resolve_arch_port_type<'a>(
 /// port table (name, direction, total packed width). The scanner accepts ANSI
 /// headers on one or multiple lines and foldable widths. Returns `None` when
 /// the top module isn't found in any source. Ports whose width can't be
-/// folded, or with unpacked (post-name) dimensions, are skipped — a TB
-/// referencing a skipped port fails C++ compilation with a missing-member error.
+/// folded are skipped. This DPI-facing wrapper retains its existing limit of
+/// 64-bit unpacked elements; the typed interface catalog also supports elements
+/// through 128 bits for direct SV-mode code generation.
 pub fn cosim_ports_from_sv(sv_sources: &[std::path::PathBuf], top: &str) -> Option<Vec<CosimPort>> {
     cosim_ports_from_sv_with_parameter_overrides(
         sv_sources,
         top,
         &std::collections::HashMap::new(),
         &std::collections::HashSet::new(),
-    )
+    ).map(|ports| ports.into_iter().filter(|p| p.unpacked_elems.is_none() || p.width_bits <= 64).collect())
 }
 
 fn cosim_ports_from_sv_with_parameter_overrides(
@@ -1534,6 +1542,7 @@ fn scan_sv_module_ports_with_package_symbols(
             let mut dims_product: u64 = 1;
             let mut packed_dims = Vec::new();
             let mut packed_zero_based = true;
+            let mut packed_range = None;
             let mut cur = rest;
             let mut foldable = true;
             while cur.starts_with('[') {
@@ -1542,6 +1551,9 @@ fn scan_sv_module_ports_with_package_symbols(
                     break;
                 };
                 if packed_dims.is_empty() {
+                    packed_range = cur[1..close].split_once(':').and_then(|(left, right)| {
+                        Some((eval_sv_const_expr(left.trim(), &params)?, eval_sv_const_expr(right.trim(), &params)?))
+                    });
                     packed_zero_based = cur[1..close].split_once(':').is_some_and(|(left,right)| {
                         eval_sv_const_expr(right.trim(), &params) == Some(0)
                             && eval_sv_const_expr(left.trim(), &params).is_some_and(|v| v >= 0)
@@ -1579,14 +1591,21 @@ fn scan_sv_module_ports_with_package_symbols(
                 let after_name = nd[name.len()..].trim_start();
                 let mut unpacked_elems = None;
                 let mut index_is_zero_based = packed_zero_based;
+                let mut index_range = packed_range;
                 if after_name.starts_with('[') {
                     // Single unpacked dimension, `[N]` or `[a:b]`
-                    // (either order), elements <= 64 bits.
+                    // (either order), elements <= 128 bits.
                     let Some(close) = after_name.find(']') else {
                         skipped.push(format!("unterminated unpacked dim: `{t}`"));
                         continue;
                     };
                     let dim = &after_name[1..close];
+                    index_range = match dim.split_once(':') {
+                        Some((left, right)) => eval_sv_const_expr(left.trim(), &params)
+                            .zip(eval_sv_const_expr(right.trim(), &params)),
+                        None => eval_sv_const_expr(dim.trim(), &params)
+                            .and_then(|n| n.checked_sub(1)).map(|last| (0, last)),
+                    };
                     index_is_zero_based = match dim.split_once(':') {
                         Some((left,right)) => match (eval_sv_const_expr(left.trim(), &params), eval_sv_const_expr(right.trim(), &params)) {
                             (Some(a),Some(b)) => a.min(b) == 0,
@@ -1604,11 +1623,11 @@ fn scan_sv_module_ports_with_package_symbols(
                         continue;
                     };
                     if elems == 0
-                        || width > 64
+                        || width > 128
                         || after_name[close + 1..].trim_start().starts_with('[')
                     {
                         skipped.push(format!(
-                            "unsupported unpacked-array shape (multi-dim or >64-bit \
+                            "unsupported unpacked-array shape (multi-dim or >128-bit \
                              elements): `{t}`"
                         ));
                         continue;
@@ -1634,6 +1653,7 @@ fn scan_sv_module_ports_with_package_symbols(
                     }),
                     unpacked_elems,
                     index_is_zero_based,
+                    index_range,
                     packed_lane_signed: named_type_signed && packed_dims.len() == 1,
                 });
             }
@@ -2037,12 +2057,7 @@ fn sv_const_range_width(
     let b = eval_sv_const_expr(b_s.trim(), params)?;
     // Order-agnostic: `[7:0]` and `[0:7]` are both 8 wide (ascending
     // ranges are the common style for unpacked dims).
-    Some(
-        (a - b)
-            .unsigned_abs()
-            .saturating_add(1)
-            .min(u32::MAX as u64) as u32,
-    )
+    u32::try_from((i128::from(a) - i128::from(b)).abs() + 1).ok()
 }
 
 /// Small recursive-descent evaluator for SV constant expressions in
@@ -2440,5 +2455,77 @@ pub(crate) fn eval_const_i64(
             }
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod sv_range_tests {
+    use super::*;
+
+    #[test]
+    fn scanner_preserves_ranges_and_wide_elements() {
+        let src = "module R (
+input logic [127:0] a [5:2],
+input logic signed [64:0] b [-2:1],
+input logic [4:7][7:0] c,
+input logic [-1:-4][7:0] d
+);
+endmodule";
+        let ports = scan_sv_module_ports(src, "R").unwrap();
+        assert_eq!(ports.len(), 4);
+        for (p, range) in ports.iter().zip([(5, 2), (-2, 1), (4, 7), (-1, -4)]) {
+            assert_eq!(p.index_range, Some(range));
+        }
+        assert_eq!(ports[0].width_bits, 128);
+        assert_eq!(ports[1].width_bits, 65);
+        assert!(ports[1].is_signed);
+        let params =
+            std::collections::HashMap::from([("HI".into(), i64::MAX), ("LO".into(), i64::MIN)]);
+        assert_eq!(sv_const_range_width("HI:LO", &params), None);
+        assert_eq!(sv_const_range_width("HI:HI-1", &params), Some(2));
+    }
+
+    #[test]
+    fn catalog_rejects_inconsistent_range_length() {
+        use crate::ir::passes::dut_access::{DutInterfaceCatalog, DutInterfacePort};
+        use crate::ir::PortDirection;
+        let p = DutInterfacePort::new("a", PortDirection::In, 128, None, Some(4))
+            .with_sv_index_range(Some((3, 7)));
+        assert!(DutInterfaceCatalog::new("R", vec![p])
+            .unwrap_err()
+            .to_string()
+            .contains("indexed shape"));
+    }
+    #[test]
+    fn conflicting_range_metadata_is_not_merged() {
+        use crate::ir::passes::dut_access::DutInterfacePort;
+        use crate::ir::PortDirection;
+        let a = DutInterfacePort::new("a", PortDirection::In, 128, None, Some(4))
+            .with_sv_index_range(Some((5, 2)));
+        let b = a.clone().with_sv_index_range(Some((2, 5)));
+        assert!(merge_dut_interface_port(&a, &b).is_err());
+        assert_eq!(
+            merge_dut_interface_port(&a, &a).unwrap().sv_index_range(),
+            Some((5, 2))
+        );
+    }
+
+    #[test]
+    fn wide_unpacked_catalog_does_not_expand_dpi_support() {
+        let dir =
+            std::env::temp_dir().join(format!("harc-wide-dpi-catalog-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ports.sv");
+        std::fs::write(&path, "module R (\ninput logic [127:0] wide [5:2],\ninput logic [63:0] narrow [0:3]\n);\nendmodule").unwrap();
+        let sources = vec![path];
+        let dpi = cosim_ports_from_sv(&sources, "R").unwrap();
+        assert_eq!(dpi.len(), 1);
+        assert_eq!(dpi[0].name, "narrow");
+        let catalog = dut_interface_catalog(&sources, &[], "R", &Default::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(catalog.port("wide").unwrap().resolved_width(), Some(128));
+        assert_eq!(catalog.port("wide").unwrap().sv_index_range(), Some((5, 2)));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

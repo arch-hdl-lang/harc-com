@@ -22,8 +22,8 @@ fn annotate_port(port: &mut ir::PortRef, opts: &EmitOpts, write: bool) -> Result
     let entry = interface
         .port(&port.port_path[0])
         .ok_or_else(|| unsupported("DUT port is absent from the interface catalog"))?;
-    if port.lane.is_some() && !entry.index_is_zero_based() {
-        return Err(unsupported("SV indexed ports currently require zero-based unpacked ranges or descending packed ranges ending at zero"));
+    if port.lane.is_some() && !entry.index_is_zero_based() && entry.sv_index_range().is_none() {
+        return Err(unsupported("SV indexed port requires resolved range bounds"));
     }
     let (width, ty) = if port.lane.is_some() {
         if let Some(width) = entry.packed_lane_width() {

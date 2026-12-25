@@ -17,7 +17,7 @@ Icarus also requires `vvp`; Verilator requires its normal C++ build toolchain.
 The runner prints the simulator version and builds in a temporary directory.
 It rejects mismatched, missing, duplicate, extra, or unknown-valued results.
 
-The 50 cases cover the issue's three examples, narrow destinations, concatenation
+The 60 cases cover the issue's three examples, narrow destinations, concatenation
 boundaries, signed logical and arithmetic right shifts, unsigned arithmetic
 right shift, a negative signed shift count (interpreted unsigned), arithmetic,
 comparison and conditional contexts, a wide count, and 64/65/128/129-bit width
@@ -47,3 +47,9 @@ Verilator and the HARC runtime fixture give the specified unsigned result.
 IEEE 1800 section 7.4.1 makes unnamed packed elements unsigned and preserves
 signedness for elements of a named signed type. See the
 [IEEE 1800-2012 text, section 7.4.1](https://ece.uah.edu/~gaede/cpe526/2012%20System%20Verilog%20Language%20Reference%20Manual.pdf).
+
+Ten range cases pair with `../sv_integer_ranges_test.harc`: native legal SV
+selections exercise 65/128-bit unpacked elements, signed widening, positive and
+negative bounds, and ascending/descending packed reads and writes. The HARC
+integration test additionally reverses unpacked declaration directions, checks
+invalid full-width indices and exercises failure-message interpolation.
