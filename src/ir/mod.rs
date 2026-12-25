@@ -7,6 +7,7 @@
 //! rejected at lowering time with a precise diagnostic — the IR never
 //! silently mis-lowers or redirects users to the retired v1 backend.
 
+pub mod component_ref_binding;
 pub mod display;
 pub mod integer_semantics;
 pub mod integer_source;
@@ -2573,6 +2574,7 @@ pub(crate) fn sequence_element_compatible(expected: &IrType, actual: &IrType) ->
 /// Block/statement coordinates refer to the freshly lowered function only.
 #[derive(Debug, Clone)]
 pub struct AssignmentSource {
+    pub ports: std::collections::BTreeMap<String, PortRef>,
     pub block: BlockId,
     pub statement: usize,
     pub destination: LocalId,
@@ -2595,6 +2597,7 @@ pub struct ResolvedAssignment {
 /// None identifies a branch terminator; Some identifies an immediate check.
 #[derive(Debug, Clone)]
 pub struct ConditionSource {
+    pub ports: std::collections::BTreeMap<String, PortRef>,
     pub block: BlockId,
     pub statement: Option<usize>,
     pub expression: crate::ast::Expr,
@@ -2615,6 +2618,10 @@ pub struct TbFunction {
     pub assignment_sources: Vec<AssignmentSource>,
     pub sv_conditions: Option<Vec<ResolvedCondition>>,
     pub condition_sources: Vec<ConditionSource>,
+    pub write_sources: Vec<ConditionSource>,
+    /// Locals introduced solely to sample a port while lowering an expression.
+    pub port_snapshots: std::collections::BTreeSet<LocalId>,
+    pub sv_writes: Option<Vec<ResolvedCondition>>,
     pub id: FunctionId,
     pub name: String,
     pub kind: FunctionKind,

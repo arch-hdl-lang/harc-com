@@ -65,7 +65,7 @@ fn real_lowering_exposes_typed_assignments_without_mutation() {
         "{text}"
     );
     let mut helper_rows = 0;
-    let mut rejected_returns = 0;
+    let mut converted_returns = 0;
     let mut inferred_returns = 0;
     for row in &report.assignments {
         let function = &program.functions[row.function.index()];
@@ -86,18 +86,22 @@ fn real_lowering_exposes_typed_assignments_without_mutation() {
             );
         }
         if function.name.contains("converted") && function.ret == Some(row.destination) {
-            rejected_returns += 1;
-            assert!(
-                row.result.is_err(),
-                "must not guess missing source provenance"
-            );
+            converted_returns += 1;
+            let expression = row
+                .result
+                .as_ref()
+                .expect("explicit conversion must resolve from source");
+            assert_eq!(expression.ty.width, 64);
+            let typed = expression.to_string();
+            assert!(typed.contains("Truncate:u8"), "{typed}");
+            assert!(typed.contains("ZeroExtend:u64"), "{typed}");
         }
     }
     assert_eq!(
         helper_rows, 2,
         "must inspect both declared return expressions: {text}"
     );
-    assert_eq!(rejected_returns, 1);
+    assert_eq!(converted_returns, 1);
     assert_eq!(inferred_returns, 1);
 }
 

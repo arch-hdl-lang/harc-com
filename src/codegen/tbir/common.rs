@@ -1100,6 +1100,8 @@ fn plan_shared_types(prog: &TbProgram) -> Result<Vec<CommonSharedTypePlan>, Emit
             }
             CommonSharedTypeKind::Component(component) => {
                 for field in &prog.components[component.index()].fields {
+                    // Reference fields need only a forward declaration.
+                    if field.is_ref { continue; }
                     match &field.kind {
                         ir::ComponentFieldKind::Scalar { ty, .. } => {
                             push_ir_type_dependency(
@@ -3917,6 +3919,9 @@ fn validate_test_function(
         sv_assignments: _,
         condition_sources: _,
         sv_conditions: _,
+        write_sources: _,
+        port_snapshots: _,
+        sv_writes: _,
         assignment_sources: _, // Read-only source sizing metadata; no runtime effect.
     } = function;
     let expected_kind = FunctionKind::TestBody {
@@ -5622,6 +5627,7 @@ fn render_common_interface_template(plan: &CommonCppPlan) -> Result<String, Emit
         super::runtime::component_ref_helper(&mut out);
     }
     writeln!(out, "// === iface-begin ===").ok();
+    super::emit_component_ref_declarations(&mut out, prog);
     if !plan.extern_declarations.is_empty() {
         writeln!(
             out,
@@ -6749,6 +6755,7 @@ fn add_component_registration_access_sites(
         }
     }
     for field in &schema.fields {
+        if field.is_ref { continue; }
         let ir::ComponentFieldKind::Sub {
             component: child, ..
         } = &field.kind

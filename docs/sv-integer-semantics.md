@@ -20,21 +20,41 @@ The input program is not mutated. Generated C++ identifies `sv-scalar-v1`; the
 mode participates in the CLI native build fingerprint to prevent cross-mode
 binary reuse.
 
-This stage supports 1–64-bit scalar local assignments, ordinary arithmetic except
+This stage supports 1–128-bit scalar local assignments, ordinary arithmetic except
 `/` and `%`, bitwise/logical/comparison/conditional expressions, immediate
 `assert`/`assume`,
-`if`/`elsif`/`else`, `while`, `break`/`continue`, logging of local values, and fixed
+`if`/`elsif`/`else`, `while`, `break`/`continue`, logging of local/scalar DUT values, and fixed
 cycle waits. Conditions resolve without an assignment context, then test the
 entire result for nonzero. Failure messages support literal text and local-value
-interpolation; diagnostic expressions must first be computed in a local. `>>`
+interpolation (including direct scalar DUT ports); diagnostic expressions must
+first be computed in a local. `>>`
 is logical in SV mode even for signed values. Arithmetic-right-shift `>>>` syntax is not implemented yet.
 Fixed waits retain their existing lowered literal scheduling behavior; they are
 not an additional source-expression sizing context.
 
 Unresolved assignments or conditions, wider values, division/remainder,
-`for`/`repeat` synthetic counters, `wait until`, concurrent assertions, DUT accesses,
+`for`/`repeat` synthetic counters, `wait until`, concurrent assertions,
 host state, constraints, and other schemas are rejected.
-Calls and explicit source width methods/casts remain outside the source adapter.
+Calls remain outside the source adapter. Direct whole scalar DUT ports of
+1–128 bits support reads, writes, predicates and hexadecimal diagnostics. The elaborated
+interface catalog supplies width, signedness and direction; missing/unresolved
+metadata and writes to outputs fail explicitly. Packed lane selections and zero-based unpacked element accesses support
+constant and dynamic indices. Packed storage is limited to 128 bits, and each
+indexed packed lane or unpacked element is limited to 64 bits. Unnamed packed
+selections are unsigned. Elements of a named signed type and unpacked elements
+retain their declared signedness.
+Nonzero-based unpacked ranges, ascending/nonzero-based packed ranges, probes
+and aggregate member paths are explicitly rejected. Ordinary local reads stay
+sampled across waits; later DUT changes do not change the saved local.
+Indices are evaluated at their resolved source width before any host narrowing.
+Negative or out-of-range indices read zero and ignore writes, including in log
+and failure messages. This is HARC's deterministic two-state policy, not a claim
+of native four-state/OOB simulator parity. The oracle uses explicit guards for
+these cases because tested simulators differed. Wide `:x`/`:X` diagnostics keep
+all declared bits; non-hexadecimal formatting above 64 bits is rejected.
+Values/literals above 128 bits, including wider packed storage even when selecting
+a narrow lane, remain unsupported.
+
 Only monolithic TB-IR emission is enabled; native/v1, split/common layouts,
 multithreaded emission, cosimulation, and `--check-backends` are rejected. The mode
 never falls back silently to legacy expression emission. SV simulation defers
@@ -46,8 +66,24 @@ source width. Other frontend checks remain in force, including legacy
 mixed-sign operand restrictions. `harc check` still uses the existing rules; it
 does not certify SV-mode support.
 
+The indexed/wide regression is `tests/fixtures/sv_integer_indexed_test.harc`:
+
+```sh
+harc sim --integer-semantics sv --sv tests/dut/sv_integer_indexed.sv \
+  --top SvIntegerIndexed tests/fixtures/sv_integer_indexed_test.harc \
+  --outdir /tmp/harc-sv-indexed
+```
+
+The DUT/conversion regression is `tests/fixtures/sv_integer_ports_test.harc`:
+
+```sh
+harc sim --integer-semantics sv --sv tests/dut/sv_integer_ports.sv \
+  --top SvIntegerPorts tests/fixtures/sv_integer_ports_test.harc \
+  --outdir /tmp/harc-sv-ports
+```
+
 The control-flow regression is `tests/fixtures/sv_integer_control_test.harc`; run
-it with the same command above, substituting that fixture path. Runtime tests
+it with `--sv tests/dut/top_counter.sv --top Top` and that fixture path. Runtime tests
 exercise both passing checks and a deliberately failing assertion, including
 failure status propagation.
 
@@ -79,11 +115,11 @@ statements, local types, or block layout must discard it before running the
 preview. The CLI runs the preview directly after lowering and verification.
 
 Each local assignment is reported as resolved or `UNRESOLVED`; command success
-means inspection completed, not full conformance. Calls, fields/ports, width
-methods/casts, wrapping operators, and non-local destinations remain unsupported
-by the source adapter. Literal values above 64 bits are retained in the source
-metadata but explicitly unresolved until typed wide literal values are supported;
-a wider declared literal width is supported when the value fits. Unsized literals
+means inspection completed, not full conformance. General calls, wrapping
+operators, and non-local destinations remain outside this local inspection pass.
+Port expressions require the resolved interface metadata supplied by SV-mode
+code generation. Explicit width methods/casts and sized literal values through
+128 bits are supported by the source adapter. Unsized literals
 are resolved only in the common 32-bit subset: positive decimal values through
 `2147483647`, and based literals whose value and digit count fit 32 bits. Larger
 unsized values or longer based spellings require explicit size. Local probes on
@@ -181,13 +217,25 @@ operator, not part of the literal. No X/Z or unbased unsized literal syntax is
 introduced by this stage. Literal overflow handling must preserve the value
 needed to resolve its width instead of silently narrowing to a host integer.
 
-`.trunc<N>()`, `.zext<N>()`, and `.sext<N>()` explicitly evaluate their input
+`.trunc<N>()`, `.zext<N>()`, `.sext<N>()`, and `.resize<N>()` explicitly evaluate their input
 without an outer destination context and produce a fixed-width result. An
 outer expression may then extend that result, but cannot undo bits already
-discarded. Their existing input-domain restrictions remain in force. Current
-lowering materializes width conversions for `as`; its exact mapping to an SV
-typed cast remains a separate migration decision, not an implicit consequence
-of this contract.
+discarded. Width arguments currently must be positive integer literals.
+`.trunc` requires a strictly smaller width and returns unsigned; `.zext` widens
+or preserves width and returns unsigned; `.sext` widens or preserves width and
+interprets the source sign bit, returning signed. `.resize` permits either
+direction and preserves source signedness. Direction checks use the resolved
+SV source type, not legacy inferred carry widths. Thus a conversion-heavy suite
+may now expose wrong-direction operations, especially with unsized literals.
+
+`as uint<N>` / `as sint<N>` / `as bits<N>` retain a HARC explicit-boundary rule:
+evaluate the source without destination context, resize with its signedness,
+then reinterpret at the requested type. This is a deliberate compatibility
+exception, **not SV typed-cast equivalence**. For `one:uint<8> = 1`,
+`(one << 40) as uint<64>` yields zero, whereas SV `u64_t'(one << 40)` supplies
+64-bit context and preserves bit 40. The oracle records both outcomes. Do not
+mechanically translate HARC `as` into an SV typed cast or remove existing width
+conversions during regression migration.
 
 Wrapping `+%`, `-%`, and `*%` preserve their documented HARC width rules,
 including minimum-significant-width literal treatment. They are intentional

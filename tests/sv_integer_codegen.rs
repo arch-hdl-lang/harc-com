@@ -50,11 +50,11 @@ fn unsupported_paths_fail_instead_of_falling_back() {
                 "wait 1 cycle",
                 "assert one == 1 else fail(\"bad=${one + 1}\")\n        wait 1 cycle",
             ),
-            "assertion diagnostics support local values only",
+            "assertion diagnostics support local or scalar DUT values only",
         ),
         (
-            SOURCE.replace("uint<64> = one << 40", "uint<65> = one << 40"),
-            "widths 1..=64",
+            SOURCE.replace("uint<64> = one << 40", "uint<129> = one << 40"),
+            "widths 1..=128",
         ),
     ] {
         let (program, file) = input(&source);

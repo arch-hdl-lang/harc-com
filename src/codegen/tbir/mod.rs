@@ -61,6 +61,7 @@ pub(in crate::codegen::tbir) fn emit_component_covergroup_registrations(
 ) -> Result<(), EmitError> {
     let schema = &prog.components[component.index()];
     for field in &schema.fields {
+        if field.is_ref { continue; }
         match &field.kind {
             ir::ComponentFieldKind::Covgroup { covgroup } => {
                 let cov = &prog.covgroups[covgroup.index()];
@@ -171,6 +172,7 @@ pub(super) fn emit_component_dut_bindings(
     })?;
     let pad = INDENT.repeat(depth);
     for field in &schema.fields {
+        if field.is_ref { continue; }
         match &field.kind {
             ir::ComponentFieldKind::Dut {
                 dut_type: field_type,
@@ -375,11 +377,22 @@ pub fn emit(prog: &TbProgram, file: &SourceFile, opts: &EmitOpts) -> Result<Stri
         if opts.mt || opts.cosim.is_some() {
             return Err(EmitError("SV integer semantics currently requires monolithic single-thread emission without cosim".into()));
         }
-        let prepared = sv_prepare::prepare(prog)?;
         let mut inner_opts = opts.clone();
+        if let Some(interface) = &opts.dut_interface {
+            let ports = interface.ports().iter().cloned().map(|port| {
+                if let Some(width) = port.packed_lane_width() {
+                    let ty = port.sv_packed_lane_type().or_else(|| port.packed_lane_type()).cloned()
+                        .unwrap_or(ir::IrType::UInt(Some(width)));
+                    port.with_packed_lane_type(ty)
+                } else { port }
+            }).collect();
+            inner_opts.dut_interface = Some(ir::passes::dut_access::DutInterfaceCatalog::new(interface.dut_type(), ports)
+                .map_err(|e| EmitError(e.to_string()))?);
+        }
+        let prepared = sv_prepare::prepare(prog, &inner_opts)?;
         inner_opts.sv_integer_semantics = false;
         let cpp = emit(&prepared, file, &inner_opts)?;
-        return Ok(format!("// HARC integer semantics: sv-scalar-v1 (experimental)\n{cpp}"));
+        return Ok(format!("// HARC integer semantics: sv-scalar-v1 (experimental)\n#include <iterator>\n{cpp}"));
     }
     if prog.requires_sv_preparation {
         return Err(EmitError("SV-lowered IR requires SV integer semantics preparation".into()));
@@ -627,6 +640,7 @@ fn emit_selected_tests(
     // defined first. Source order usually puts subs before the env, but
     // a user may declare the env first — so emit in dependency order
     // (DFS over `Sub` fields), mirroring v1's `topo_sort_component_indices`.
+    emit_component_ref_declarations(&mut out, prog);
     for ci in component_emit_order(prog) {
         runtime::component_struct(
             &mut out,
@@ -2290,6 +2304,31 @@ fn record_emit_order(records: &[ir::RecordSchema]) -> Vec<usize> {
     order
 }
 
+/// Pointer fields need declarations of their targets, even when the target
+/// owns the referring component. By-value fields still require full definitions.
+fn emit_component_ref_declarations(out: &mut String, prog: &TbProgram) {
+    let mut targets = std::collections::BTreeSet::new();
+    for component in &prog.components {
+        for field in &component.fields {
+            if !field.is_ref {
+                continue;
+            }
+            match &field.kind {
+                ir::ComponentFieldKind::Sub { component, .. } => {
+                    targets.insert(prog.components[component.index()].name.as_str());
+                }
+                ir::ComponentFieldKind::ScoreboardSub { scoreboard } => {
+                    targets.insert(prog.scoreboards[scoreboard.index()].name.as_str());
+                }
+                _ => unreachable!("validated component reference"),
+            }
+        }
+    }
+    for target in targets {
+        writeln!(out, "struct {target};").ok();
+    }
+}
+
 fn component_emit_order(prog: &TbProgram) -> Vec<usize> {
     let n = prog.components.len();
     let mut order = Vec::with_capacity(n);
@@ -2300,6 +2339,7 @@ fn component_emit_order(prog: &TbProgram) -> Vec<usize> {
         }
         visited[i] = true;
         for f in &prog.components[i].fields {
+            if f.is_ref { continue; }
             if let ir::ComponentFieldKind::Sub { component, .. } = &f.kind {
                 visit(component.index(), prog, visited, order);
             }
@@ -2588,6 +2628,7 @@ fn emit_component_runtime_reset(
         }
     }
     for field in &comp.fields {
+        if field.is_ref { continue; }
         match &field.kind {
             ir::ComponentFieldKind::Event { .. } => {
                 writeln!(out, "{pad}{inst_path}.{}.clear();", field.name).ok();

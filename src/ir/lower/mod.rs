@@ -93,6 +93,8 @@ pub enum LowerError {
     /// backend (v1 either rejects it too or silently mis-evaluates
     /// it), never a TB-IR subset gap, so no `--codegen v1` suggestion.
     Invalid(String),
+    /// A reachable access to an explicit component handle before binding.
+    UnboundComponentRef(String),
 }
 
 /// What `--codegen v1` does with a construct TB-IR does not implement.
@@ -168,7 +170,7 @@ impl std::fmt::Display for LowerError {
                 }
                 write!(f, "; {}", v1.clause())
             }
-            LowerError::Invalid(msg) => write!(f, "{msg}"),
+            LowerError::Invalid(msg) | LowerError::UnboundComponentRef(msg) => write!(f, "{msg}"),
         }
     }
 }
@@ -3925,6 +3927,7 @@ fn lower_program_impl(
         prog.components.push(schema);
     }
     components::validate_mode_metadata(&prog.components)?;
+    components::validate_owned_component_cycles(&prog.components)?;
     // Pass 1b: resolve `connect` edges (env + agent components — both carry
     // a `connect` block wiring their sub-components), now that every
     // component schema (fields + methods) exists. An agent's
@@ -4232,6 +4235,9 @@ fn lower_program_impl(
                         condition_sources: Vec::new(),
                         sv_assignments: None,
                         sv_conditions: None,
+                        write_sources: Vec::new(),
+                        port_snapshots: std::collections::BTreeSet::new(),
+                        sv_writes: None,
                         id: function,
                         name: format!("tb_method_{}_{}", id.0, method.name.name),
                         kind: FunctionKind::TestbenchMethod {
@@ -4392,6 +4398,8 @@ fn lower_program_impl(
         &side_tables.synchronous_callbacks,
         &diagnostics,
     )?;
+    crate::ir::component_ref_binding::validate(&prog)
+        .map_err(LowerError::UnboundComponentRef)?;
     Ok(prog)
 }
 
@@ -7594,6 +7602,9 @@ fn lower_test(
             condition_sources: Vec::new(),
             sv_assignments: None,
             sv_conditions: None,
+            write_sources: Vec::new(),
+            port_snapshots: std::collections::BTreeSet::new(),
+            sv_writes: None,
             id,
             name: format!("sample_{}_{}", t.name.name, field),
             kind: FunctionKind::SamplerAuto { covgroup: *cg },
@@ -9458,6 +9469,8 @@ pub(crate) struct FuncBuilder<'a> {
     pub(crate) helpers: &'a helpers::HelperRegistry<'a>,
     assignment_sources: Vec<ir::AssignmentSource>,
     condition_sources: Vec<ir::ConditionSource>,
+    write_sources: Vec<ir::ConditionSource>,
+    pub(crate) port_snapshots: std::collections::BTreeSet<LocalId>,
     locals: Vec<TypedLocal>,
     local_names: HashSet<String>,
     scopes: Vec<HashMap<String, LocalId>>,
@@ -10099,6 +10112,9 @@ pub(crate) fn placeholder_function(id: FunctionId) -> TbFunction {
         condition_sources: Vec::new(),
         sv_assignments: None,
         sv_conditions: None,
+        write_sources: Vec::new(),
+        port_snapshots: std::collections::BTreeSet::new(),
+        sv_writes: None,
         id,
         name: format!("_pending_{}", id.0),
         kind: FunctionKind::TestHook {
@@ -10136,6 +10152,8 @@ impl<'a> FuncBuilder<'a> {
             helpers,
             assignment_sources: Vec::new(),
             condition_sources: Vec::new(),
+            write_sources: Vec::new(),
+            port_snapshots: std::collections::BTreeSet::new(),
             locals: Vec::new(),
             // Testbench component instances are emitted in the enclosing C++
             // scope. Reserve their names so a lexically shadowing HARC local
@@ -10614,11 +10632,18 @@ impl FuncBuilder<'_> {
                 Some(source)
             })
             .collect();
+        let write_sources = self.write_sources.into_iter().filter_map(|mut source| {
+            if !reachable[source.block.index()] { return None; }
+            source.block = remap[source.block.index()]; Some(source)
+        }).collect();
         Ok(TbFunction {
             condition_sources,
             assignment_sources,
             sv_assignments: None,
             sv_conditions: None,
+            write_sources,
+            port_snapshots: self.port_snapshots,
+            sv_writes: None,
             id,
             name,
             kind,

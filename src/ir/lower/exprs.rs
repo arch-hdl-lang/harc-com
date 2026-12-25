@@ -3796,6 +3796,7 @@ impl FuncBuilder<'_> {
                 } else if exact_untyped_ports {
                     self.set_local_type(t, IrType::PortSnapshot);
                 }
+                self.port_snapshots.insert(t);
                 self.push(Stmt::DutRead(t, p));
                 Expr::Local(t)
             }
@@ -6359,6 +6360,20 @@ impl FuncBuilder<'_> {
         let Some(mut port) = self.as_port_ref(target)? else {
             return Ok(None);
         };
+        if self.ctx.sv_semantics {
+            let bindings = self.source_bindings(index);
+            let ports = self.source_ports(index);
+            let value = self.lower_expr_no_ports(index)?;
+            let local = self.fresh_temp();
+            self.assignment_sources.push(crate::ir::AssignmentSource {
+                block: crate::ir::BlockId(self.current as u32),
+                statement: self.blocks[self.current].stmts.len(), destination: local,
+                expression: Some(index.clone()), bindings, ports, declaration: Some(false),
+            });
+            self.push(Stmt::Assign(local, value));
+            port.lane = Some(crate::ir::LaneIndex::Var(Box::new(Expr::Local(local))));
+            return Ok(Some(port));
+        }
         port.lane = Some(match self.const_eval_index(index) {
             Some(lane) => crate::ir::LaneIndex::Const(lane),
             None => {
@@ -6432,7 +6447,7 @@ impl FuncBuilder<'_> {
             (Some(s), Some(a)) => Some(s.max(a)),
             (s, a) => s.or(a),
         };
-        if let Some(why) = width_method_violation(kind_name, width, checked_width) {
+        if let Some(why) = width_method_violation(kind_name, width, if self.ctx.sv_semantics { None } else { checked_width }) {
             return Err(LowerError::Invalid(why));
         }
         // The cast sees the receiver's ARCH width, carry included:

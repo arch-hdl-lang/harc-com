@@ -8,6 +8,8 @@ pub struct CosimPort {
     pub is_signed: bool,
     pub packed_lane_width: Option<u32>,
     pub unpacked_elems: Option<u32>,
+    pub index_is_zero_based: bool,
+    pub packed_lane_signed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -622,7 +624,10 @@ pub fn dut_interface_catalog_with_parameter_overrides(
                     },
                     packed_lane_width,
                     port.unpacked_elems,
-                ),
+                ).with_zero_based_index(port.index_is_zero_based)
+                    .with_sv_packed_lane_type(packed_lane_width.map(|w| if port.packed_lane_signed {
+                        crate::ir::IrType::SInt(Some(w))
+                    } else { crate::ir::IrType::UInt(Some(w)) })),
             );
         }
     }
@@ -736,6 +741,11 @@ fn merge_dut_interface_port(
         (Some(elements), _) | (_, Some(elements)) => Some(elements),
         (None, None) => None,
     };
+    let sv_lane_type = match (lhs.sv_packed_lane_type(), rhs.sv_packed_lane_type()) {
+        (Some(a),Some(b)) if a != b => return conflict(),
+        (_,Some(t)) | (Some(t),_) => Some(t.clone()),
+        _ => None,
+    };
     let merged = match width {
         Some(width) => DutInterfacePort::new_typed(
             rhs.name(),
@@ -756,7 +766,7 @@ fn merge_dut_interface_port(
     Ok(match packed_lane_type {
         Some(lane_type) => merged.with_packed_lane_type(lane_type),
         None => merged,
-    })
+    }.with_zero_based_index(lhs.index_is_zero_based() && rhs.index_is_zero_based()).with_sv_packed_lane_type(sv_lane_type))
 }
 
 fn collect_port_catalog_from_src(
@@ -1486,6 +1496,7 @@ fn scan_sv_module_ports_with_package_symbols(
             // packed dims): resolve it through the typedef table, or
             // skip the port when the type's width is unknown.
             let mut type_width: Option<u32> = None;
+            let mut named_type_signed = false;
             if rest.starts_with(|c: char| c.is_alphabetic() || c == '_') {
                 let token_len = sv_scoped_identifier_len(rest);
                 let token = &rest[..token_len];
@@ -1501,6 +1512,7 @@ fn scan_sv_module_ports_with_package_symbols(
                     match typedefs.get(token) {
                         Some(ty) => {
                             type_width = Some(ty.width);
+                            named_type_signed = ty.signed;
                             if explicit_signed.is_none() {
                                 is_signed = ty.signed;
                             }
@@ -1521,6 +1533,7 @@ fn scan_sv_module_ports_with_package_symbols(
             let base: u64 = type_width.or(base_width).unwrap_or(1) as u64;
             let mut dims_product: u64 = 1;
             let mut packed_dims = Vec::new();
+            let mut packed_zero_based = true;
             let mut cur = rest;
             let mut foldable = true;
             while cur.starts_with('[') {
@@ -1528,6 +1541,12 @@ fn scan_sv_module_ports_with_package_symbols(
                     foldable = false;
                     break;
                 };
+                if packed_dims.is_empty() {
+                    packed_zero_based = cur[1..close].split_once(':').is_some_and(|(left,right)| {
+                        eval_sv_const_expr(right.trim(), &params) == Some(0)
+                            && eval_sv_const_expr(left.trim(), &params).is_some_and(|v| v >= 0)
+                    });
+                }
                 match sv_const_range_width(&cur[1..close], &params) {
                     Some(w) => {
                         packed_dims.push(w);
@@ -1559,6 +1578,7 @@ fn scan_sv_module_ports_with_package_symbols(
                 }
                 let after_name = nd[name.len()..].trim_start();
                 let mut unpacked_elems = None;
+                let mut index_is_zero_based = packed_zero_based;
                 if after_name.starts_with('[') {
                     // Single unpacked dimension, `[N]` or `[a:b]`
                     // (either order), elements <= 64 bits.
@@ -1567,6 +1587,13 @@ fn scan_sv_module_ports_with_package_symbols(
                         continue;
                     };
                     let dim = &after_name[1..close];
+                    index_is_zero_based = match dim.split_once(':') {
+                        Some((left,right)) => match (eval_sv_const_expr(left.trim(), &params), eval_sv_const_expr(right.trim(), &params)) {
+                            (Some(a),Some(b)) => a.min(b) == 0,
+                            _ => false,
+                        },
+                        None => true,
+                    };
                     let elems = match dim.split_once(':') {
                         Some(_) => sv_const_range_width(dim, &params),
                         None => eval_sv_const_expr(dim.trim(), &params)
@@ -1606,6 +1633,8 @@ fn scan_sv_module_ports_with_package_symbols(
                             .min(u64::from(u32::MAX)) as u32
                     }),
                     unpacked_elems,
+                    index_is_zero_based,
+                    packed_lane_signed: named_type_signed && packed_dims.len() == 1,
                 });
             }
         }

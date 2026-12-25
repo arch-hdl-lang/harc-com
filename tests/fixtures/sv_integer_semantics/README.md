@@ -17,15 +17,33 @@ Icarus also requires `vvp`; Verilator requires its normal C++ build toolchain.
 The runner prints the simulator version and builds in a temporary directory.
 It rejects mismatched, missing, duplicate, extra, or unknown-valued results.
 
-The 30 cases cover the issue's three examples, narrow destinations, concatenation
+The 50 cases cover the issue's three examples, narrow destinations, concatenation
 boundaries, signed logical and arithmetic right shifts, unsigned arithmetic
 right shift, a negative signed shift count (interpreted unsigned), arithmetic,
 comparison and conditional contexts, a wide count, and 64/65/128/129-bit width
 boundaries. Six predicate/control results additionally cover high-bit truth,
 comparison sizing, ternary truth, and counter/sum loop results paired with
-`../sv_integer_control_test.harc`. This is not the full plan's matrix.
+`../sv_integer_control_test.harc`. Nine conversion cases pair with
+`../sv_integer_ports_test.harc` and record the deliberate difference between a
+HARC `as` boundary (SV narrow temporary then conversion) and an SV typed cast
+(context propagates into the expression). This is not the full plan's matrix.
 
 Next stages must add paired HARC fixtures and compare their complete bit patterns
 against this oracle, plus literal rules, casts, constants, function contexts,
 constraints, and generated boundary combinations. Do not regenerate expectations
 from simulator output without checking the language contract.
+
+Eleven indexed/wide cases pair with `../sv_integer_indexed_test.harc`. Valid
+selections and 128-bit expressions use ordinary SV. Out-of-range cases instead
+use an **explicitly guarded reference** for HARC's two-state policy (read zero,
+ignore writes), not native-simulator parity: Icarus 12.0 aborted on a constant
+out-of-range packed multidimensional selection, and Verilator 5.048 truncated a
+128-bit index of 2^64 to zero for unguarded packed/unpacked accesses. Do not
+replace the guarded expectations with those native results.
+
+The packed-selection signedness reference uses `$unsigned` explicitly because
+Icarus 12.0 propagates the aggregate signedness into an unnamed packed lane;
+Verilator and the HARC runtime fixture give the specified unsigned result.
+IEEE 1800 section 7.4.1 makes unnamed packed elements unsigned and preserves
+signedness for elements of a named signed type. See the
+[IEEE 1800-2012 text, section 7.4.1](https://ece.uah.edu/~gaede/cpe526/2012%20System%20Verilog%20Language%20Reference%20Manual.pdf).

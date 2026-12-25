@@ -30,12 +30,17 @@ fn scalar_type(expr: &TypedExpr) -> IrType {
     }
 }
 
-fn source_expression(source: &crate::ir::AssignmentSource) -> Result<Expr, SizingError> {
-    crate::ir::integer_source::lower(
+fn source_expression(
+    source: &crate::ir::AssignmentSource,
+    leaf: &impl Fn(&Expr) -> Option<IrType>,
+) -> Result<Expr, SizingError> {
+    crate::ir::integer_source::lower_typed(
         source.expression.as_ref().ok_or(SizingError(
             "implicit initialization has no source expression",
         ))?,
         &|name| source.bindings.get(name).copied(),
+        &|key| source.ports.get(key).cloned(),
+        leaf,
     )
 }
 
@@ -63,6 +68,23 @@ pub fn run(program: &TbProgram) -> SizingReport {
                 }
             }
         }
+        // Compiler-generated port snapshots have no source declaration but
+        // acquire their exact type from the elaborated interface.
+        for block in &function.blocks {
+            for stmt in &block.stmts {
+                if let Stmt::DutRead(id, port) = stmt {
+                    if !function
+                        .assignment_sources
+                        .iter()
+                        .any(|s| s.destination == *id)
+                    {
+                        if let Some(ty) = &port.value_type {
+                            types.insert(*id, ty.clone());
+                        }
+                    }
+                }
+            }
+        }
         // Usually one sweep suffices (source order); a fixed point also handles
         // CFG block order without interpreting control flow or changing types
         // on later assignments. Missing/cyclic dependencies remain unresolved.
@@ -74,10 +96,11 @@ pub fn run(program: &TbProgram) -> SizingReport {
                 }
                 let leaf = |expr: &Expr| match expr {
                     Expr::Local(id) => types.get(id).cloned(),
+                    Expr::Port(port) => port.value_type.clone(),
                     _ => None,
                 };
                 if let Ok(expr) =
-                    source_expression(source).and_then(|expr| resolve(&expr, &leaf, None))
+                    source_expression(source, &leaf).and_then(|expr| resolve(&expr, &leaf, None))
                 {
                     types.insert(source.destination, scalar_type(&expr));
                     progress = true;
@@ -89,11 +112,12 @@ pub fn run(program: &TbProgram) -> SizingReport {
         }
         let leaf = |expr: &Expr| match expr {
             Expr::Local(id) => types.get(id).cloned(),
+            Expr::Port(port) => port.value_type.clone(),
             _ => None,
         };
         for (block_index, block) in function.blocks.iter().enumerate() {
             for (statement, stmt) in block.stmts.iter().enumerate() {
-                if let Stmt::Assign(destination, _) = stmt {
+                if let Stmt::Assign(destination, _) | Stmt::DutRead(destination, _) = stmt {
                     let sources: Vec<_> = function
                         .assignment_sources
                         .iter()
@@ -104,7 +128,7 @@ pub fn run(program: &TbProgram) -> SizingReport {
                         })
                         .collect();
                     let result = if let [source] = sources.as_slice() {
-                        source_expression(source).and_then(|expr| {
+                        source_expression(source, &leaf).and_then(|expr| {
                             if source.declaration == Some(false) {
                                 resolve(&expr, &leaf, None)
                             } else {
@@ -115,6 +139,14 @@ pub fn run(program: &TbProgram) -> SizingReport {
                                 resolve(&expr, &leaf, Some(destination))
                             }
                         })
+                    } else if sources.is_empty()
+                        && matches!(stmt, Stmt::DutRead(..))
+                        && function.port_snapshots.contains(destination)
+                    {
+                        let Stmt::DutRead(_, port) = stmt else {
+                            unreachable!()
+                        };
+                        resolve(&Expr::Port(port.clone()), &leaf, None)
                     } else {
                         Err(SizingError(
                             "missing or ambiguous assignment source provenance",

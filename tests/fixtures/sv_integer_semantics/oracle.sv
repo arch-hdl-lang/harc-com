@@ -35,6 +35,20 @@ module sv_integer_semantics;
   logic [128:0] r_edge129;
   logic r_truth_high, r_predicate_shift, r_predicate_not, r_predicate_ternary;
   logic [7:0] control_count = 0, control_sum = 0;
+  typedef logic [63:0] u64_t;
+  logic [15:0] conv_zero, conv_sign, conv_resize, conv_cast_unsigned, conv_cast_signed;
+  logic [3:0] conv_trunc;
+  logic [7:0] conv_boundary8, cast_boundary8;
+  logic [63:0] conv_boundary, cast_boundary, typed_cast_context;
+  logic [127:0] indexed_wide, indexed_not, indexed_negative;
+  logic [3:0][7:0] indexed_packed;
+  logic signed [1:0][7:0] indexed_signed_packed;
+  logic signed [7:0] indexed_array [0:3];
+  logic [127:0] huge_index;
+  integer small_oob_index;
+  logic [15:0] indexed_element;
+  logic indexed_unsigned;
+  bit [7:0] indexed_oob_packed, indexed_oob_array, indexed_oob_constant;
   initial begin
     r_issue_shift = one << 40;
     $display("CASE issue_shift 64 %h", r_issue_shift);
@@ -100,6 +114,65 @@ module sv_integer_semantics;
     $display("CASE predicate_ternary 1 %h", r_predicate_ternary);
     $display("CASE control_count 8 %h", control_count);
     $display("CASE control_sum 8 %h", control_sum);
+    conv_zero = $unsigned(neg);
+    conv_sign = $signed(s);
+    conv_resize = 16'(neg);
+    conv_cast_unsigned = neg;
+    conv_cast_signed = s;
+    conv_trunc = s[3:0];
+    conv_boundary8 = ~s;
+    conv_boundary = conv_boundary8;
+    cast_boundary8 = one << 40;
+    cast_boundary = cast_boundary8;
+    typed_cast_context = u64_t'(one << 40);
+    $display("CASE conv_zero 16 %h", conv_zero);
+    $display("CASE conv_sign 16 %h", conv_sign);
+    $display("CASE conv_resize 16 %h", conv_resize);
+    $display("CASE conv_cast_unsigned 16 %h", conv_cast_unsigned);
+    $display("CASE conv_cast_signed 16 %h", conv_cast_signed);
+    $display("CASE conv_trunc 4 %h", conv_trunc);
+    $display("CASE conv_boundary 64 %h", conv_boundary);
+    $display("CASE cast_boundary 64 %h", cast_boundary);
+    $display("CASE typed_cast_context 64 %h", typed_cast_context);
+    indexed_wide = one << 100;
+    indexed_not = ~indexed_wide;
+    indexed_negative = -128'sd1;
+    indexed_packed = 0;
+    indexed_packed[0] = 23;
+    indexed_packed[2] = 128;
+    indexed_signed_packed = 16'hffff;
+    // IEEE 1800 7.4.1: unnamed packed elements are unsigned. Icarus12
+    // propagates the aggregate sign here; make the reference explicit.
+    indexed_unsigned = $unsigned(indexed_signed_packed[0]) > 0;
+    indexed_array[0] = 37;
+    indexed_array[2] = -128;
+    indexed_element = indexed_array[2];
+    huge_index = 128'd1 << 64;
+    // Explicit reference for HARC two-state bounds policy. Native simulator
+    // out-of-range behavior is not portable (see README).
+    indexed_oob_packed = 0;
+    indexed_oob_array = 0;
+    indexed_oob_constant = 0;
+    small_oob_index = 99;
+    if (huge_index < 4) begin
+      indexed_oob_packed = indexed_packed[huge_index];
+      indexed_oob_array = indexed_array[huge_index];
+      indexed_packed[huge_index] = 1;
+      indexed_array[huge_index] = 1;
+    end
+    if (small_oob_index >= 0 && small_oob_index < 4)
+      indexed_oob_constant = indexed_packed[small_oob_index];
+    $display("CASE indexed_wide 128 %h", indexed_wide);
+    $display("CASE indexed_not 128 %h", indexed_not);
+    $display("CASE indexed_negative 128 %h", indexed_negative);
+    $display("CASE indexed_packed 8 %h", indexed_packed[2]);
+    $display("CASE indexed_unsigned 1 %h", indexed_unsigned);
+    $display("CASE indexed_element 16 %h", indexed_element);
+    $display("CASE indexed_oob_packed 8 %h", indexed_oob_packed);
+    $display("CASE indexed_oob_array 8 %h", indexed_oob_array);
+    $display("CASE indexed_oob_constant 8 %h", indexed_oob_constant);
+    $display("CASE indexed_write_guard_packed 8 %h", indexed_packed[0]);
+    $display("CASE indexed_write_guard_array 8 %h", indexed_array[0]);
     $finish;
   end
 endmodule
