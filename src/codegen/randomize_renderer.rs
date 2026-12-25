@@ -936,12 +936,91 @@ fn emit_random_signed_expr(width: u32) -> String {
     }
 }
 
+/// Named constants have already been folded exactly. Use Z3's decimal
+/// numeral API for wide values so C++ neither narrows the value nor chooses
+/// a signed overload based on the spelling of a host integer literal.
+pub(super) fn solver_named_integer_cpp(
+    constant: &crate::constraints::IntegerConstSchema,
+    width: u32,
+) -> String {
+    let literal = &constant.literal;
+    if width <= 64 && (constant.exact.fits_u64() || constant.exact.fits_i64()) {
+        format!("_ctx.bv_val((uint64_t){literal}, {width})")
+    } else {
+        format!(r#"_ctx.bv_val("{literal}", {width})"#)
+    }
+}
+
 fn c_solver_int_literal(s: &str) -> String {
     let value = c_value_literal(s);
     if value.starts_with("harc_rt::HarcWide<") || value.contains("_harc_u128") {
         value
     } else {
         format!("(int64_t)({})", c_int_literal(s))
+    }
+}
+
+/// A constraint can compare or shift a named constant wider than every
+/// transaction field. Include those operands when choosing the common Z3
+/// bit-vector width, after relation expansion and with field/loop shadowing.
+pub(super) fn named_constant_solver_shape<'a>(
+    expressions: impl Iterator<Item = &'a Expr>,
+    lookup: &dyn Fn(&str) -> (u32, bool),
+) -> (u32, bool) {
+    expressions
+        .map(|expr| named_constant_expr_shape(expr, lookup))
+        .max()
+        .unwrap_or_default()
+}
+
+fn named_constant_expr_shape(expr: &Expr, lookup: &dyn Fn(&str) -> (u32, bool)) -> (u32, bool) {
+    let shape = |expr| named_constant_expr_shape(expr, lookup);
+    match expr.kind.as_ref() {
+        ExprKind::Ident(id) => lookup(&id.name),
+        ExprKind::Paren(inner)
+        | ExprKind::Ref(inner)
+        | ExprKind::Cast { expr: inner, .. }
+        | ExprKind::Unary { expr: inner, .. } => shape(inner),
+        ExprKind::Binary { lhs, rhs, .. }
+        | ExprKind::Membership {
+            expr: lhs,
+            set: rhs,
+        }
+        | ExprKind::Index {
+            target: lhs,
+            index: rhs,
+        } => shape(lhs).max(shape(rhs)),
+        ExprKind::BitSlice { target, hi, lo } => shape(target).max(shape(hi)).max(shape(lo)),
+        ExprKind::Ternary {
+            cond,
+            then_branch,
+            else_branch,
+        } => shape(cond).max(shape(then_branch)).max(shape(else_branch)),
+        ExprKind::Call { args, .. } => args
+            .iter()
+            .map(|arg| match arg {
+                CallArg::Expr(expr) | CallArg::Named { value: expr, .. } => shape(expr),
+            })
+            .max()
+            .unwrap_or_default(),
+        ExprKind::SetLit(items) => items.iter().map(|expr| shape(expr)).max().unwrap_or_default(),
+        ExprKind::RangeLit { lo, hi, .. } => lo
+            .iter()
+            .chain(hi)
+            .map(|expr| shape(expr))
+            .max()
+            .unwrap_or_default(),
+        ExprKind::SoftConstraint(c) => shape(&c.expr),
+        ExprKind::ForEachConstraint { var, iter, body } => {
+            let scoped = |name: &str| if name == var.name { (0, false) } else { lookup(name) };
+            shape(iter).max(named_constant_solver_shape(body.iter(), &scoped))
+        }
+        ExprKind::DistDirective { entries, .. } => entries
+            .iter()
+            .map(|entry| shape(&entry.value))
+            .max()
+            .unwrap_or_default(),
+        _ => (0, false),
     }
 }
 
@@ -1995,12 +2074,7 @@ fn build_randomize_emitter(file: &SourceFile, _opts: &EmitOpts) -> TbirRandomize
         std::collections::HashMap::new();
     let const_widths: std::collections::HashMap<String, u32> = consts
         .iter()
-        .filter_map(|(name, constant)| {
-            constant
-                .width
-                .or_else(|| literal_operand_bit_width(&constant.literal))
-                .map(|width| (name.clone(), width))
-        })
+        .map(|(name, constant)| (name.clone(), constant.operand_width()))
         .collect();
     for item in &file.items {
         match item {
@@ -3848,19 +3922,45 @@ impl TbirRandomizeEmitter {
             .filter_map(|field| captured_fields.get(field).map(|info| info.width))
             .max()
             .unwrap_or(0);
-        let solver_width = fields
+        let (const_width, reserve_sign_bit) = named_constant_solver_shape(
+            with_body
+                .iter()
+                .chain(fields.iter().filter_map(|field| field.when_guard.as_ref()))
+                .chain(
+                    fields
+                        .iter()
+                        .filter_map(field_attr_range)
+                        .flat_map(|(lo, hi)| [lo, hi]),
+                ),
+            &|name| {
+                if field_info.contains_key(name) {
+                    (0, false)
+                } else {
+                    self.consts
+                        .get(name)
+                        .map(|constant| constant.solver_value_shape())
+                        .unwrap_or_default()
+                }
+            },
+        );
+        let value_width = fields
             .iter()
             .map(txn_field_solver_width)
             .max()
             .unwrap_or(64)
             .max(capture_width)
+            .max(const_width)
             .max(64);
-        if solver_width > 1024 {
+        if value_width > 1024 {
             self.errors.push(format!(
-                "randomize({ty}): constraint solver supports vector fields up to 1024 bits, got {} bits",
-                solver_width
+                "randomize({ty}): constraint solver supports bit vectors up to 1024 bits, got {} bits",
+                value_width
             ));
+            return;
         }
+        // The extra sign bit is internal to the solver, so a 1024-bit
+        // unsigned constant can also take part in a signed expression.
+        let solver_width = value_width.max(const_width + u32::from(reserve_sign_bit));
 
         self.pad(depth);
         writeln!(
@@ -5722,8 +5822,8 @@ impl TbirRandomizeEmitter {
                 })
                 .or_else(|| {
                     self.consts.get(&id.name).map(|c| match c.signedness {
-                        crate::constraints::Signedness::Signed
-                            if c.width.is_none() && !c.literal.starts_with('-') =>
+                        crate::constraints::Signedness::Signed | crate::constraints::Signedness::Unsigned
+                            if c.width.is_none() && !c.exact.is_negative() =>
                         {
                             ConstraintOperandSignedness::UntypedLiteral
                         }
@@ -6120,7 +6220,7 @@ impl TbirRandomizeEmitter {
                         write!(
                             self.out,
                             "_ctx.bool_val({})",
-                            if constant.value != 0 { "true" } else { "false" }
+                            if constant.exact.is_zero() { "false" } else { "true" }
                         )
                         .ok();
                     } else {
@@ -6408,9 +6508,10 @@ impl TbirRandomizeEmitter {
                 "1" => Some(true),
                 _ => None,
             },
-            ExprKind::Ident(id) => self.consts.get(&id.name).and_then(|c| {
-                if c.is_bool { None } else { (c.value == 0).then_some(false).or_else(|| (c.value == 1).then_some(true)) }
-            }),
+            ExprKind::Ident(id) => self
+                .consts
+                .get(&id.name)
+                .and_then(|constant| constant.numeric_bool_value()),
             _ => None,
         }
     }
@@ -6741,24 +6842,8 @@ impl TbirRandomizeEmitter {
                     } else {
                         write!(self.out, "_z_{}", c_ident(&id.name)).ok();
                     }
-                } else if let Some(constant) = self.consts.get(&id.name).cloned() {
-                    if width <= 64 {
-                        write!(
-                            self.out,
-                            "_ctx.bv_val((uint64_t){}, {})",
-                            c_int_literal(&constant.literal),
-                            width
-                        )
-                        .ok();
-                    } else {
-                        write!(
-                            self.out,
-                            "harc_z3_bv_value(_ctx, {}, {})",
-                            c_int_literal(&constant.literal),
-                            width
-                        )
-                        .ok();
-                    }
+                } else if let Some(constant) = self.consts.get(&id.name) {
+                    self.out.push_str(&solver_named_integer_cpp(constant, width));
                 } else if let Some(idx) = self.enum_variants.get(&id.name).copied() {
                     if width <= 64 {
                         write!(self.out, "_ctx.bv_val((uint64_t){}, {})", idx, width).ok();

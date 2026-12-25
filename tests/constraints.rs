@@ -648,3 +648,39 @@ end transaction Parent"#,
         ["left.value", "right.value"]
     );
 }
+
+#[test]
+fn typed_solver_keeps_the_full_value_of_named_wide_constants() {
+    use harc::solver::problem_table::{build_typed_solver_problem_table, TypedSolverProblemBuild};
+
+    let parsed = parse_source(
+        r#"const HIGH : uint<96> = 0x100000000000000000003
+const LOW : sint<96> = -0x100000000000000000005
+
+transaction Packet
+    u : uint<96>
+    s : sint<96>
+    keep u == HIGH
+    keep s == LOW
+end transaction Packet"#,
+    )
+    .unwrap();
+
+    let table = build_typed_solver_problem_table(&parsed);
+    let [entry] = table.entries.as_slice() else {
+        panic!("expected exactly one transaction template: {table:#?}");
+    };
+    let TypedSolverProblemBuild::Z3 { z3, .. } = &entry.build else {
+        panic!("named 96-bit constants must lower to typed solver values: {entry:#?}");
+    };
+    assert!(
+        z3.smt.contains("(_ bv1208925819614629174706179 96)"),
+        "{}",
+        z3.smt
+    );
+    assert!(
+        z3.smt.contains("(bvneg (_ bv1208925819614629174706181 96))"),
+        "{}",
+        z3.smt
+    );
+}

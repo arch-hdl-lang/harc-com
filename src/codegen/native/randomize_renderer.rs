@@ -98,12 +98,7 @@ fn build_randomize_emitter(file: &SourceFile, opts: &EmitOpts) -> Emitter {
         std::collections::HashMap::new();
     let const_widths: std::collections::HashMap<String, u32> = consts
         .iter()
-        .filter_map(|(name, constant)| {
-            constant
-                .width
-                .or_else(|| literal_operand_bit_width(&constant.literal))
-                .map(|width| (name.clone(), width))
-        })
+        .map(|(name, constant)| (name.clone(), constant.operand_width()))
         .collect();
     for item in &file.items {
         match item {

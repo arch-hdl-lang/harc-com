@@ -131,6 +131,8 @@ inline z3::expr harc_z3_bv_value(z3::context& ctx, uint64_t v, unsigned width) {
 }
 
 inline z3::expr harc_z3_bv_signed_value(z3::context& ctx, int64_t v, unsigned width) {
+    // The solver may use an extra sign bit above the 1024-bit value limit.
+    if (width > 1024) return z3::sext(ctx.bv_val(v, 64), width - 64);
     uint32_t words[32] = {};
     size_t word_count = (width + 31) / 32;
     if (word_count > 32) word_count = 32;
