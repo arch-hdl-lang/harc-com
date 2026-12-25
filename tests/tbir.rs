@@ -253,7 +253,7 @@ fn bin_repr(v: &ir::CovBinValue) -> (&'static str, Option<u64>, Option<u64>) {
     }
     match v {
         ir::CovBinValue::Eq(x) => ("eq", bound(x), None),
-        ir::CovBinValue::Range { lo, hi } => (
+        ir::CovBinValue::Range { lo, hi, .. } => (
             "range",
             lo.as_ref().and_then(bound),
             hi.as_ref().and_then(bound),
@@ -3227,7 +3227,7 @@ end test RandTest
     // TBIR emits the typed Z3 solve block with all mutable state owned by the
     // selected run context.
     let cpp = tbir::emit(&prog, &merged, &cpp_tb::EmitOpts::default()).expect("emits");
-    assert!(cpp.contains("z3::solver"), "Z3 solve block emitted");
+    assert!(cpp.contains("auto& _s = _harc_ctx_lease.solver();"), "Z3 solve block emitted");
     assert!(
         cpp.contains("#include \"harc_z3_rt.h\""),
         "z3 runtime header included"
@@ -13257,17 +13257,16 @@ end test T
     );
 }
 
-/// `apply` and a lifecycle block shared one arm on three transactor
-/// paths, and only one of them can ever reach it.
-///
-/// A lifecycle block is refused by the PARSER in any component that is
-/// not a `testbench`, so neither backend ever sees one on a transactor
-/// — the arm was promising `--codegen v1` for a program that does not
-/// parse anywhere. `apply` does reach it, and v1 does not implement it:
-/// `ComponentItem::Apply(_) => {}` in `cpp_tb`, so v1 emits the file
-/// with no trace of the aspect and without resolving its name.
+fn assert_component_apply_rejected(src: &str, expected: &str) {
+    let msg = assert_invalid(&lower_src(src).expect_err("TB-IR rejects the apply"));
+    assert!(msg.contains(expected), "{msg}");
+
+    let error = cpp_tb::emit(&merged_src(src)).expect_err("v1 rejects the apply");
+    assert!(error.0.contains(expected), "{error}");
+}
+
 #[test]
-fn a_transactor_apply_is_dropped_by_v1_and_a_lifecycle_block_never_parses() {
+fn bound_transactors_reject_unknown_aspects_and_lifecycle_blocks() {
     let target = |item: &str| {
         format!(
             r#"
@@ -13299,8 +13298,7 @@ end impl T
 "#
         )
     };
-    // Initiator side: `hookable` methods instead of a `thread`, bound
-    // `active`. Two more copies of the same arm live on this path.
+    // The active initiator has a hookable method instead of a target thread.
     let initiator = |item: &str| {
         target(item)
             .replace(
@@ -13324,24 +13322,12 @@ end impl T
         lower_src(&prog("")).unwrap_or_else(|e| panic!("{label} control lowers: {e}"));
         cpp_tb::emit(&merged_src(&prog(""))).expect("v1 emits the control");
 
-        let src = prog(
-            "    apply Whatever
-",
-        );
-        let err = lower_src(&src).unwrap_err();
-        let msg = assert_not_implemented(&err, lower::V1Status::SilentlyMisLowers);
-        assert!(msg.contains("`apply` items"), "{label}: {msg}");
-        // v1 emits, and the aspect is nowhere in the output — it is not
-        // even resolved, so a name that exists nowhere emits clean.
-        let v1 = cpp_tb::emit(&merged_src(&src)).expect("v1 emits it");
-        assert!(
-            !v1.contains("Whatever"),
-            "{label}: the aspect is dropped without a word"
+        assert_component_apply_rejected(
+            &prog("    apply Whatever\n"),
+            "unknown aspect package `Whatever`",
         );
     }
 
-    // The lifecycle half cannot reach that arm at all: the parser
-    // rejects the block before any backend runs.
     for kw in ["setup", "check", "teardown"] {
         let src = target(&format!(
             "    {kw}
@@ -13358,9 +13344,8 @@ end impl T
     }
 }
 
-/// Test-scope `apply` reaches a separate lowering arm from component and
-/// transactor items, but v1 gives every reachable spelling the same semantics:
-/// it drops the item without even resolving the aspect name.
+/// An unresolved test-scope `apply` reaches the legacy test lowering arm.
+/// v1 drops that item without resolving the aspect name.
 #[test]
 fn a_test_scope_apply_is_dropped_by_v1_without_a_false_escape_hatch() {
     let control = r#"test T
@@ -13384,12 +13369,8 @@ end test T
     assert!(!apply_cpp.contains("Missing"));
 }
 
-/// Component-scope `apply` reaches the shared component-schema builder rather
-/// than the test or bound-transactor arms, but v1 gives it the same semantics:
-/// the aspect name is never resolved and the emitted component is byte-for-byte
-/// identical to the control.
 #[test]
-fn a_component_scope_apply_is_dropped_by_v1_without_a_false_escape_hatch() {
+fn agents_and_envs_reject_unknown_aspect_packages() {
     for keyword in ["agent", "env"] {
         let control = format!(
             r#"{keyword} Worker
@@ -13413,16 +13394,8 @@ end test T
         );
 
         lower_src(&control).unwrap_or_else(|err| panic!("{keyword} control lowers: {err}"));
-        let err = lower_src(&with_apply)
-            .err()
-            .unwrap_or_else(|| panic!("{keyword} apply must remain rejected"));
-        let msg = assert_not_implemented(&err, lower::V1Status::SilentlyMisLowers);
-        assert!(msg.contains("`apply` item in component `Worker`"), "{msg}");
-
-        let control_cpp = cpp_tb::emit(&merged_src(&control)).expect("v1 emits control");
-        let apply_cpp = cpp_tb::emit(&merged_src(&with_apply)).expect("v1 emits apply");
-        assert_eq!(apply_cpp, control_cpp, "v1 drops {keyword}-scope apply");
-        assert!(!apply_cpp.contains("Missing"));
+        cpp_tb::emit(&merged_src(&control)).expect("v1 emits control");
+        assert_component_apply_rejected(&with_apply, "unknown aspect package `Missing.Policy`");
     }
 }
 
@@ -16370,7 +16343,7 @@ fn the_record_field_arms_split_on_measured_v1_behaviour() {
     )
     .expect("component-only struct keep emits");
     assert!(component_cpp.contains("#include \"harc_z3_rt.h\""));
-    assert!(component_cpp.contains("z3::solver _s(_ctx);"));
+    assert!(component_cpp.contains("auto& _s = _harc_ctx_lease.solver();"));
 
     // Custom phases are separate TestItem bodies, not Scope run/check
     // blocks. They participate in the same source-level solver include
@@ -16385,7 +16358,7 @@ fn the_record_field_arms_split_on_measured_v1_behaviour() {
     )
     .expect("phase-only struct keep emits");
     assert!(phase_cpp.contains("#include \"harc_z3_rt.h\""));
-    assert!(phase_cpp.contains("z3::solver _s(_ctx);"));
+    assert!(phase_cpp.contains("auto& _s = _harc_ctx_lease.solver();"));
 
     // Both `default` shapes make v1 emit an initializer g++ rejects.
     for (decls, needle) in [
@@ -17714,11 +17687,8 @@ fn addrmap_bind_requires_a_declared_transactor_helper() {
 
 /// The unbound-transactor item arms, from BOTH declaration positions.
 ///
-/// These were two copies of the same 120-line match — the always-on
-/// walk and the `when active` walk — differing in one expression, so
-/// five of the rejections were the same rejection written twice. Every
-/// one said "re-run with `--codegen v1`"; only one of the six shapes
-/// they cover is something v1 gets right.
+/// Always-on and `when active` fields share a lowering path. The
+/// component-local `apply` restrictions depend on declaration position.
 ///
 /// | item | v1 emits | verdict |
 /// |---|---|---|
@@ -17726,7 +17696,6 @@ fn addrmap_bind_requires_a_declared_transactor_helper() {
 /// | `p : in uint<8>` / `out uint<8>` | `uint64_t p;` — the direction is dropped | `SilentlyMisLowers` |
 /// | `dut : Top default 1` | `VTop* dut = 1;` — "invalid conversion from 'int' to 'VTop*'" | `EmitsUncompilable` |
 /// | a second module-typed field | `_tb.drv.dut = dut; _tb.drv.other = dut;` — both bound, both driven | a real escape hatch |
-/// | `apply Some.Policy` | nothing at all | `SilentlyMisLowers` |
 ///
 /// Every row is asserted in both positions, because that is the
 /// property the merge is for.
@@ -17924,22 +17893,14 @@ end impl T"#
         }
     }
 
-    // `apply` leaves no trace whatsoever.
-    for src in both("    apply Some.Policy") {
-        assert_not_implemented(
-            &lower_src(&src).unwrap_err(),
-            lower::V1Status::SilentlyMisLowers,
-        );
-    }
-    assert_eq!(
-        cpp_tb::emit(&merged_src(&drv(
-            "    dut : Top\n    apply Some.Policy",
-            "",
-            poke
-        )))
-        .expect("v1 emits"),
-        cpp_tb::emit(&merged_src(&drv("    dut : Top", "", poke))).expect("v1 emits"),
-        "the `apply` item leaves v1's output byte-identical"
+    let outer_apply = drv("    dut : Top\n    apply Some.Policy", "", poke);
+    assert_component_apply_rejected(&outer_apply, "unknown aspect package `Some.Policy`");
+
+    let active_apply = drv("    dut : Top", "        apply Known", poke);
+    let active_apply = format!("package Known\nend package Known\n{active_apply}");
+    assert_component_apply_rejected(
+        &active_apply,
+        "component-local apply inside `when active` is not supported",
     );
 
     // A second module-typed field remains unsupported independently of
@@ -18303,26 +18264,11 @@ end impl T"#;
     );
 }
 
-/// `when` subtype blocks stay outside the lowered record shape, and
-/// this arm took three rounds of measurement because each of the first
-/// two looked at exactly one shape.
-///
-/// | shape | v1 |
-/// |---|---|
-/// | `randomize(q)` on the transaction itself | emits the guard and gates the conditional field on it |
-/// | the same subtype nested in another record, outer randomized | reaches it through an unconditional `randomize_Req` — no guard anywhere, and the field is not in the solve |
-/// | in a struct | the field is gone from the emitted struct entirely |
-///
-/// The first round measured a program with no `randomize` at all, so
-/// nothing about the guard was observable; the second measured the
-/// direct path and called the arm an escape hatch. The nested path is
-/// the worst of the three and so is the arm's label.
 #[test]
-fn record_when_subtype_splits_by_where_it_is_randomized_from() {
+fn guarded_transaction_fields_lower_for_direct_randomization() {
     let prog = |decl: &str, kind: &str| {
         format!(
             r#"{decl}
-
 test WhenTest
     let dut : Top
     run
@@ -18335,27 +18281,19 @@ end test WhenTest
         )
     };
     let txn = prog(
-        "transaction Req\n    op : uint<2>\n    when op == 1\n        addr : uint<32>\n    \
-         end when\nend transaction Req",
+        "transaction Req\n    op : uint<2>\n    when op == 1\n        addr : uint<32>\n    end when\nend transaction Req",
         "Req",
     );
-    let msg = assert_not_implemented(
-        &lower_src(&txn).unwrap_err(),
-        lower::V1Status::SilentlyMisLowers,
-    );
-    assert!(msg.contains("`when` subtype"), "names the construct: {msg}");
-    // DIRECTLY randomized, v1 emits the guard and gates the conditional
-    // field on it. This half is why the arm was once called an escape
-    // hatch, and it is real — it is just not the whole arm.
-    let v1 = cpp_tb::emit(&merged_src(&txn)).expect("v1 emits");
-    assert!(
-        v1.contains("if (q.op == 1) {   // active when-subtype field addr"),
-        "v1 emits the subtype guard: {v1}"
-    );
-    assert!(
-        v1.contains("q.addr = _val_addr;"),
-        "…and assigns the conditional field only under it: {v1}"
-    );
+    let lowered = lower_src(&txn).expect("direct guarded transaction lowers");
+    verify::verify_program(&lowered).unwrap();
+    assert!(lowered.records[0].field("addr").is_some());
+    let merged = merged_src(&txn);
+    let cpp = harc::codegen::tbir::emit(&lowered, &merged, &Default::default()).unwrap();
+    assert!(cpp.contains("#include \"harc_z3_rt.h\""), "{cpp}");
+    let pick = cpp.find("auto _when_r = _s.check();").unwrap();
+    let pin = cpp.find("_s.add(_z_op == _when_m.eval(_z_op, true));").unwrap();
+    let write = cpp.find("active when-subtype field addr").unwrap();
+    assert!(pick < pin && pin < write);
     // Reached through an OUTER record, the same subtype loses the guard
     // entirely. `randomize_Req` assigns the conditional field
     // unconditionally and the solver's problem table never mentions it.
@@ -18405,6 +18343,119 @@ end test WhenTest
         structs(&without),
         "the conditional field is gone from v1's struct"
     );
+}
+
+#[test]
+fn guarded_randomize_rejects_invalid_discriminator_dependencies() {
+    let test = r#"
+test Staged
+    let dut : Top
+    run
+        let p : Packet
+        randomize(p)
+        wait 1 cycle
+    end run
+end test Staged
+"#;
+    for (body, field) in [
+        (
+            r#"
+    mode : uint<1>
+    when mode == 0
+        selector : uint<1>
+    end when
+    when mode == 1
+        when selector == 1
+            value : uint<8>
+            keep value == 3
+        end when
+    end when
+"#,
+            "selector",
+        ),
+        (
+            r#"
+    when selector == 1
+        selector : uint<1>
+    end when
+"#,
+            "selector",
+        ),
+        (
+            r#"
+    values : list<uint<8>>
+    value : uint<8>
+    keep values.len() <= 2
+    when values.len() == 1
+        keep value == 3
+    end when
+"#,
+            "values",
+        ),
+    ] {
+        let source = format!("transaction Packet
+{body}end transaction Packet
+{test}");
+        let input = merged_src(&source);
+        let program = lower::lower_program(&input).unwrap();
+        let error = harc::codegen::tbir::emit(&program, &input, &Default::default()).unwrap_err();
+        assert!(error.to_string().contains(&format!("`when` discriminator `{field}`")), "{error}");
+    }
+}
+
+#[test]
+fn guarded_randomize_rejects_cyclic_discriminator_stage_order() {
+    let input = merged_src(r#"
+transaction Packet
+    !mode : uint<1>
+    when mode == 0
+        left : uint<1>
+        right : uint<1>
+        when left == 0
+            when right == 0
+                keep true
+            end when
+        end when
+        when right == 1
+            when left == 1
+                keep true
+            end when
+        end when
+    end when
+end transaction Packet
+test Staged
+    let dut : Top
+    run
+        let p : Packet
+        randomize(p)
+        wait 1 cycle
+    end run
+end test Staged
+"#);
+    let program = lower::lower_program(&input).unwrap();
+    let error = harc::codegen::tbir::emit(&program, &input, &Default::default()).unwrap_err();
+    assert!(error.to_string().contains("cyclic `when` discriminator dependencies"), "{error}");
+}
+
+#[test]
+fn guarded_fields_reject_unsupported_randomization_attributes() {
+    let source = r#"
+transaction Packet
+    mode : uint<1>
+    when mode == 0
+        value : uint<8> with [unique within test]
+    end when
+end transaction Packet
+test UnsupportedPolicy
+    let dut : Top
+    run
+        wait 1 cycle
+    end run
+end test UnsupportedPolicy
+"#;
+    let error = lower_src(source).unwrap_err();
+    let msg = assert_not_implemented(&error, lower::V1Status::SilentlyMisLowers);
+    assert!(msg.contains("attribute `[unique]` on guarded field `Packet.value`"), "{msg}");
 }
 
 /// A pure helper may hold a record local while keeping its scalar ABI. v1
@@ -22074,7 +22125,7 @@ fn covergroup_runtime_range_bounds_lower_and_emit() {
     let sel_lo = &cp_count.bins[0];
     assert_eq!(sel_lo.name, "sel_lo");
     match &sel_lo.values[0] {
-        ir::CovBinValue::Range { lo, hi } => {
+        ir::CovBinValue::Range { lo, hi, .. } => {
             assert!(
                 matches!(lo, Some(ir::CovBinBound::Runtime(ir::Expr::Port(_)))),
                 "sel_lo low bound must be a runtime port read, got {lo:?}"
@@ -22091,7 +22142,7 @@ fn covergroup_runtime_range_bounds_lower_and_emit() {
     let sel_expr = &cp_count.bins[1];
     assert_eq!(sel_expr.name, "sel_expr");
     match &sel_expr.values[0] {
-        ir::CovBinValue::Range { lo, hi } => {
+        ir::CovBinValue::Range { lo, hi, .. } => {
             assert!(
                 matches!(lo, Some(ir::CovBinBound::Runtime(ir::Expr::Binary(..)))),
                 "sel_expr low bound must be a runtime binary expr, got {lo:?}"
@@ -22154,7 +22205,11 @@ end impl T
     );
     assert!(!cpp.contains("18446744073709551615 && _v <= 1"), "{cpp}");
     match &prog.covgroups[0].points[0].bins[0].values[0] {
-        ir::CovBinValue::Range { lo: Some(ir::CovBinBound::ConstSigned(-1)), hi: Some(ir::CovBinBound::Const(1)) } => {}
+        ir::CovBinValue::Range {
+            lo: Some(ir::CovBinBound::ConstSigned(-1)),
+            hi: Some(ir::CovBinBound::Const(1)),
+            ..
+        } => {}
         other => panic!("cross-zero bound lost signedness: {other:?}"),
     }
 }
@@ -22324,7 +22379,7 @@ end impl CovTest
     let prog = lower_src(src).expect("runtime range bound now lowers");
     verify::verify_program(&prog).expect("verifies");
     match &prog.covgroups[0].points[0].bins[0].values[0] {
-        ir::CovBinValue::Range { lo, hi } => {
+        ir::CovBinValue::Range { lo, hi, .. } => {
             match lo {
                 Some(ir::CovBinBound::Runtime(ir::Expr::Port(p))) => {
                     assert_eq!(p.port_path, vec!["lo".to_string()]);
@@ -34342,7 +34397,7 @@ end test T"#;
     let cpp = emit_cpp_src(src);
     assert!(cpp.contains("-> harc_rt::HarcThread"), "{cpp}");
     assert!(cpp.contains("co_await harc_rt::wait_cycles"), "{cpp}");
-    assert!(cpp.contains("_harc_callback_slots.emplace_back"), "{cpp}");
+    assert!(cpp.contains("sched.new_callback()"), "{cpp}");
     assert_cpp_typechecks("suspending_statement_on_handler", &cpp);
 
     let v1 = cpp_tb::emit(&merged_src(src)).expect("v1 emits the re-entrant handler");

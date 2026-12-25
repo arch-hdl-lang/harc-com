@@ -20,17 +20,19 @@ fn resolve_statement_method_hook_target(
     let Some(raw) = super::strict_method_hook_path(&h.event) else {
         return Ok(None);
     };
-    let segs: &[String] = if raw.len() >= 2
+    let explicit_tb = raw.len() >= 2
         && Some(raw[0].as_str()) == b.ctx.tb_field.as_deref()
         && (b.ctx.transactor_fields.contains_key(&raw[1])
-            || b.ctx.component_fields.contains_key(&raw[1]))
-    {
-        &raw[1..]
-    } else {
-        &raw
-    };
+            || b.ctx.component_fields.contains_key(&raw[1]));
+    let segs = if explicit_tb { &raw[1..] } else { &raw };
     if segs.len() < 2 {
         return Ok(None);
+    }
+    if !explicit_tb && b.lookup(&segs[0]).is_some() {
+        return Err(LowerError::Invalid(format!(
+            "method-hook registration through local `{}` is not supported; the receiver must be test-owned",
+            segs[0]
+        )));
     }
     let receiver = &segs[..segs.len() - 1];
     let method = segs.last().expect("hook path has method").clone();
@@ -4889,6 +4891,9 @@ impl FuncBuilder<'_> {
                 }
             }
             ExprKind::Ident(root) => {
+                if self.lookup(&root.name).is_some() {
+                    return None;
+                }
                 if let Some(&sb) = self.ctx.scoreboard_fields.get(&root.name) {
                     return Some((sb, root.name.clone(), None));
                 }
@@ -4922,7 +4927,12 @@ impl FuncBuilder<'_> {
         // (`_tb.top.sb`) — strip it so both bindings resolve through
         // `component_fields` by the bare head name.
         let raw = super::components::dotted_path(e)?;
+        let explicit_tb = raw.len() >= 2 && Some(raw[0].as_str()) == self.ctx.tb_field.as_deref()
+            && self.ctx.component_fields.contains_key(&raw[1]);
         let path = self.strip_tb_prefix(&raw).to_vec();
+        if !explicit_tb && self.lookup(&path[0]).is_some() {
+            return None;
+        }
         if path.len() < 2 {
             return None;
         }
@@ -6123,7 +6133,7 @@ impl FuncBuilder<'_> {
                     match &*e.kind {
                         ExprKind::Paren(inner) => collect(inner, out),
                         ExprKind::SetLit(items) => items.iter().for_each(|i| collect(i, out)),
-                        ExprKind::RangeLit { lo, hi } => {
+                        ExprKind::RangeLit { lo, hi, .. } => {
                             lo.iter().chain(hi.iter()).for_each(|b| collect(b, out))
                         }
                         _ => out.push(e),
@@ -6141,7 +6151,7 @@ impl FuncBuilder<'_> {
                 }
                 Ok(None)
             }
-            ExprKind::RangeLit { lo, hi } => {
+            ExprKind::RangeLit { lo, hi, .. } => {
                 if let Some(lo) = lo {
                     walk(lo)?;
                 }
@@ -6375,11 +6385,21 @@ impl FuncBuilder<'_> {
     /// A registration statement installs something that outlives the
     /// statement — a `_checkers` closure, an event subscriber. That is
     /// only sound in a test's own `run`/`check` body, where the statement
-    /// runs exactly once. Anywhere else (a transactor method, a helper,
+    /// runs at most once (conditional registration is allowed). Loops
+    /// cannot register because each iteration would append a new closure.
+    /// Anywhere else (a transactor method, a helper,
     /// another handler's body) it would re-register on every call, and
     /// its `[&]` capture would outlive the parameters it captured.
     fn require_test_body(&self, what: &str) -> Result<(), LowerError> {
         if self.in_test_body {
+            if !self.loop_stack.is_empty() {
+                return Err(not_implemented(
+                    &format!("{what} inside a loop"),
+                    "a registration persists for the simulation and must execute at most once \
+                     per run/check invocation — move it outside the loop",
+                    V1Status::SilentlyMisLowers,
+                ));
+            }
             return Ok(());
         }
         // v1 is no escape hatch here: it emits the registration inline in
@@ -6497,6 +6517,14 @@ impl FuncBuilder<'_> {
                 )));
             }
             let head = path[0].clone();
+            let explicit_tb = raw.len() >= 2
+                && Some(raw[0].as_str()) == self.ctx.tb_field.as_deref()
+                && self.ctx.component_fields.contains_key(&raw[1]);
+            if !explicit_tb && self.lookup(&head).is_some() {
+                return Err(LowerError::Invalid(format!(
+                    "event subscription through local `{head}` is not supported; the receiver must be test-owned"
+                )));
+            }
             let Some(&head_cid) = self.ctx.component_fields.get(&head) else {
                 return Err(LowerError::Invalid(format!(
                     "`on {}(...)`: `{head}` is not a component binding",

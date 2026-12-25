@@ -4,6 +4,8 @@ end testbench SvIntegerPortsTb
 
 impl SvIntegerPortsTest for SvIntegerPortsTb
     run
+        let ready : bool = true
+        assert ready else fail("boolean local truth")
         let one : uint<8> = 1
         dut.wide_in = one << 40
         dut.narrow_in = 128
@@ -41,6 +43,9 @@ impl SvIntegerPortsTest for SvIntegerPortsTb
         assert dut.wide_out == 64'hffffffffffffff7f else fail("write context")
         assert dut.narrow_out == 0 else fail("narrow write context")
         assert sampled == 128 else fail("snapshot must remain sampled")
+        dut.narrow_in = 257
+        wait 1 cycle
+        assert dut.narrow_out == 1 else fail("literal write truncation")
         log(info, "SV_PORTS_PASS z=${z:x} s=${s:d} resized=${resized:d} cast_u=${cast_u:x} bounded=${bounded:x}")
     end run
 end impl SvIntegerPortsTest

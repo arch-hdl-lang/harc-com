@@ -4305,8 +4305,26 @@ impl super::FuncBuilder<'_> {
         callee: &AstExpr,
     ) -> Result<Option<(ComponentBase, ComponentId, String)>, LowerError> {
         // Path form: `<path...>.<method>`.
-        if let Some(path) = dotted_path(callee) {
-            let path = self.strip_tb_prefix(&path);
+        if let Some(raw_path) = dotted_path(callee) {
+            let explicit_tb = self.has_explicit_tb_component_prefix(&raw_path);
+            let path = self.strip_tb_prefix(&raw_path);
+            if !explicit_tb && path.len() >= 2 {
+                if let Some(local) = self.lookup(&path[0]) {
+                    let Some(head) = self.component_of_local(local) else { return Ok(None) };
+                    let (recv, method) = path[1..].split_at(path.len() - 2);
+                    let cid = self.resolve_component_recv(head, recv)?;
+                    let comp = &self.ctx.components[cid.index()];
+                    let Some(schema) = comp.method(&method[0]) else {
+                        if is_builtin_component_predicate(&method[0]) { return Ok(None); }
+                        return Err(LowerError::Invalid(format!("component `{}` has no method `{}` (on parameter `{}`)", comp.name, method[0], path[0])));
+                    };
+                    self.require_component_activation(&path[0], head, self.component_local_instance_mode(local).flatten(), recv, schema.activation, "method", &method[0])?;
+                    let base = if recv.is_empty() { ComponentBase::Local(local) } else {
+                        ComponentBase::LocalPath { local, path: recv.to_vec() }
+                    };
+                    return Ok(Some((base, cid, method[0].clone())));
+                }
+            }
             if path.len() >= 2 {
                 if let Some(&head_cid) = self.ctx.component_fields.get(&path[0]) {
                     let (recv, method) = path.split_at(path.len() - 1);
@@ -4365,56 +4383,6 @@ impl super::FuncBuilder<'_> {
                 if let Some(method) = comp.method(&id.name) {
                     self.require_self_activation(method.activation, "method", &id.name)?;
                     return Ok(Some((ComponentBase::SelfField, cid, id.name.clone())));
-                }
-            }
-        }
-        // Component-typed parameter call: `model.predict_read(addr)` inside
-        // a method body, where `model` is a method PARAM local of type
-        // `IrType::Component(cid)`. Dispatch through `ComponentBase::Local`
-        // (the receiver is the local itself, passed by value). Checked
-        // before the self sub-component arm — a param is a real local, so
-        // that arm's `lookup(...).is_none()` guard would skip it.
-        if let ExprKind::Field {
-            target,
-            name: method,
-        } = &*callee.kind
-        {
-            if let ExprKind::Ident(recv) = &*target.kind {
-                if let Some(local) = self.lookup(&recv.name) {
-                    if let Some(cid) = self.component_of_local(local) {
-                        let comp = &self.ctx.components[cid.index()];
-                        if comp.method(&method.name).is_none() {
-                            // Same distinction as the path-shaped receiver:
-                            // predicates fall through; other absent names are
-                            // invalid method calls.
-                            if is_builtin_component_predicate(&method.name) {
-                                return Ok(None);
-                            }
-                            return Err(LowerError::Invalid(format!(
-                                "component `{}` has no method `{}` (on parameter `{}`)",
-                                comp.name, method.name, recv.name
-                            )));
-                        }
-                        let method_schema = comp
-                            .method(&method.name)
-                            .expect("the arm above returns for every absent method");
-                        if let Some(mode) = self.component_local_instance_mode(local) {
-                            self.require_component_activation(
-                                &recv.name,
-                                cid,
-                                mode,
-                                &[],
-                                method_schema.activation,
-                                "method",
-                                &method.name,
-                            )?;
-                        }
-                        return Ok(Some((
-                            ComponentBase::Local(local),
-                            cid,
-                            method.name.clone(),
-                        )));
-                    }
                 }
             }
         }
@@ -4524,10 +4492,13 @@ impl super::FuncBuilder<'_> {
             return Ok(None);
         }
         // Path form: `<head>.<subs...>.<queue>.<method>`.
-        let Some(path) = dotted_path(target) else {
+        let Some(raw_path) = dotted_path(target) else {
             return Ok(None);
         };
-        let path = self.strip_tb_prefix(&path);
+        let path = self.strip_tb_prefix(&raw_path);
+        if !self.has_explicit_tb_component_prefix(&raw_path) && self.lookup(&path[0]).is_some() {
+            return Ok(None);
+        }
         if path.len() < 2 {
             return Ok(None);
         }
@@ -5171,10 +5142,13 @@ impl super::FuncBuilder<'_> {
         target: &AstExpr,
         value: &AstExpr,
     ) -> Result<bool, LowerError> {
-        let Some(path) = dotted_path(target) else {
+        let Some(raw_path) = dotted_path(target) else {
             return Ok(false);
         };
-        let path = self.strip_tb_prefix(&path);
+        let path = self.strip_tb_prefix(&raw_path);
+        if !self.has_explicit_tb_component_prefix(&raw_path) && self.lookup(&path[0]).is_some() {
+            return Ok(false);
+        }
         if path.len() < 2 {
             return Ok(false);
         }
@@ -5253,7 +5227,8 @@ impl super::FuncBuilder<'_> {
         let Some(path) = dotted_path(e) else {
             return Ok(None);
         };
-        let path = self.strip_tb_prefix(&path);
+        let raw_path = path;
+        let path = self.strip_tb_prefix(&raw_path);
         if path.len() < 2 {
             return Ok(None);
         }
@@ -5323,6 +5298,37 @@ impl super::FuncBuilder<'_> {
             unreachable!("component record-field path is non-empty")
         };
 
+        // A callback parameter (or any lexical local) shadows a testbench
+        // component with the same source name. Resolve through the local's
+        // type, never through the unrelated testbench instance. An explicit
+        // _tb.field path still names the testbench field.
+        if !self.has_explicit_tb_component_prefix(&raw_path) {
+            if let Some(local) = self.lookup(&path[0]) {
+                let Some(head) = self.component_of_local(local) else { return Ok(None); };
+                for recv_len in 0..path.len() - 1 {
+                    let recv = &path[1..1 + recv_len];
+                    let Ok(owner) = self.resolve_component_recv(head, recv) else { break; };
+                    let Some(field) = self.ctx.components[owner.index()].field(&path[1 + recv_len]) else { continue; };
+                    let ComponentFieldKind::Record { record } = field.kind else { continue; };
+                    let sub = &path[2 + recv_len..];
+                    if sub.is_empty() { return Ok(None); }
+                    self.require_component_activation(
+                        &path[0], head, self.component_local_instance_mode(local).flatten(),
+                        recv, field.activation, "field", &path[1 + recv_len],
+                    )?;
+                    let (leaf_ty, leaf_vec) = validate(record, sub)?;
+                    let base = if recv.is_empty() { ComponentBase::Local(local) } else {
+                        ComponentBase::LocalPath { local, path: recv.to_vec() }
+                    };
+                    return Ok(Some(ComponentRecordField {
+                        base, field: path[1 + recv_len..].join("."), leaf_vec, leaf_ty,
+                        dotted: path.join("."),
+                    }));
+                }
+                return Ok(None);
+            }
+        }
+
         // Method-body form: `current.value`, where `current` is a field
         // on the implicit `self` component.
         if self.lookup(&path[0]).is_none() {
@@ -5347,7 +5353,7 @@ impl super::FuncBuilder<'_> {
         // Test/nested-component form: `env.source.current.value`. Walk
         // through zero or more `Sub` fields until the record field is
         // reached, then validate the remainder against its record schema.
-        let Some((head_cid, mut base, tail, head_mode)) = self.component_path_head(&path) else {
+        let Some((head_cid, mut base, tail, head_mode)) = self.component_path_head(&raw_path) else {
             return Ok(None);
         };
         for recv_len in 0..tail.len() {
@@ -5432,9 +5438,14 @@ impl super::FuncBuilder<'_> {
             }
         }
         // Dotted path `env.sb.errors`, or `z.v` on a component local.
-        if let Some(path) = dotted_path(target) {
-            let path = self.strip_tb_prefix(&path);
-            if let Some((base, field)) = self.component_local_field(path)? {
+        if let Some(raw_path) = dotted_path(target) {
+            let path = self.strip_tb_prefix(&raw_path);
+            let local_field = if self.has_explicit_tb_component_prefix(&raw_path) {
+                None
+            } else {
+                self.component_local_field(path)?
+            };
+            if let Some((base, field)) = local_field {
                 return Ok(Some(ComponentFieldTarget {
                     base,
                     dotted: path.join("."),
@@ -5445,7 +5456,7 @@ impl super::FuncBuilder<'_> {
             }
             if path.len() >= 2 {
                 if let Some((head_cid, base_head, tail, head_mode)) =
-                    self.component_path_head(&path)
+                    self.component_path_head(&raw_path)
                 {
                     let (recv_tail, field) = tail.split_at(tail.len() - 1);
                     let field = field[0].clone();
@@ -5582,14 +5593,19 @@ impl super::FuncBuilder<'_> {
                 }
             }
         }
-        if let Some(path) = dotted_path(e) {
-            let path = self.strip_tb_prefix(&path);
-            if let Some((base, field)) = self.component_local_field(path)? {
+        if let Some(raw_path) = dotted_path(e) {
+            let path = self.strip_tb_prefix(&raw_path);
+            let local_field = if self.has_explicit_tb_component_prefix(&raw_path) {
+                None
+            } else {
+                self.component_local_field(path)?
+            };
+            if let Some((base, field)) = local_field {
                 return Ok(Some(IrExpr::ComponentField { base, field }));
             }
             if path.len() >= 2 {
                 if let Some((head_cid, base_head, tail, head_mode)) =
-                    self.component_path_head(&path)
+                    self.component_path_head(&raw_path)
                 {
                     let (recv_tail, field) = tail.split_at(tail.len() - 1);
                     let field = field[0].clone();
@@ -5659,10 +5675,10 @@ impl super::FuncBuilder<'_> {
                 }
             }
         }
-        if let Some(path) = dotted_path(e) {
-            let path = self.strip_tb_prefix(&path);
+        if let Some(raw_path) = dotted_path(e) {
+            let path = self.strip_tb_prefix(&raw_path);
             if path.len() >= 2 {
-                if let Some((head_cid, mut base, tail, head_mode)) = self.component_path_head(&path)
+                if let Some((head_cid, mut base, tail, head_mode)) = self.component_path_head(&raw_path)
                 {
                     let (recv_tail, last) = tail.split_at(tail.len() - 1);
                     if !self.recv_is_scoreboard_sub(head_cid, recv_tail) {
@@ -5723,8 +5739,11 @@ impl super::FuncBuilder<'_> {
                 }
             }
         }
-        if let Some(path) = dotted_path(e) {
-            let path = self.strip_tb_prefix(&path);
+        if let Some(raw_path) = dotted_path(e) {
+            let path = self.strip_tb_prefix(&raw_path);
+            if !self.has_explicit_tb_component_prefix(&raw_path) && self.lookup(&path[0]).is_some() {
+                return Ok(None);
+            }
             if path.len() >= 2 {
                 if let Some(&head_cid) = self.ctx.component_fields.get(&path[0]) {
                     let (recv, field) = path.split_at(path.len() - 1);
@@ -5961,6 +5980,12 @@ impl super::FuncBuilder<'_> {
         &'a [String],
         Option<ComponentInstanceMode>,
     )> {
+        if path.is_empty() { return None; }
+        let explicit_tb = self.has_explicit_tb_component_prefix(path);
+        let path = self.strip_tb_prefix(path);
+        if !explicit_tb && self.lookup(&path[0]).is_some() {
+            return None;
+        }
         if let Some(&head_cid) = self.ctx.component_fields.get(&path[0]) {
             return Some((
                 head_cid,
@@ -6225,13 +6250,15 @@ impl super::FuncBuilder<'_> {
         // impl-for desugaring prefixes a testbench-field component with
         // `_tb` (`emit _tb.prod.in_ev(..)`); strip it so both binding
         // shapes resolve through `component_fields` by the bare name.
-        let segs: Vec<String> = name.segments.iter().map(|s| s.name.clone()).collect();
-        let segs = self.strip_tb_prefix(&segs);
+        let raw: Vec<String> = name.segments.iter().map(|s| s.name.clone()).collect();
+        let explicit_tb = self.has_explicit_tb_component_prefix(&raw);
+        let segs = self.strip_tb_prefix(&raw);
         if segs.len() >= 2 {
             // A lexical local wins over a same-named self field. Component
             // parameters use `Local` plus an explicit subpath; path bases
             // carry their receiver directly, as before.
-            let target = if let Some(local) = self.lookup(&segs[0]) {
+            let local = (!explicit_tb).then(|| self.lookup(&segs[0])).flatten();
+            let target = if let Some(local) = local {
                 match self.component_of_local(local) {
                     Some(head_cid) => Some((
                         head_cid,
@@ -6249,7 +6276,7 @@ impl super::FuncBuilder<'_> {
                     }
                 }
             } else if let Some((head_cid, mut recv, tail, head_mode)) =
-                self.component_path_head(&segs)
+                self.component_path_head(&raw)
             {
                 let recv_tail = &tail[..tail.len() - 1];
                 recv.extend_from_slice(recv_tail);
@@ -6534,9 +6561,12 @@ impl super::FuncBuilder<'_> {
             return Ok(None);
         };
         let path = self.strip_tb_prefix(&raw).to_vec();
-        if let Some(root) = path.first() {
-            if let Some(local) = self.lookup(root) {
-                if let Some(head_cid) = self.component_of_local(local) {
+        if !self.has_explicit_tb_component_prefix(&raw) {
+            if let Some(root) = path.first() {
+                if let Some(local) = self.lookup(root) {
+                    let Some(head_cid) = self.component_of_local(local) else {
+                        return Ok(None);
+                    };
                     let cid = self.resolve_component_recv(head_cid, &path[1..])?;
                     return Ok(Some((ComponentBase::Local(local), cid, path[1..].to_vec())));
                 }
@@ -6719,6 +6749,7 @@ impl super::FuncBuilder<'_> {
         let comp = &self.ctx.components[cid.index()];
         let mut found_sub = false;
         for f in &comp.fields {
+            if f.is_ref { continue; }
             match &f.kind {
                 ComponentFieldKind::Sub { component, .. } => {
                     found_sub = true;
@@ -6742,6 +6773,58 @@ impl super::FuncBuilder<'_> {
         }
         stack.remove(&cid);
     }
+}
+
+/// Reject infinitely sized components while permitting cycles through refs.
+pub(crate) fn validate_owned_component_cycles(
+    components: &[crate::ir::ComponentSchema],
+) -> Result<(), LowerError> {
+    fn visit(
+        id: ComponentId,
+        components: &[crate::ir::ComponentSchema],
+        state: &mut [u8],
+        stack: &mut Vec<ComponentId>,
+    ) -> Result<(), LowerError> {
+        if state[id.index()] == 2 {
+            return Ok(());
+        }
+        if state[id.index()] == 1 {
+            let start = stack.iter().position(|entry| *entry == id).unwrap_or(0);
+            let mut names: Vec<&str> = stack[start..]
+                .iter()
+                .map(|entry| components[entry.index()].name.as_str())
+                .collect();
+            names.push(&components[id.index()].name);
+            return Err(LowerError::Invalid(format!(
+                "by-value component cycle: {}",
+                names.join(" -> ")
+            )));
+        }
+        state[id.index()] = 1;
+        stack.push(id);
+        for field in &components[id.index()].fields {
+            if field.is_ref {
+                continue;
+            }
+            if let ComponentFieldKind::Sub { component, .. } = field.kind {
+                visit(component, components, state, stack)?;
+            }
+        }
+        stack.pop();
+        state[id.index()] = 2;
+        Ok(())
+    }
+    let mut state = vec![0; components.len()];
+    let mut stack = Vec::new();
+    for index in 0..components.len() {
+        visit(
+            ComponentId(index as u32),
+            components,
+            &mut state,
+            &mut stack,
+        )?;
+    }
+    Ok(())
 }
 
 fn path_str(p: &crate::ast::Path) -> String {
