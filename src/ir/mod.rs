@@ -7,6 +7,7 @@
 //! rejected at lowering time with a precise diagnostic — the IR never
 //! silently mis-lowers or redirects users to the retired v1 backend.
 
+pub mod component_ref_binding;
 pub mod display;
 pub mod integer_semantics;
 pub mod integer_source;
