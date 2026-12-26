@@ -52,6 +52,7 @@ struct Member {
     is_ref: bool,
     is_const_ref: bool,
     is_queue: bool,
+    is_event: bool,
 }
 #[derive(Clone, Default)]
 struct Model {
@@ -83,6 +84,7 @@ impl Model {
                         is_ref: f.is_ref,
                         is_const_ref: f.is_ref && f.is_const,
                         is_queue: matches!(&f.ty, TypeExpr::Builtin { name: BuiltinTy::Queue, .. }),
+                        is_event: matches!(&f.ty, TypeExpr::Builtin { name: BuiltinTy::Event, .. }),
                     },
                 ),
                 ComponentItem::Hookable(m) => (
@@ -95,6 +97,7 @@ impl Model {
                         is_ref: false,
                         is_const_ref: false,
                         is_queue: false,
+                        is_event: false,
                     },
                 ),
                 _ => continue,
@@ -494,6 +497,13 @@ impl Walk<'_> {
             message: format!("cannot {action} through a `const ref`; bind a mutable `ref` or use a read-only expression"),
         });
     }
+    fn check_const_call(&mut self, callee: &Expr) {
+        if let ExprKind::Field { target, name } = &*callee.kind {
+            if self.const_view(target) && !self.readonly_builtin_query(target, &name.name) {
+                self.const_error(name.span, "call a method or emit an event");
+            }
+        }
+    }
     fn template(&mut self, name: &str, args: &[CallArg]) {
         if self.expanding.iter().any(|n| n == name) {
             return;
@@ -595,13 +605,7 @@ impl Walk<'_> {
                 }
             }
             ExprKind::Call { callee, args } => {
-                if let ExprKind::Field { target, name } = &*callee.kind {
-                    if self.const_view(target)
-                        && !self.readonly_builtin_query(target, &name.name)
-                    {
-                        self.const_error(name.span, "call a method or emit an event");
-                    }
-                }
+                self.check_const_call(callee);
                 for arg in args {
                     let value = match arg {
                         CallArg::Expr(value) | CallArg::Named { value, .. } => value,
@@ -808,15 +812,19 @@ impl Walk<'_> {
             .unwrap()
             .insert(l.name.name.clone(), ty);
     }
-    fn method_params(&self, callee: &Expr) -> Vec<Param> {
-        let m = match &*callee.kind {
+    fn member_expr(&self, expr: &Expr) -> Option<&Member> {
+        match &*expr.kind {
             ExprKind::Ident(i) => self.ident_member(&i.name).map(|(_, m)| m),
             ExprKind::Field { target, name } => self
                 .ty(target)
                 .and_then(|t| self.model.member(&t, &name.name)),
+            ExprKind::Paren(inner) => self.member_expr(inner),
             _ => None,
-        };
-        m.filter(|m| m.method)
+        }
+    }
+    fn method_params(&self, callee: &Expr) -> Vec<Param> {
+        self.member_expr(callee)
+            .filter(|m| m.method)
             .map(|m| m.params.clone())
             .unwrap_or_default()
     }
@@ -830,9 +838,21 @@ impl Walk<'_> {
         }
     }
     fn handler(&mut self, h: &OnHandler) {
-        // A hook registration is itself access to the target method. Its
-        // payload names are bindings, not reads of enclosing fields.
-        self.check_hook_target(&h.event);
+        // Event and method subscriptions modify the receiver. Edge and
+        // periodic polling only evaluate their trigger expression.
+        let trigger = match &*h.event.kind {
+            ExprKind::Call { callee, .. } => callee,
+            _ => &h.event,
+        };
+        let subscription =
+            h.hook.is_some() || (!h.periodic && self.member_expr(trigger).is_some_and(|m| m.is_event));
+        if subscription {
+            self.check_hook_target(&h.event);
+        } else if let ExprKind::Call { callee, .. } = &*h.event.kind {
+            self.check_const_call(callee);
+        }
+        // Subscription payload names are bindings, not reads of enclosing
+        // fields.
         let mut params = HashMap::new();
         if let ExprKind::Call { callee, args } = &*h.event.kind {
             self.expr(callee);

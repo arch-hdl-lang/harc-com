@@ -81,6 +81,32 @@ fn const_ref_reads_and_const_to_const_binding_work() {
 }
 
 #[test]
+fn const_ref_allows_read_only_handler_triggers() {
+    let source = include_str!("fixtures/const_ref_test.harc")
+        .replace("    count : uint<32>", "    count : uint<32>\n    flag : bool")
+        .replace(
+            "end agent Reader",
+            r#"    on view.flag
+        log(info, "flag")
+    end on
+    on view.pending.empty()
+        log(info, "empty")
+    end on
+    on view.count cycles
+        log(info, "periodic")
+    end on
+end agent Reader"#,
+        );
+    let parsed = parse_source(&source).expect("parse const-ref handler conditions");
+    harc::component_privacy::validate(&[parsed]).expect("read-only trigger conditions");
+    let file = merged(&source);
+    let prog = lower::lower_program(&file).expect("lower const-ref handler conditions");
+    verify::verify_program(&prog).expect("verify const-ref handler conditions");
+    tbir::emit(&prog, &file, &cpp_tb::EmitOpts::default())
+        .expect("emit const-ref handler conditions");
+}
+
+#[test]
 fn const_ref_capability_escapes_are_rejected_before_codegen() {
     let const_source = include_str!("fixtures/const_ref_test.harc");
     let cases = [
@@ -127,6 +153,13 @@ fn const_ref_capability_escapes_are_rejected_before_codegen() {
             const_source.replace(
                 "board.increment()",
                 "on pair.first.view.pulse(v)\n            log(info, \"event\")\n        end on",
+            ),
+            "register a hook through a `const ref`",
+        ),
+        (
+            const_source.replace(
+                "board.increment()",
+                "on pair.first.view.pulse\n            log(info, \"event\")\n        end on",
             ),
             "register a hook through a `const ref`",
         ),
