@@ -125,6 +125,20 @@ fn const_ref_capability_escapes_are_rejected_before_codegen() {
         ),
         (
             const_source.replace(
+                "board.increment()",
+                "on pair.first.view.pulse(v)\n            log(info, \"event\")\n        end on",
+            ),
+            "register a hook through a `const ref`",
+        ),
+        (
+            const_source.replace(
+                "board.increment()",
+                "pair.nested.view.alias.count = 4",
+            ),
+            "write through a `const ref`",
+        ),
+        (
+            const_source.replace(
                 "    second : Reader",
                 "    second : Reader\n    mutable : MutableReader",
             )

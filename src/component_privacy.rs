@@ -820,12 +820,19 @@ impl Walk<'_> {
             .map(|m| m.params.clone())
             .unwrap_or_default()
     }
+    fn check_hook_target(&mut self, trigger: &Expr) {
+        let target = match &*trigger.kind {
+            ExprKind::Call { callee, .. } => callee,
+            _ => trigger,
+        };
+        if self.const_view(target) {
+            self.const_error(target.span, "register a hook");
+        }
+    }
     fn handler(&mut self, h: &OnHandler) {
         // A hook registration is itself access to the target method. Its
         // payload names are bindings, not reads of enclosing fields.
-        if self.const_view(&h.event) {
-            self.const_error(h.event.span, "register a hook through a const receiver");
-        }
+        self.check_hook_target(&h.event);
         let mut params = HashMap::new();
         if let ExprKind::Call { callee, args } = &*h.event.kind {
             self.expr(callee);
@@ -1134,6 +1141,7 @@ impl Walk<'_> {
             match trigger {
                 CoverTrigger::Clock(expr) => self.expr(expr),
                 CoverTrigger::Hook { call, .. } => {
+                    self.check_hook_target(call);
                     if let ExprKind::Call { callee, args } = &*call.kind {
                         self.expr(callee);
                         let signature = self.method_params(callee);
