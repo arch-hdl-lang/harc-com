@@ -4565,13 +4565,25 @@ impl TbirRandomizeEmitter {
                     iter,
                     body,
                     &field_info,
-                    solver_width,
                     target_root,
                     blocking,
                     &list_unroll_bounds,
+                    solver_width,
+                    depth + 1,
                 );
-                writeln!(self.out, ");").ok();
+                continue;
             }
+            self.pad(depth + 1);
+            write!(self.out, "_s.add(").ok();
+            self.emit_constraint_expr_with_list_bounds(
+                c,
+                &field_info,
+                solver_width,
+                target_root,
+                blocking,
+                &list_unroll_bounds,
+            );
+            writeln!(self.out, ");").ok();
         }
         let has_dependent_stages = guarded_stages.len() > 1;
         if has_dependent_stages {
