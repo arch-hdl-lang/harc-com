@@ -159,9 +159,9 @@ their source initializer without destination context; subsequent assignments use
 that fixed type. Legacy inferred types and folded literals are not substituted.
 Binding capture precedes declarations, preserving shadowing and self-shadowing
 initializers. Block coordinates are remapped when lowering removes unreachable
-blocks. The side table is valid for freshly lowered IR; clients that mutate
-statements, local types, or block layout must discard it before running the
-preview. The dump runs the preview immediately after lowering and IR verification.
+blocks. Clients that mutate statements, local types, or block layout must clear
+the assignment, condition, and write source tables before running the preview.
+The dump runs the preview immediately after lowering and IR verification.
 
 Each captured site is reported as resolved or `UNRESOLVED`; command success
 means inspection completed, not full conformance. General calls, wrapping

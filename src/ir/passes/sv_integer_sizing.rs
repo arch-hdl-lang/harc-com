@@ -87,9 +87,9 @@ fn inspect_source(
     inspect(source, typed, source_id, &natural_width, warnings);
 }
 
-/// Inspect freshly lowered IR. A caller that mutates statement/layout/type
-/// information must clear assignment_sources first: their coordinates and
-/// source bindings describe the original lowering, not rewritten expressions.
+/// Inspect freshly lowered IR. Callers that rewrite statements, block layout,
+/// or types must clear assignment, condition, and write source tables first.
+/// These tables record coordinates and bindings from the original lowering.
 pub fn run(program: &TbProgram) -> SizingReport {
     let mut report = SizingReport::default();
     for function in &program.functions {
@@ -228,8 +228,10 @@ pub fn run(program: &TbProgram) -> SizingReport {
                         let statement = source
                             .statement
                             .ok_or(SizingError("missing DUT write site"))?;
-                        let Stmt::DutWrite(port, _) =
-                            &function.blocks[source.block.index()].stmts[statement]
+                        let Some(Stmt::DutWrite(port, _)) = function
+                            .blocks
+                            .get(source.block.index())
+                            .and_then(|block| block.stmts.get(statement))
                         else {
                             return Err(SizingError("missing DUT write site"));
                         };
