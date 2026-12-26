@@ -6441,8 +6441,7 @@ impl FuncBuilder<'_> {
         // The direction check judges the receiver's ARCH-style result
         // width (owner decision D2): `(a + 1).trunc<8>()` on a `uint<8>`
         // `a` narrows a 9-bit sum, which is exactly the spelling the
-        // narrowing diagnostic prescribes. Emission metadata keeps
-        // `src_width` (the carrier view).
+        // narrowing diagnostic prescribes.
         let checked_width = match (src_width, self.arch_result_width(&inner)) {
             (Some(s), Some(a)) => Some(s.max(a)),
             (s, a) => s.or(a),
@@ -6450,17 +6449,11 @@ impl FuncBuilder<'_> {
         if let Some(why) = width_method_violation(kind_name, width, if self.ctx.sv_semantics { None } else { checked_width }) {
             return Err(LowerError::Invalid(why));
         }
-        // The cast sees the receiver's ARCH width, carry included:
-        // `(a + 1).zext<16>()` keeps bit 8 of a 9-bit sum. Only within
-        // the carrier tier the operands were computed in.
-        // A signed value past 64 bits is held as its declared-width two's
-        // complement pattern in an unsigned carrier, not sign-extended across
-        // the carrier, so its sum's extra bit is not a sign bit there; keep
-        // the operand width for those (the carry above the declared width is
-        // not available — spec §2.4).
+        // Use the composed value's ARCH width, as for an inferred local.
+        // TBIR computes wide signed arithmetic at the result width, so a
+        // cast must preserve the carry above the operand width (#1018).
         let src_width = match self.arch_inferred_type(&inner) {
-            Some(IrType::UInt(Some(w))) => Some(w),
-            Some(IrType::SInt(Some(w))) if w <= 64 => Some(w),
+            Some(IrType::UInt(Some(w)) | IrType::SInt(Some(w))) => Some(w),
             _ => src_width,
         };
         // The direction check above wants the raw inferred width (a
