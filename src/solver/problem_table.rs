@@ -25,6 +25,8 @@ pub struct TypedSolverProblemTable {
 
 #[derive(Debug, Clone)]
 pub struct TypedSolverProblemEntry {
+    /// Assigned before lowering so compatibility-rendered sites retain semantic identity.
+    pub problem_id: ConstraintProblemId,
     pub source: TypedSolverProblemSource,
     pub build: TypedSolverProblemBuild,
 }
@@ -130,7 +132,11 @@ pub fn build_typed_solver_problem_table(file: &SourceFile) -> TypedSolverProblem
             },
             Err(errors) => TypedSolverProblemBuild::LowerError(errors),
         };
-        entries.push(TypedSolverProblemEntry { source, build });
+        entries.push(TypedSolverProblemEntry {
+            problem_id: ConstraintProblemId(next_problem_id),
+            source,
+            build,
+        });
         next_problem_id += 1;
     }
 
@@ -184,12 +190,7 @@ fn push_site_entries(
     let mut occurrence_by_site = BTreeMap::<(String, String, String), u32>::new();
     let mut used_ids = entries
         .iter()
-        .filter_map(|entry| match &entry.build {
-            TypedSolverProblemBuild::Z3 { typed, .. } => Some(typed.problem_id.0),
-            TypedSolverProblemBuild::LowerError(_) | TypedSolverProblemBuild::BackendError(_) => {
-                None
-            }
-        })
+        .map(|entry| entry.problem_id.0)
         .collect::<std::collections::BTreeSet<_>>();
     for site in sites {
         let Some(txn) = elab
@@ -243,7 +244,11 @@ fn push_site_entries(
             },
             Err(errors) => TypedSolverProblemBuild::LowerError(errors),
         };
-        entries.push(TypedSolverProblemEntry { source, build });
+        entries.push(TypedSolverProblemEntry {
+            problem_id: ConstraintProblemId(problem_id),
+            source,
+            build,
+        });
     }
 }
 
@@ -290,7 +295,8 @@ fn collect_component_randomize_sites(file: &SourceFile) -> Vec<RandomizeSite> {
         match item {
             Item::Agent(c) | Item::Env(c) | Item::Scoreboard(c) | Item::Sequencer(c) => {
                 let scope = component_field_scope([&c.items[..]]);
-                collect_component_items(&c.items, &scope, &c.name.name, source_id, &mut out);
+                let owner = crate::component_namespace::source_component_name(&c.name.name);
+                collect_component_items(&c.items, &scope, &owner, source_id, &mut out);
             }
             Item::Transactor(t) => {
                 // ONE scope across both halves, not one per half.
@@ -303,8 +309,9 @@ fn collect_component_randomize_sites(file: &SourceFile) -> Vec<RandomizeSite> {
                 // to close.
                 let active = t.when_active.as_deref().unwrap_or(&[]);
                 let scope = component_field_scope([&t.items[..], active]);
-                collect_component_items(&t.items, &scope, &t.name.name, source_id, &mut out);
-                collect_component_items(active, &scope, &t.name.name, source_id, &mut out);
+                let owner = crate::component_namespace::source_component_name(&t.name.name);
+                collect_component_items(&t.items, &scope, &owner, source_id, &mut out);
+                collect_component_items(active, &scope, &owner, source_id, &mut out);
             }
             Item::Function(f) => {
                 let mut env = BTreeMap::new();
@@ -320,6 +327,20 @@ fn collect_component_randomize_sites(file: &SourceFile) -> Vec<RandomizeSite> {
             _ => {}
         }
     }
+    // A scoped aspect can clone the same method into multiple variants. A
+    // randomize statement keeps its source site and must consume one occurrence
+    // in the identity table, regardless of which other tests apply aspects.
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|site| {
+        seen.insert((
+            site.source_id,
+            site.span.start,
+            site.span.end,
+            site.context.clone(),
+            site.target.clone(),
+            site.txn_name.clone(),
+        ))
+    });
     out
 }
 
@@ -767,7 +788,7 @@ fn collect_expr(
             collect_expr(then_branch, env, context, source_id, out);
             collect_expr(else_branch, env, context, source_id, out);
         }
-        ExprKind::RangeLit { lo, hi } => {
+        ExprKind::RangeLit { lo, hi, .. } => {
             if let Some(lo) = lo {
                 collect_expr(lo, env, context, source_id, out);
             }

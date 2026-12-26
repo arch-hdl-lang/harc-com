@@ -11,6 +11,8 @@ use std::time::Instant;
 mod trace_merge;
 mod probe_width;
 
+static WARN_BARE_RANGES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 #[derive(Parser, Debug)]
 #[command(
     name = "harc",
@@ -18,6 +20,9 @@ mod probe_width;
     about = "HARC verification language compiler"
 )]
 struct Cli {
+    /// Suppress warnings about bare `..` numeric loop and constraint sum ranges.
+    #[arg(long, global = true)]
+    allow_bare_ranges: bool,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -625,6 +630,7 @@ enum GraphCmd {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    WARN_BARE_RANGES.store(!cli.allow_bare_ranges, AtomicOrdering::Relaxed);
     match cli.cmd {
         Cmd::Check { files, ast, integer_semantics } => learn_wrap(&files, || {
             cmd_check(files.clone(), ast, integer_semantics == IntegerSemantics::Sv)
@@ -1495,18 +1501,26 @@ fn require_input_file(path: &std::path::Path, flag: Option<&str>) -> Result<()> 
 
 fn parse_file(path: &PathBuf) -> Result<harc::ast::SourceFile> {
     let src = read_source_file(path, None)?;
-    harc::parser::parse_source_named(path.display().to_string(), &src).map_err(|e| {
-        Report::new(e).with_source_code(NamedSource::new(path.display().to_string(), src))
-    })
+    parse_file_source(path, &src)
 }
 
 fn parse_file_source(path: &PathBuf, src: &str) -> Result<harc::ast::SourceFile> {
-    harc::parser::parse_source_named(path.display().to_string(), src).map_err(|e| {
-        Report::new(e).with_source_code(NamedSource::new(
-            path.display().to_string(),
-            src.to_string(),
-        ))
-    })
+    let (file, loops, sums) = harc::parser::parse_source_with_range_diagnostics(path.display().to_string(), src).map_err(|e| {
+        Report::new(e).with_source_code(NamedSource::new(path.display().to_string(), src.to_string()))
+    })?;
+    if WARN_BARE_RANGES.load(AtomicOrdering::Relaxed) {
+        for (span, sum) in loops.into_iter().map(|s| (s, false)).chain(sums.into_iter().map(|s| (s, true))) {
+            let prefix = &src[..span.start as usize];
+            let line = prefix.bytes().filter(|b| *b == b'\n').count() + 1;
+            let column = prefix.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+            if sum {
+                eprintln!("{}:{line}:{column}: warning[bare-range]: bare `..` in a constraint sum now includes the upper endpoint. Use `..=` for the current inclusive sum or `..<` for the previous half-open sum. Suppress with --allow-bare-ranges.", path.display());
+                continue;
+            }
+            eprintln!("{}:{line}:{column}: warning[bare-range]: `..` includes the upper bound (changed from half-open in June 2026); replace `..` with `..=` to preserve endpoint inclusion, or use `..<` to exclude the upper bound. Suppress with --allow-bare-ranges.", path.display());
+        }
+    }
+    Ok(file)
 }
 
 fn validate_semantics_mode(file: &harc::ast::SourceFile, sv_integer_locals: bool) -> Result<()> {
@@ -1683,6 +1697,31 @@ fn report_component_copy_warnings(files: &[harc::ast::SourceFile]) {
     }
 }
 
+fn validate_component_bindings(file: &harc::ast::SourceFile) -> Result<()> {
+    // Binding analysis uses resolved component paths and the same CFG as
+    // simulation. Check only its diagnostic here: check also accepts
+    // declarations and constructs outside the simulator subset.
+    fn declares_component_ref(item: &harc::ast::Item) -> bool {
+        use harc::ast::{ComponentItem, ExtendBody, Item};
+        let is_ref = |item: &ComponentItem| matches!(item, ComponentItem::Field(f) if f.is_ref);
+        match item {
+            Item::Agent(c) | Item::Env(c) | Item::Scoreboard(c) | Item::Sequencer(c) => c.items.iter().any(is_ref),
+            Item::Transactor(c) => c.items.iter().any(is_ref) || c.when_active.as_ref().is_some_and(|items| items.iter().any(is_ref)),
+            Item::Package(p) => p.items.iter().any(declares_component_ref),
+            Item::Extend(e) => matches!(&e.body, ExtendBody::Component(items) if items.iter().any(is_ref)),
+            _ => false,
+        }
+    }
+    if file.items.iter().any(declares_component_ref) && file.items.iter().any(|i| matches!(i, harc::ast::Item::Test(_))) {
+        if let Err(harc::ir::lower::LowerError::UnboundComponentRef(message)) =
+            harc::ir::lower::lower_program(file)
+        {
+            return Err(miette::miette!("{message}"));
+        }
+    }
+    Ok(())
+}
+
 fn cmd_check(files: Vec<PathBuf>, ast: bool, sv_sizing: bool) -> Result<()> {
     let mut total_items = 0;
     let mut parsed_files = Vec::with_capacity(files.len());
@@ -1697,8 +1736,9 @@ fn cmd_check(files: Vec<PathBuf>, ast: bool, sv_sizing: bool) -> Result<()> {
         }
         parsed_files.push(parsed);
     }
-    // Qualified `extend` targets resolve across the explicit input files.
-    // Imported declarations are additionally validated by language merging.
+    let extra = resolve_use_imports(&parsed_files, files.first())?;
+    parsed_files.extend(extra);
+    // Resolve qualified extends against explicit and strictly imported sources.
     let all: Vec<&harc::ast::SourceFile> = parsed_files.iter().collect();
     if let Err(e) = harc::codegen::merge::validate_extend_targets(&all) {
         let source = all.iter().find_map(|f| f.source_for_id(e.source)).cloned();
@@ -1710,12 +1750,11 @@ fn cmd_check(files: Vec<PathBuf>, ast: bool, sv_sizing: bool) -> Result<()> {
             None => report,
         });
     }
-    let extra = resolve_use_imports(&parsed_files, files.first())?;
-    parsed_files.extend(extra);
     report_component_copy_warnings(&parsed_files);
     let merged =
         harc::codegen::merge::merge_for_check(parsed_files).map_err(|e| miette::miette!("{e}"))?;
     validate_semantics_mode(&merged, sv_sizing)?;
+    validate_component_bindings(&merged)?;
     if sv_sizing {
         let program = report_lowering(&merged, harc::ir::lower::lower_program_sv_preview(&merged))?;
         let report = harc::ir::passes::sv_integer_sizing::run(&program);
@@ -1794,7 +1833,7 @@ fn cmd_dump_ir(files: Vec<PathBuf>, pass: Option<String>, profile: Option<String
     let merged = if sv_sizing {
         harc::codegen::merge::merge_for_check(all_files)
     } else {
-        harc::codegen::merge::merge_for_sim(all_files, None)
+        harc::codegen::merge::merge_for_analysis(all_files, None)
     }.map_err(|e| miette::miette!("{e}"))?;
     validate_semantics_mode(&merged, sv_sizing)?;
     let prog = if sv_sizing {
@@ -2998,7 +3037,7 @@ fn cmd_sim(
     let parse_elapsed = parse_elapsed + imports_started.elapsed();
 
     let merge_started = Instant::now();
-    let merged = harc::codegen::merge::merge_for_sim(all_files, test.as_deref())
+    let merged = harc::codegen::merge::merge_for_analysis(all_files, test.as_deref())
         .map_err(|e| miette::miette!("{}", e))?;
     validate_semantics_mode(&merged, sv_integer_semantics)?;
     let merge_elapsed = merge_started.elapsed();
@@ -3283,6 +3322,11 @@ fn cmd_sim(
         dut_bus_port_overrides,
         cosim: cosim_opts.clone(),
     };
+    // The legacy emitter does not lower through TB-IR itself. Apply the
+    // shared binding check before either legacy layout emits code.
+    if matches!(codegen, CodegenKind::V1) {
+        validate_component_bindings(&codegen_source)?;
+    }
     let mut cpp_paths = Vec::new();
     let mut probe_stub_path = None;
     let mut runtime_headers_published = false;

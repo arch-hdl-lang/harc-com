@@ -124,7 +124,10 @@ pub(crate) fn plan_tbir_randomize_emission(
         });
     }
 
-    let mut all_cells = emitter.all_cells().to_vec();
+    let mut all_cells = site_states
+        .iter()
+        .flat_map(|state| state.cells.iter().cloned())
+        .collect::<Vec<_>>();
     all_cells.sort_by(|lhs, rhs| lhs.tag.cmp(&rhs.tag));
     all_cells
         .dedup_by(|lhs, rhs| lhs.tag == rhs.tag && lhs.ctype == rhs.ctype && lhs.init == rhs.init);
@@ -329,7 +332,7 @@ fn txn_body_has_solver_policy(
 ) -> bool {
     items.iter().any(|item| match item {
         TxnBodyItem::Field(f) => txn_field_has_solver_policy(f, enum_names),
-        TxnBodyItem::When(w) => txn_body_has_solver_policy(&w.items, enum_names),
+        TxnBodyItem::When(_) => true,
         TxnBodyItem::Keep(_) => false,
     })
 }
@@ -419,6 +422,27 @@ end transactor X
         );
 
         assert!(uses_constraint_solver(&file));
+    }
+
+    #[test]
+    fn cloned_lifecycle_sites_each_declare_their_runtime_cells() {
+        let file = parse(include_str!("../../tests/fixtures/tb_lifecycle_rand_suspend_test.harc"));
+        let program = crate::ir::lower::lower_program(&file).expect("lower lifecycle clones");
+        let opts = crate::codegen::emission::EmitOpts::default();
+        let plan = plan_tbir_randomize_emission(&file, &opts, &program.constraint_sites, 3)
+            .expect("render lifecycle clones");
+        let mut native =
+            crate::codegen::native::randomize_renderer::NativeRandomizeEmitter::new(&file, &opts);
+        native.configure_tbir_capsule();
+        let mut seen = std::collections::HashSet::new();
+        let mut has_clone = false;
+        for (site, state) in program.constraint_sites.iter().zip(&plan.site_states) {
+            has_clone |= !seen.insert(site.source_id);
+            assert_eq!(state.cells.iter().filter(|cell| cell.ctype == "HarcZ3ContextCache").count(), 1);
+            let (_, native_cells) = native.emit_site(site, 3, true).expect("native site");
+            assert_eq!(state.cells, native_cells);
+        }
+        assert!(has_clone, "fixture must exercise repeated source identities");
     }
 
     #[test]

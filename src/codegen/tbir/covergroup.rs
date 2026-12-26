@@ -153,6 +153,11 @@ struct CoverWidths<'a> {
     hook_types: &'a HashMap<String, IrType>,
 }
 
+pub(crate) fn hook_field_key(param: &str, field: &str, indexed: bool) -> String {
+    let suffix = if indexed { "[]" } else { "" };
+    format!("{param}.{field}{suffix}")
+}
+
 fn cover_type_width(ty: &IrType) -> Option<u32> {
     match ty {
         // Widthless scalar types use the compiler's 64-bit host ABI.
@@ -180,9 +185,9 @@ fn cover_expr_width(e: &Expr, widths: &CoverWidths<'_>) -> Option<u32> {
                 .filter(|width| *width != u32::MAX),
         },
         Expr::CovHookArg { param } => widths.hook_types.get(param).and_then(cover_type_width),
-        Expr::CovHookParam { param, field, .. } => widths
+        Expr::CovHookParam { param, field, index } => widths
             .hook_types
-            .get(&format!("{param}.{field}"))
+            .get(&hook_field_key(param, field, index.is_some()))
             .and_then(cover_type_width),
         Expr::Unary(UnOp::Not, _) => Some(1),
         Expr::Unary(UnOp::BitNotHost, _) => None,
@@ -271,12 +276,41 @@ fn cover_expr_signed(e: &Expr, widths: &CoverWidths<'_>) -> bool {
             .hook_types
             .get(param)
             .is_some_and(|ty| matches!(ty, IrType::SInt(_))),
-        Expr::CovHookParam { param, field, .. } => widths
+        Expr::CovHookParam { param, field, index } => widths
             .hook_types
-            .get(&format!("{param}.{field}"))
+            .get(&hook_field_key(param, field, index.is_some()))
             .is_some_and(|ty| matches!(ty, IrType::SInt(_))),
         _ => false,
     }
+}
+
+/// Use the same sampler shape in the source checker and the emitter.
+pub(crate) fn source_coverpoint_shape(
+    target: &Expr,
+    hook_types: &HashMap<String, IrType>,
+) -> Option<(u32, bool)> {
+    if coverpoint_reads_port(target) {
+        return None;
+    }
+    let widths = CoverWidths {
+        prog: &TbProgram::default(),
+        lanes: &HashMap::new(),
+        ports: &HashMap::new(),
+        dut_access: None,
+        hook_types,
+    };
+    Some((
+        cover_expr_width(target, &widths)?,
+        cover_expr_signed(target, &widths),
+    ))
+}
+
+fn coverpoint_reads_port(target: &Expr) -> bool {
+    let mut reads_port = false;
+    crate::ir::visit::walk_expr(target, &mut |expr| {
+        reads_port |= matches!(expr, Expr::Port(_) | Expr::PortSnapshotLane { .. });
+    });
+    reads_port
 }
 
 fn has_unresolved_arch_width(e: &Expr, widths: &CoverWidths<'_>) -> bool {
@@ -307,7 +341,7 @@ fn has_unresolved_arch_width(e: &Expr, widths: &CoverWidths<'_>) -> bool {
         // needing the source's parameter-dependent packed width. Other casts
         // (especially sign extension) still need that width.
         Expr::WidthCast {
-            kind: WidthCastKind::Trunc | WidthCastKind::Resize,
+            kind: WidthCastKind::Trunc | WidthCastKind::TruncMethod | WidthCastKind::Resize,
             ..
         }
         | Expr::BitSlice { .. } => false,
@@ -945,13 +979,11 @@ fn cover_width_cast_cpp(
         let shaped = crate::ir::lower::covergroups::signed_resize(inner.clone(), width, sw);
         return cover_expr_cpp(&shaped, widths);
     }
-    // Lowering runs the direction check whenever it knows the receiver
-    // width; for a receiver only the emitter can size, run it here so
-    // `u.zext<8>()` on a `uint<16>` hook parameter is the same error as in
-    // procedural code instead of a silent truncation.
+    // Lowering already checked known receiver widths. When the width is
+    // only available here, enforce the same rule for source width methods.
     if let (None, Some(sw)) = (src_width, effective_src) {
         if let Some(why) =
-            crate::ir::lower::covergroups::late_extension_direction_violation(kind, width, sw)
+            crate::ir::lower::covergroups::late_width_method_direction_violation(kind, width, sw)
         {
             return Err(EmitError(format!("covergroup coverpoint {why}")));
         }
@@ -959,11 +991,11 @@ fn cover_width_cast_cpp(
     let e = cover_expr_cpp(inner, widths)?;
     let src_width = match kind {
         WidthCastKind::Zext | WidthCastKind::Sext => effective_src,
-        WidthCastKind::Trunc | WidthCastKind::Resize => src_width,
+        WidthCastKind::Trunc | WidthCastKind::TruncMethod | WidthCastKind::Resize => src_width,
     };
     if let Some(words) = super::wide_scalar_words(width) {
         return Ok(match kind {
-            WidthCastKind::Trunc => {
+            WidthCastKind::Trunc | WidthCastKind::TruncMethod => {
                 format!("harc_rt::harc_wide_trunc<{words}>({e}, {width})")
             }
             WidthCastKind::Zext => match src_width {
@@ -1006,7 +1038,7 @@ fn cover_width_cast_cpp(
         None => plain_cast(e),
     };
     Ok(match kind {
-        WidthCastKind::Trunc => trunc_shape(&e),
+        WidthCastKind::Trunc | WidthCastKind::TruncMethod => trunc_shape(&e),
         WidthCastKind::Zext => zext_shape(&e),
         WidthCastKind::Sext => match src_width {
             // `sw == width` is the `as sint<W>` cast: take the low `W` bits
@@ -1106,25 +1138,38 @@ fn wide_bin_membership(
         let (lhs, rhs, width, signed) = operands(b)?;
         Ok(match (op, signed) {
             (BinOp::Eq, _) => format!("({lhs} == {rhs})"),
+            (BinOp::Lt, true) => format!("harc_rt::harc_wide_slt({lhs}, {rhs}, {width})"),
+            (BinOp::Lt, false) => format!("({lhs} < {rhs})"),
             (BinOp::Ge, true) => format!("(!harc_rt::harc_wide_slt({lhs}, {rhs}, {width}))"),
             (BinOp::Le, true) => format!("(!harc_rt::harc_wide_slt({rhs}, {lhs}, {width}))"),
             (BinOp::Ge, false) => format!("({lhs} >= {rhs})"),
             (BinOp::Le, false) => format!("({lhs} <= {rhs})"),
-            _ => unreachable!("bin membership compares with ==, >= or <="),
+            _ => unreachable!("bin membership compares with ==, >=, < or <="),
         })
     };
     let mut parts = Vec::with_capacity(values.len());
     for v in values {
         parts.push(match v {
             CovBinValue::Eq(x) => compare(x, BinOp::Eq)?,
-            CovBinValue::Range { lo, hi } => match (lo, hi) {
-                (Some(l), Some(h)) => {
-                    format!("({} && {})", compare(l, BinOp::Ge)?, compare(h, BinOp::Le)?)
+            CovBinValue::Range {
+                lo,
+                hi,
+                upper_exclusive,
+            } => {
+                let upper_op = if *upper_exclusive {
+                    BinOp::Lt
+                } else {
+                    BinOp::Le
+                };
+                match (lo, hi) {
+                    (Some(l), Some(h)) => {
+                        format!("({} && {})", compare(l, BinOp::Ge)?, compare(h, upper_op)?)
+                    }
+                    (Some(l), None) => compare(l, BinOp::Ge)?,
+                    (None, Some(h)) => compare(h, upper_op)?,
+                    (None, None) => "true".to_string(),
                 }
-                (Some(l), None) => compare(l, BinOp::Ge)?,
-                (None, Some(h)) => compare(h, BinOp::Le)?,
-                (None, None) => "true".to_string(),
-            },
+            }
         });
     }
     Ok(format!("({})", parts.join(" || ")))
@@ -1273,15 +1318,61 @@ fn bin_membership(
                     )
                 )
             }
-            CovBinValue::Range { lo, hi } => match (lo, hi) {
-                (Some(l), Some(h)) => {
-                    let lo = bound(l)?;
-                    let hi = bound(h)?;
-                    format!(
-                        "({} && {})",
+            CovBinValue::Range {
+                lo,
+                hi,
+                upper_exclusive,
+            } => {
+                let upper_op = if *upper_exclusive {
+                    BinOp::Lt
+                } else {
+                    BinOp::Le
+                };
+                match (lo, hi) {
+                    (Some(l), Some(h)) => {
+                        let lo = bound(l)?;
+                        let hi = bound(h)?;
+                        format!(
+                            "({} && {})",
+                            compare(
+                                "_v".to_string(),
+                                lo,
+                                match l {
+                                    CovBinBound::Runtime(expr) => Some(expr),
+                                    CovBinBound::Const(_) | CovBinBound::ConstSigned(_) => None,
+                                },
+                                match l {
+                                    CovBinBound::ConstSigned(_) => Some(64),
+                                    CovBinBound::Const(value) if *value <= i64::MAX as u64 =>
+                                        Some(64),
+                                    _ => None,
+                                },
+                                BinOp::Ge,
+                                signed_common_width(l),
+                            ),
+                            compare(
+                                "_v".to_string(),
+                                hi,
+                                match h {
+                                    CovBinBound::Runtime(expr) => Some(expr),
+                                    CovBinBound::Const(_) | CovBinBound::ConstSigned(_) => None,
+                                },
+                                match h {
+                                    CovBinBound::ConstSigned(_) => Some(64),
+                                    CovBinBound::Const(value) if *value <= i64::MAX as u64 =>
+                                        Some(64),
+                                    _ => None,
+                                },
+                                upper_op,
+                                signed_common_width(h),
+                            )
+                        )
+                    }
+                    (Some(l), None) => format!(
+                        "{}",
                         compare(
                             "_v".to_string(),
-                            lo,
+                            bound(l)?,
                             match l {
                                 CovBinBound::Runtime(expr) => Some(expr),
                                 CovBinBound::Const(_) | CovBinBound::ConstSigned(_) => None,
@@ -1293,10 +1384,13 @@ fn bin_membership(
                             },
                             BinOp::Ge,
                             signed_common_width(l),
-                        ),
+                        )
+                    ),
+                    (None, Some(h)) => format!(
+                        "{}",
                         compare(
                             "_v".to_string(),
-                            hi,
+                            bound(h)?,
                             match h {
                                 CovBinBound::Runtime(expr) => Some(expr),
                                 CovBinBound::Const(_) | CovBinBound::ConstSigned(_) => None,
@@ -1306,49 +1400,13 @@ fn bin_membership(
                                 CovBinBound::Const(value) if *value <= i64::MAX as u64 => Some(64),
                                 _ => None,
                             },
-                            BinOp::Le,
+                            upper_op,
                             signed_common_width(h),
                         )
-                    )
+                    ),
+                    (None, None) => "(true)".to_string(),
                 }
-                (Some(l), None) => format!(
-                    "{}",
-                    compare(
-                        "_v".to_string(),
-                        bound(l)?,
-                        match l {
-                            CovBinBound::Runtime(expr) => Some(expr),
-                            CovBinBound::Const(_) | CovBinBound::ConstSigned(_) => None,
-                        },
-                        match l {
-                            CovBinBound::ConstSigned(_) => Some(64),
-                            CovBinBound::Const(value) if *value <= i64::MAX as u64 => Some(64),
-                            _ => None,
-                        },
-                        BinOp::Ge,
-                        signed_common_width(l),
-                    )
-                ),
-                (None, Some(h)) => format!(
-                    "{}",
-                    compare(
-                        "_v".to_string(),
-                        bound(h)?,
-                        match h {
-                            CovBinBound::Runtime(expr) => Some(expr),
-                            CovBinBound::Const(_) | CovBinBound::ConstSigned(_) => None,
-                        },
-                        match h {
-                            CovBinBound::ConstSigned(_) => Some(64),
-                            CovBinBound::Const(value) if *value <= i64::MAX as u64 => Some(64),
-                            _ => None,
-                        },
-                        BinOp::Le,
-                        signed_common_width(h),
-                    )
-                ),
-                (None, None) => "(true)".to_string(),
-            },
+            }
         };
         parts.push(part);
     }
@@ -1667,39 +1725,28 @@ fn sample_body(
         // A bare DUT-port read is width-erased (its value can exceed its
         // port width once composed, `(dut.en << 1)`), so only a point
         // that reads no port has a declared type to judge against.
-        let mut reads_port = false;
-        crate::ir::visit::walk_expr(&p.target, &mut |e| {
-            reads_port |= matches!(e, Expr::Port(_) | Expr::PortSnapshotLane { .. });
-        });
-        if let Some(width) = target_width.filter(|_| !reads_port) {
+        if let Some(width) = target_width.filter(|_| !coverpoint_reads_port(&p.target)) {
             let signed = cover_expr_signed(&p.target, widths);
             for b in &p.bins {
                 for value in &b.values {
                     let bounds: Vec<&CovBinBound> = match value {
                         CovBinValue::Eq(x) => vec![x],
-                        CovBinValue::Range { lo, hi } => lo.iter().chain(hi.iter()).collect(),
+                        CovBinValue::Range { lo, hi, .. } => lo.iter().chain(hi.iter()).collect(),
                     };
                     for bound in bounds {
-                        let exact = match bound {
-                            CovBinBound::Const(v) => {
-                                crate::exact_int::ExactInt::from_bits(*v, false)
-                            }
-                            CovBinBound::ConstSigned(v) => {
-                                crate::exact_int::ExactInt::from_bits(*v as u64, true)
-                            }
-                            CovBinBound::Runtime(_) => continue,
+                        let Some(exact) = crate::ir::lower::covergroups::constant_bin_bound(bound)
+                        else {
+                            continue;
                         };
-                        if !exact.fits(width, signed) {
-                            return Err(EmitError(format!(
-                                "covergroup `{}` point `{}` bin `{}`: the bin value {exact} does \
-                                 not fit the coverpoint's type `{}<{width}>`. A bin value is \
-                                 compared with the sample, so it must fit the coverpoint's type \
-                                 (strict fit).",
-                                schema.name,
-                                p.name,
-                                b.name,
-                                if signed { "sint" } else { "uint" },
-                            )));
+                        if let Some(message) = crate::ir::lower::covergroups::bin_fit_error(
+                            &schema.name,
+                            &p.name,
+                            &b.name,
+                            &exact,
+                            width,
+                            signed,
+                        ) {
+                            return Err(EmitError(message));
                         }
                     }
                 }
@@ -1826,7 +1873,10 @@ pub(super) fn hook_sampler_registration(
         hook_types.insert(param.name.clone(), param.ty.clone());
         if let IrType::Record(record) = &param.ty {
             for field in &prog.records[record.index()].fields {
-                hook_types.insert(format!("{}.{}", param.name, field.name), field.ty.clone());
+                hook_types.insert(
+                    hook_field_key(&param.name, &field.name, field.vec_len.is_some()),
+                    field.ty.clone(),
+                );
             }
         }
     }

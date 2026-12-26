@@ -98,12 +98,7 @@ fn build_randomize_emitter(file: &SourceFile, opts: &EmitOpts) -> Emitter {
         std::collections::HashMap::new();
     let const_widths: std::collections::HashMap<String, u32> = consts
         .iter()
-        .filter_map(|(name, constant)| {
-            constant
-                .width
-                .or_else(|| literal_operand_bit_width(&constant.literal))
-                .map(|width| (name.clone(), width))
-        })
+        .map(|(name, constant)| (name.clone(), constant.operand_width()))
         .collect();
     for item in &file.items {
         match item {
@@ -272,7 +267,8 @@ impl NativeRandomizeEmitter {
         self.emitter.out.clear();
         self.emitter.errors.clear();
         self.emitter.current_source_id = site.source_id;
-        let cell_start = self.emitter.per_run_cells.len();
+        // Each rendered site owns its complete set of runtime cells.
+        self.emitter.per_run_cells.clear();
         self.emitter.emit_randomize_for_site(site, depth);
         if let Some(error) = self.emitter.errors.first() {
             return Err(EmitError(format!(
@@ -287,7 +283,7 @@ impl NativeRandomizeEmitter {
                 &format!("{}.rng.next()", TBIR_RANDOMIZE_CONTEXT_SENTINEL),
             );
         }
-        Ok((snippet, self.emitter.per_run_cells[cell_start..].to_vec()))
+        Ok((snippet, self.emitter.per_run_cells.clone()))
     }
 
     #[cfg(test)]
@@ -748,6 +744,7 @@ impl Emitter {
                 ExprKind::RangeLit {
                     lo: Some(lo),
                     hi: Some(hi),
+                    ..
                 } => {
                     write!(self.out, "{{(int64_t)(").ok();
                     self.emit_expr(lo);

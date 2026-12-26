@@ -1,0 +1,56 @@
+transaction Conflict
+    f0 : uint<8> with [range(0, 15)]
+    f1 : uint<8> with [range(0, 15)]
+    f2 : uint<8> with [range(0, 15)]
+    f3 : uint<8> with [range(0, 15)]
+    f4 : uint<8> with [range(0, 15)]
+    f5 : uint<8> with [range(0, 15)]
+    f6 : uint<8> with [range(0, 15)]
+    f7 : uint<8> with [range(0, 15)]
+    f8 : uint<8> with [range(0, 15)]
+    f9 : uint<8> with [range(0, 15)]
+    f10 : uint<8> with [range(0, 15)]
+    f11 : uint<8> with [range(0, 15)]
+    f12 : uint<8> with [range(0, 15)]
+    f13 : uint<8> with [range(0, 15)]
+    f14 : uint<8> with [range(0, 15)]
+    f15 : uint<8> with [range(0, 15)]
+    keep f0 + f1 == 15
+    keep f0 + f2 == 15
+    keep f0 + f3 == 15
+    keep f4 + f5 == 15
+    keep f4 + f6 == 15
+    keep f4 + f7 == 15
+    keep f8 + f9 == 15
+    keep f8 + f10 == 15
+    keep f8 + f11 == 15
+    keep f12 + f13 == 15
+    keep f12 + f14 == 15
+    keep f12 + f15 == 15
+end transaction Conflict
+
+testbench ConflictTb
+    dut : Top
+end testbench ConflictTb
+
+impl ConflictTest for ConflictTb
+    run
+        for i in 0 ..= 1499
+            let t : Conflict
+            randomize(t)
+            assert t.f0 + t.f1 == 15 else fail("invalid complementary pair")
+            assert t.f0 + t.f2 == 15 else fail("invalid complementary pair")
+            assert t.f0 + t.f3 == 15 else fail("invalid complementary pair")
+            assert t.f4 + t.f5 == 15 else fail("invalid complementary pair")
+            assert t.f4 + t.f6 == 15 else fail("invalid complementary pair")
+            assert t.f4 + t.f7 == 15 else fail("invalid complementary pair")
+            assert t.f8 + t.f9 == 15 else fail("invalid complementary pair")
+            assert t.f8 + t.f10 == 15 else fail("invalid complementary pair")
+            assert t.f8 + t.f11 == 15 else fail("invalid complementary pair")
+            assert t.f12 + t.f13 == 15 else fail("invalid complementary pair")
+            assert t.f12 + t.f14 == 15 else fail("invalid complementary pair")
+            assert t.f12 + t.f15 == 15 else fail("invalid complementary pair")
+        end for
+        wait 1 cycle
+    end run
+end impl ConflictTest

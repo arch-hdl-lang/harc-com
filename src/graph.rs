@@ -1796,7 +1796,7 @@ fn index_expr(builder: &mut GraphBuilder, owner: &str, expr: &Expr, file: &Parse
             index_expr(builder, owner, then_branch, file);
             index_expr(builder, owner, else_branch, file);
         }
-        ExprKind::RangeLit { lo, hi } => {
+        ExprKind::RangeLit { lo, hi, .. } => {
             if let Some(e) = lo {
                 index_expr(builder, owner, e, file);
             }

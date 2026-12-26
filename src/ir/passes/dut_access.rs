@@ -18,6 +18,7 @@ fn collect_component_covergroups(
         ))
     })?;
     for field in &schema.fields {
+        if field.is_ref { continue; }
         match &field.kind {
             crate::ir::ComponentFieldKind::Covgroup { covgroup } => {
                 out.insert(*covgroup);
@@ -71,7 +72,7 @@ fn record_covergroup_reads_at(
                             expr,
                         )?;
                     }
-                    crate::ir::CovBinValue::Range { lo, hi } => {
+                    crate::ir::CovBinValue::Range { lo, hi, .. } => {
                         for bound in [lo, hi].into_iter().flatten() {
                             if let crate::ir::CovBinBound::Runtime(expr) = bound {
                                 record_expr_reads_at(
@@ -1134,7 +1135,7 @@ fn analyze_impl(
                                 expr,
                             )?;
                         }
-                        crate::ir::CovBinValue::Range { lo, hi } => {
+                        crate::ir::CovBinValue::Range { lo, hi, .. } => {
                             for bound in [lo, hi].into_iter().flatten() {
                                 if let crate::ir::CovBinBound::Runtime(expr) = bound {
                                     record_expr_reads_at(
@@ -1186,9 +1187,7 @@ fn analyze_impl(
                     if expression.ty.signed { IrType::SInt(Some(expression.ty.width)) }
                     else { IrType::UInt(Some(expression.ty.width)) }
                 };
-                let sv_write_type = function.sv_writes.as_ref().and_then(|rows| rows.iter().find(|row| {
-                    row.block.index() == block_index && row.statement == Some(statement)
-                })).map(|row| resolved_type(&row.expression));
+                let sv_write_type = prepared_sv_write_type(function, block_index, statement);
                 match stmt {
                     Stmt::DutWrite(port, value) => record_use(
                         prog,
@@ -1618,6 +1617,22 @@ fn propagate_inferred_local_types(
     }
 }
 
+fn prepared_sv_write_type(
+    function: &crate::ir::TbFunction,
+    block: usize,
+    statement: usize,
+) -> Option<IrType> {
+    let row = function.sv_writes.as_ref()?.iter().find(|row| {
+        row.block.index() == block && row.statement == Some(statement)
+    })?;
+    let ty = row.expression.ty;
+    Some(if ty.signed {
+        IrType::SInt(Some(ty.width))
+    } else {
+        IrType::UInt(Some(ty.width))
+    })
+}
+
 fn validate_resolved_scalar_uses(
     prog: &TbProgram,
     interface: &DutInterfaceCatalog,
@@ -1669,7 +1684,7 @@ fn validate_resolved_scalar_uses(
     }
     for function in &prog.functions {
         for (block_index, block) in function.blocks.iter().enumerate() {
-            for stmt in &block.stmts {
+            for (statement, stmt) in block.stmts.iter().enumerate() {
                 validate_resolved_statement_sinks(
                     prog,
                     function,
@@ -1714,35 +1729,50 @@ fn validate_resolved_scalar_uses(
                                     "has no resolved scalar destination type",
                                 )
                             })?;
-                        if let Some(rows) = &function.sv_writes {
-                            let row = rows.iter().find(|row| row.block.index() == block_index
-                                && row.statement.is_some_and(|i| std::ptr::eq(&block.stmts[i], stmt)))
-                                .ok_or_else(|| use_error(function.id, &function.name, block_index, port, "missing prepared SV write"))?;
-                            let converted = if row.expression.ty.signed { IrType::SInt(Some(row.expression.ty.width)) }
-                                else { IrType::UInt(Some(row.expression.ty.width)) };
-                            if converted != destination && !(destination == IrType::Bool && converted == IrType::UInt(Some(1))) {
-                                return Err(use_error(function.id, &function.name, block_index, port, "prepared SV write type mismatch"));
+                        if let Some(actual) =
+                            prepared_sv_write_type(function, block_index, statement)
+                        {
+                            if actual != destination
+                                && !(destination == IrType::Bool && actual == IrType::UInt(Some(1)))
+                            {
+                                return Err(use_error(
+                                    function.id,
+                                    &function.name,
+                                    block_index,
+                                    port,
+                                    &format!(
+                                        "SV write conversion type {actual:?} does not match destination type {destination:?}"
+                                    ),
+                                ));
                             }
-                            continue;
-                        }
-                        validate_contextual_scalar_value(
-                            prog,
-                            function,
-                            value,
-                            &destination,
-                            interface,
-                            entries,
-                            inferred,
-                        )
-                        .map_err(|detail| {
-                            use_error(
+                        } else if function.sv_writes.is_some() {
+                            return Err(use_error(
                                 function.id,
                                 &function.name,
                                 block_index,
                                 port,
-                                &format!("has incompatible written value: {detail}"),
+                                "missing prepared SV write",
+                            ));
+                        } else {
+                            validate_contextual_scalar_value(
+                                prog,
+                                function,
+                                value,
+                                &destination,
+                                interface,
+                                entries,
+                                inferred,
                             )
-                        })?;
+                            .map_err(|detail| {
+                                use_error(
+                                    function.id,
+                                    &function.name,
+                                    block_index,
+                                    port,
+                                    &format!("has incompatible written value: {detail}"),
+                                )
+                            })?;
+                        }
                     }
                     Stmt::ComponentCall {
                         function: target,
