@@ -186,8 +186,10 @@ pub(crate) fn lower(
                     schema: target_schema,
                     capture: None,
                 })
-            } else {
+            } else if record.field(name).is_none() {
                 record_at(binding(name)?)
+            } else {
+                None
             }
         };
         let typed = match relations.lower_clause(
