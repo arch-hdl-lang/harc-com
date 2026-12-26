@@ -1745,6 +1745,14 @@ pub fn verify_program(prog: &TbProgram) -> Result<(), Vec<VerifyError>> {
             });
         }
         for field in &component.fields {
+            if field.is_const_ref && !field.is_ref {
+                errs.push(VerifyError::BadProgramRef {
+                    what: format!(
+                        "component c{ci} field `{}` is const-qualified but is not a reference",
+                        field.name
+                    ),
+                });
+            }
             if let ComponentFieldKind::Scalar { ty, default } = &field.kind {
                 check_scalar_default(
                     ty,

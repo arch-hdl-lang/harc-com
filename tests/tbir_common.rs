@@ -5881,6 +5881,7 @@ fn common_plan_rejects_a_malformed_component_dependency_cycle() {
     leaf.fields.push(harc::ir::ComponentFieldSchema {
         name: "parent".into(),
         is_ref: false,
+        is_const_ref: false,
         kind: harc::ir::ComponentFieldKind::Sub {
             component: parent,
             mode: None,
