@@ -21,6 +21,9 @@ scoreboard Board
     readonly function read_count() -> uint<32>
         return count
     end function read_count
+    readonly function read_front() -> uint<32>
+        return pending.front()
+    end function read_front
 end scoreboard Board
 
 agent Reader
@@ -66,6 +69,9 @@ impl ReadOnly for Tb
         assert pair.first.view.payload.value == 5 else fail("record field view")
         assert pair.second.view.values[0] == 7 else fail("indexed view")
         assert pair.first.view.pending.empty() else fail("queue query view")
+        board.pending.push(11)
+        assert pair.first.view.read_front() == 11 else fail("readonly queue method")
+        assert pair.first.view.pending.front() == 11 else fail("readonly queue query")
         assert pair.nested.view.alias.count == 1 else fail("nested ref view")
         let copied_payload : Payload = pair.first.view.payload
         assert payload_value(pair.first.view.payload) == copied_payload.value else fail("record copy")

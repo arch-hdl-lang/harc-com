@@ -27,9 +27,19 @@ impl PrivacyError {
 }
 
 const EVENT_TYPE: &str = "<event>";
+const DYNAMIC_LIST_TYPE: &str = "<dynamic-list>";
 
 fn named(ty: Option<&TypeExpr>) -> Option<String> {
     match ty? {
+        TypeExpr::Named { name, generics, .. }
+            if generics.len() == 1
+                && name
+                    .segments
+                    .last()
+                    .is_some_and(|item| matches!(item.name.as_str(), "list" | "List")) =>
+        {
+            Some(DYNAMIC_LIST_TYPE.to_owned())
+        }
         TypeExpr::Named { name, .. } => name.segments.last().map(|i| i.name.clone()),
         TypeExpr::Builtin {
             name: BuiltinTy::Vec,
@@ -490,7 +500,8 @@ impl Walk<'_> {
                 return true;
             }
             if let Some(element) = ty.strip_prefix("[]") { return record_has_handle(model, element, seen); }
-            if model.value_types.contains(ty) { return false; }
+            // Supported dynamic lists contain scalars or records by value.
+            if ty == DYNAMIC_LIST_TYPE || model.value_types.contains(ty) { return false; }
             if !seen.insert(ty.to_owned()) { return false; }
             if let Some(fields) = model.records.get(ty) {
                 return fields.values().flatten().any(|field_ty| record_has_handle(model, field_ty, seen));
@@ -507,10 +518,15 @@ impl Walk<'_> {
         member.is_ref.then_some((member.is_const_ref, self.const_view(target)))
     }
     fn readonly_builtin_query(&self, target: &Expr, name: &str) -> bool {
-        if !matches!(name, "size" | "empty" | "len") {
+        let size_query = matches!(name, "size" | "empty" | "len");
+        if !size_query && name != "front" {
             return false;
         }
-        if self.ty(target).is_some_and(|ty| ty.starts_with("[]")) {
+        if size_query
+            && self
+                .ty(target)
+                .is_some_and(|ty| ty.starts_with("[]") || ty == DYNAMIC_LIST_TYPE)
+        {
             return true;
         }
         if self
@@ -761,6 +777,9 @@ impl Walk<'_> {
             ExprKind::Randomize {
                 target, with_body, ..
             } => {
+                if self.const_view(target) {
+                    self.const_error(target.span, "randomize");
+                }
                 self.expr(target);
                 for x in with_body {
                     self.expr(x);
@@ -1058,7 +1077,7 @@ impl Walk<'_> {
                 target, with_body, ..
             } => {
                 if self.const_view(target) {
-                    self.const_error(target.span, "randomize through a const receiver");
+                    self.const_error(target.span, "randomize");
                 }
                 self.expr(target);
                 for e in with_body {

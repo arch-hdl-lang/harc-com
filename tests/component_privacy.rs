@@ -342,6 +342,26 @@ fn readonly_methods_reject_implicit_dut_mutation() {
 }
 
 #[test]
+fn readonly_methods_reject_randomizing_receiver_fields_in_expressions() {
+    let source = r#"
+transaction Packet
+    value : uint<8>
+end transaction Packet
+agent Driver
+    packet : Packet
+    readonly function trial() -> bool
+        return randomize(packet)
+    end function trial
+end agent Driver
+"#;
+    let err = component_privacy::validate(&[parse("driver.harc", source)]).unwrap_err();
+    assert!(
+        err.message.contains("cannot randomize through a readonly receiver"),
+        "{err:?}"
+    );
+}
+
+#[test]
 fn readonly_extension_keeps_its_receiver_contract() {
     let extension = r#"
 extend Target

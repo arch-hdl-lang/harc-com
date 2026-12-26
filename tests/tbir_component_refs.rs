@@ -82,6 +82,38 @@ fn const_ref_reads_and_const_to_const_binding_work() {
 }
 
 #[test]
+fn readonly_method_can_inspect_dynamic_list_fields() {
+    let source = r#"
+transaction Packet
+    values : list<uint<8>>
+end transaction Packet
+scoreboard Board
+    packet : Packet
+    readonly function list_size() -> uint<32>
+        return packet.values.len()
+    end function list_size
+end scoreboard Board
+agent Viewer
+    view : const ref Board
+end agent Viewer
+test Inspect
+    let dut : Top
+    let board : Board
+    let viewer : Viewer
+    run
+        viewer.view = ref board
+        assert viewer.view.list_size() == 0
+        assert viewer.view.packet.values.empty()
+    end run
+end test Inspect
+"#;
+    let file = merged(source);
+    let program = lower::lower_program(&file).unwrap();
+    verify::verify_program(&program).unwrap();
+    tbir::emit(&program, &file, &cpp_tb::EmitOpts::default()).unwrap();
+}
+
+#[test]
 fn const_ref_allows_read_only_handler_triggers() {
     let source = include_str!("fixtures/const_ref_test.harc")
         .replace("    count : uint<32>", "    count : uint<32>\n    flag : bool")
@@ -130,6 +162,19 @@ fn const_ref_capability_escapes_are_rejected_before_codegen() {
                 "board.increment()",
                 "pair.first.view.pending.push(4)",
             ),
+            "call a method or emit an event through a `const ref`",
+        ),
+        (
+            const_source.replace(
+                "board.increment()",
+                "let removed = pair.first.view.pending.pop()",
+            ),
+            "call a method or emit an event through a `const ref`",
+        ),
+        (
+            const_source
+                .replace("function size", "function front")
+                .replace("board.increment()", "pair.first.view.front()"),
             "call a method or emit an event through a `const ref`",
         ),
         (
