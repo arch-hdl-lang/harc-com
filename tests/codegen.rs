@@ -7567,6 +7567,36 @@ end test B"#,
 }
 
 #[test]
+fn v1_common_split_readonly_method_signatures_agree() {
+    let source = r#"
+agent Counter
+    count : uint<32>
+    readonly function read() -> uint<32>
+        return count
+    end function read
+end agent Counter
+test Readonly
+    let dut : Top
+    let counter : Counter
+    run
+        assert counter.read() == 0
+    end run
+end test Readonly
+"#;
+    let parsed = parse_source(source).unwrap();
+    let merged = merge::merge_for_sim(vec![parsed], None).unwrap();
+    let emitted =
+        cpp_tb::emit_common_split(&merged, cpp_tb::EmitOpts::default(), "suite__", &[]).unwrap();
+    let output = emitted
+        .files
+        .iter()
+        .map(|file| file.contents.as_str())
+        .collect::<String>();
+    assert!(output.contains("Counter_read(const Counter& self);"));
+    assert!(output.contains("HarcSuiteGlue::Counter_read(const Counter& self)"));
+}
+
+#[test]
 fn v1_common_split_rejects_partial_probes_in_shared_methods() {
     for (label, method) in [
         (

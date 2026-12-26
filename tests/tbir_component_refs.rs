@@ -78,6 +78,39 @@ fn const_ref_reads_and_const_to_const_binding_work() {
     assert!(cpp.contains("const Holder* view = nullptr"), "{cpp}");
     assert!(cpp.contains("harc_ref<const Board>"), "{cpp}");
     assert!(cpp.contains("harc_ref<const Holder>"), "{cpp}");
+    assert!(cpp.contains("const Board& self"), "readonly receiver signature missing: {cpp}");
+}
+
+#[test]
+fn readonly_method_can_inspect_dynamic_list_fields() {
+    let source = r#"
+transaction Packet
+    values : list<uint<8>>
+end transaction Packet
+scoreboard Board
+    packet : Packet
+    readonly function list_size() -> uint<32>
+        return packet.values.len()
+    end function list_size
+end scoreboard Board
+agent Viewer
+    view : const ref Board
+end agent Viewer
+test Inspect
+    let dut : Top
+    let board : Board
+    let viewer : Viewer
+    run
+        viewer.view = ref board
+        assert viewer.view.list_size() == 0
+        assert viewer.view.packet.values.empty()
+    end run
+end test Inspect
+"#;
+    let file = merged(source);
+    let program = lower::lower_program(&file).unwrap();
+    verify::verify_program(&program).unwrap();
+    tbir::emit(&program, &file, &cpp_tb::EmitOpts::default()).unwrap();
 }
 
 #[test]
@@ -129,6 +162,19 @@ fn const_ref_capability_escapes_are_rejected_before_codegen() {
                 "board.increment()",
                 "pair.first.view.pending.push(4)",
             ),
+            "call a method or emit an event through a `const ref`",
+        ),
+        (
+            const_source.replace(
+                "board.increment()",
+                "let removed = pair.first.view.pending.pop()",
+            ),
+            "call a method or emit an event through a `const ref`",
+        ),
+        (
+            const_source
+                .replace("function size", "function front")
+                .replace("board.increment()", "pair.first.view.front()"),
             "call a method or emit an event through a `const ref`",
         ),
         (
@@ -357,6 +403,7 @@ fn handles_simulate_and_fail_closed() {
         ("alias", SOURCE.to_owned(), None),
         ("split", SOURCE.to_owned(), None),
         ("const_ref", include_str!("fixtures/const_ref_test.harc").to_owned(), None),
+        ("const_ref_split", include_str!("fixtures/const_ref_test.harc").to_owned(), None),
         (
             "unbound",
             SOURCE.replace("env.checker.sb = ref sb", "// intentionally unbound"),
@@ -377,7 +424,7 @@ fn handles_simulate_and_fail_closed() {
         std::fs::write(&source, src).expect("write source");
         let output = Command::new(env!("CARGO_BIN_EXE_harc"))
             .args(["sim", "--codegen", "tbir"])
-            .args(if name == "split" {
+            .args(if name == "split" || name == "const_ref_split" {
                 vec!["--cpp-split", "tests", "--cpp-split-layout", "common"]
             } else {
                 vec![]

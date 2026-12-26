@@ -934,6 +934,7 @@ pub(crate) fn lower_component_schema(
                         has_ret,
                         ret_ty,
                         hookable: h.is_hookable,
+                        readonly: h.is_readonly,
                         cov_hook_subs: Vec::new(),
                         activation,
                     });

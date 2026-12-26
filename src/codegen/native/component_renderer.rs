@@ -94,11 +94,17 @@ impl Emitter {
         if common_member {
             write!(
                 self.out,
-                "{ret} HarcSuiteGlue::{comp_ty}_{m_name}({comp_ty}& self"
+                "{ret} HarcSuiteGlue::{comp_ty}_{m_name}({receiver}{comp_ty}& self",
+                receiver = if h.is_readonly { "const " } else { "" }
             )
             .ok();
         } else {
-            write!(self.out, "auto {comp_ty}_{m_name} = [&]({comp_ty}& self").ok();
+            write!(
+                self.out,
+                "auto {comp_ty}_{m_name} = [&]({receiver}{comp_ty}& self",
+                receiver = if h.is_readonly { "const " } else { "" }
+            )
+            .ok();
         }
         // Track Named-typed params as pointers so dut.field rewrites
         // properly in the body. Restore on exit. Transaction / enum /
