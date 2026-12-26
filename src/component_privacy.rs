@@ -26,6 +26,8 @@ impl PrivacyError {
     }
 }
 
+const EVENT_TYPE: &str = "<event>";
+
 fn named(ty: Option<&TypeExpr>) -> Option<String> {
     match ty? {
         TypeExpr::Named { name, .. } => name.segments.last().map(|i| i.name.clone()),
@@ -40,6 +42,7 @@ fn named(ty: Option<&TypeExpr>) -> Option<String> {
                 None
             }
         }),
+        TypeExpr::Builtin { name: BuiltinTy::Event, .. } => Some(EVENT_TYPE.to_owned()),
         _ => None,
     }
 }
@@ -49,6 +52,9 @@ struct Member {
     ty: Option<String>,
     params: Vec<Param>,
     method: bool,
+    is_ref: bool,
+    is_const_ref: bool,
+    is_queue: bool,
 }
 #[derive(Clone, Default)]
 struct Model {
@@ -59,6 +65,7 @@ struct Model {
     test_applies: HashMap<String, Vec<ApplyDecl>>,
     records: HashMap<String, HashMap<String, Option<String>>>,
     has_private: bool,
+    has_const_refs: bool,
     templates: HashMap<String, (Vec<Param>, Expr, SourceId)>,
     packages: HashMap<String, Vec<(Item, SourceId)>>,
     components: HashMap<String, (Item, SourceId)>,
@@ -76,6 +83,9 @@ impl Model {
                         ty: named(Some(&f.ty)),
                         params: vec![],
                         method: false,
+                        is_ref: f.is_ref,
+                        is_const_ref: f.is_ref && f.is_const,
+                        is_queue: matches!(&f.ty, TypeExpr::Builtin { name: BuiltinTy::Queue, .. }),
                     },
                 ),
                 ComponentItem::Hookable(m) => (
@@ -85,11 +95,15 @@ impl Model {
                         ty: named(m.return_ty.as_ref()),
                         params: m.params.clone(),
                         method: true,
+                        is_ref: false,
+                        is_const_ref: false,
+                        is_queue: false,
                     },
                 ),
                 _ => continue,
             };
             self.has_private |= member.private;
+            self.has_const_refs |= member.is_const_ref;
             // A duplicate declaration must never make a private member public.
             match members.entry(name.clone()) {
                 std::collections::hash_map::Entry::Occupied(mut entry) => {
@@ -402,6 +416,94 @@ impl Walk<'_> {
             _ => None,
         }
     }
+    /// Whether evaluating this path crosses a const-ref binding. The
+    /// qualification is transitive through owned subcomponents and handles.
+    fn const_view(&self, e: &Expr) -> bool {
+        match &*e.kind {
+            ExprKind::Ident(i) => self
+                .ident_member(&i.name)
+                .is_some_and(|(_, m)| m.is_const_ref),
+            ExprKind::Field { target, name } => {
+                let direct = self
+                    .ty(target)
+                    .and_then(|ty| self.model.member(&ty, &name.name))
+                    .is_some_and(|m| m.is_const_ref);
+                direct || self.const_view(target)
+            }
+            ExprKind::Index { target, .. } | ExprKind::BitSlice { target, .. } => {
+                self.const_view(target)
+            }
+            ExprKind::Ternary { then_branch, else_branch, .. } => {
+                self.const_view(then_branch) || self.const_view(else_branch)
+            }
+            ExprKind::Paren(x) | ExprKind::Ref(x) => self.const_view(x),
+            _ => false,
+        }
+    }
+    fn copies_const_component(&self, e: &Expr) -> bool {
+        match &*e.kind {
+            ExprKind::Call { callee, args }
+                if matches!(&*callee.kind, ExprKind::Ident(id) if id.name == "copy") =>
+            {
+                args.iter().any(|arg| match arg {
+                    CallArg::Expr(value) | CallArg::Named { value, .. } => {
+                        (self.const_view(value)
+                            && self.ty(value).is_some_and(|ty| self.is_component_type(&ty)))
+                            || self.copies_const_component(value)
+                    }
+                })
+            }
+            ExprKind::Paren(inner) => self.copies_const_component(inner),
+            _ => false,
+        }
+    }
+    fn is_component_type(&self, ty: &str) -> bool {
+        self.model.components.contains_key(ty) || self.model.members.contains_key(ty)
+    }
+    fn ref_slot(&self, e: &Expr) -> Option<(bool, bool)> {
+        let ExprKind::Field { target, name } = &*e.kind else {
+            return None;
+        };
+        let member = self.ty(target).and_then(|ty| self.model.member(&ty, &name.name))?;
+        member.is_ref.then_some((member.is_const_ref, self.const_view(target)))
+    }
+    fn readonly_builtin_query(&self, target: &Expr, name: &str) -> bool {
+        if !matches!(name, "size" | "empty" | "len") {
+            return false;
+        }
+        if self.ty(target).is_some_and(|ty| ty.starts_with("[]")) {
+            return true;
+        }
+        if self
+            .ty(target)
+            .and_then(|ty| self.model.member(&ty, name))
+            .is_some_and(|member| member.method)
+        {
+            return false;
+        }
+        let member = match &*target.kind {
+            ExprKind::Field { target, name } => {
+                self.ty(target).and_then(|ty| self.model.member(&ty, &name.name))
+            }
+            ExprKind::Ident(id) => self.ident_member(&id.name).map(|(_, m)| m),
+            _ => None,
+        };
+        member.is_some_and(|m| m.is_queue)
+    }
+    fn const_error(&mut self, span: Span, action: &str) {
+        self.errors.push(PrivacyError {
+            source: self.source,
+            span,
+            message: format!("cannot {action} through a `const ref`; bind a mutable `ref` or use a read-only expression"),
+        });
+    }
+    fn check_const_call(&mut self, callee: &Expr) {
+        if let ExprKind::Field { target, name } = &*callee.kind {
+            if self.const_view(target) && !self.readonly_builtin_query(target, &name.name) {
+                self.const_error(name.span, "call a method or emit an event");
+            }
+        }
+    }
     fn template(&mut self, name: &str, args: &[CallArg]) {
         if self.expanding.iter().any(|n| n == name) {
             return;
@@ -503,6 +605,17 @@ impl Walk<'_> {
                 }
             }
             ExprKind::Call { callee, args } => {
+                self.check_const_call(callee);
+                for arg in args {
+                    let value = match arg {
+                        CallArg::Expr(value) | CallArg::Named { value, .. } => value,
+                    };
+                    if self.const_view(value)
+                        && self.ty(value).is_some_and(|ty| self.is_component_type(&ty))
+                    {
+                        self.const_error(value.span, "pass or copy a component value");
+                    }
+                }
                 if let ExprKind::Ident(name) = &*callee.kind {
                     if self.local(&name.name).is_none()
                         && self.ident_member(&name.name).is_none()
@@ -551,17 +664,19 @@ impl Walk<'_> {
             | ExprKind::Cast { expr: x, .. }
             | ExprKind::NamedArg { value: x, .. } => self.expr(x),
             ExprKind::ForkCall { call } => self.expr(call),
-            ExprKind::Binary { lhs, rhs, .. }
-            | ExprKind::Send {
-                target: lhs,
-                value: rhs,
-            }
-            | ExprKind::Membership {
+            ExprKind::Binary { lhs, rhs, .. } | ExprKind::Membership {
                 expr: lhs,
                 set: rhs,
             } => {
                 self.expr(lhs);
                 self.expr(rhs);
+            }
+            ExprKind::Send { target, value } => {
+                if self.const_view(target) {
+                    self.const_error(target.span, "write");
+                }
+                self.expr(target);
+                self.expr(value);
             }
             ExprKind::HashHash { expr, count } | ExprKind::SeqRepeat { expr, count } => {
                 self.expr(expr);
@@ -682,6 +797,13 @@ impl Walk<'_> {
     fn let_stmt(&mut self, l: &LetStmt) {
         self.check_binding(&l.name.name, l.name.span);
         if let Some(v) = &l.value {
+            let dest_type = named(l.ty.as_ref()).or_else(|| self.ty(v));
+            if dest_type.as_ref().is_some_and(|ty| self.is_component_type(ty))
+                && dest_type == self.ty(v)
+                && (self.const_view(v) || self.copies_const_component(v))
+            {
+                self.const_error(v.span, "copy a component value");
+            }
             self.expr(v);
         }
         let ty = named(l.ty.as_ref()).or_else(|| l.value.as_ref().and_then(|v| self.ty(v)));
@@ -690,21 +812,48 @@ impl Walk<'_> {
             .unwrap()
             .insert(l.name.name.clone(), ty);
     }
-    fn method_params(&self, callee: &Expr) -> Vec<Param> {
-        let m = match &*callee.kind {
+    fn member_expr(&self, expr: &Expr) -> Option<&Member> {
+        match &*expr.kind {
             ExprKind::Ident(i) => self.ident_member(&i.name).map(|(_, m)| m),
             ExprKind::Field { target, name } => self
                 .ty(target)
                 .and_then(|t| self.model.member(&t, &name.name)),
+            ExprKind::Paren(inner) => self.member_expr(inner),
             _ => None,
-        };
-        m.filter(|m| m.method)
+        }
+    }
+    fn method_params(&self, callee: &Expr) -> Vec<Param> {
+        self.member_expr(callee)
+            .filter(|m| m.method)
             .map(|m| m.params.clone())
             .unwrap_or_default()
     }
+    fn check_hook_target(&mut self, trigger: &Expr) {
+        let target = match &*trigger.kind {
+            ExprKind::Call { callee, .. } => callee,
+            _ => trigger,
+        };
+        if self.const_view(target) {
+            self.const_error(target.span, "register a hook");
+        }
+    }
     fn handler(&mut self, h: &OnHandler) {
-        // A hook registration is itself access to the target method. Its
-        // payload names are bindings, not reads of enclosing fields.
+        // Event and method subscriptions modify the receiver. Edge and
+        // periodic polling only evaluate their trigger expression.
+        let trigger = match &*h.event.kind {
+            ExprKind::Call { callee, .. } => callee,
+            _ => &h.event,
+        };
+        let subscription =
+            h.hook.is_some() || (!h.periodic && self.ty(trigger).as_deref() == Some(EVENT_TYPE));
+        if !subscription {
+            self.expr(&h.event);
+            self.block(&h.body);
+            return;
+        }
+        self.check_hook_target(&h.event);
+        // Subscription payload names are bindings, not reads of enclosing
+        // fields.
         let mut params = HashMap::new();
         if let ExprKind::Call { callee, args } = &*h.event.kind {
             self.expr(callee);
@@ -738,14 +887,44 @@ impl Walk<'_> {
         match &s.kind {
             StmtKind::Let(l) => self.let_stmt(l),
             StmtKind::Assign { target, value } | StmtKind::Send { target, value } => {
+                let slot = self.ref_slot(target);
+                let is_const_binding = slot.is_some_and(|(is_const, owner_const)| is_const && !owner_const);
+                let mutable_reborrow = slot.is_some_and(|(is_const, _)| !is_const)
+                    && matches!(&*value.kind, ExprKind::Ref(inner) if self.const_view(inner));
+                let value_type = self.ty(value);
+                let target_type = self.ty(target);
+                let whole_component_copy = slot.is_none()
+                    && value_type.as_ref().is_some_and(|ty| self.is_component_type(ty))
+                    && value_type == target_type
+                    && (self.const_view(value) || self.copies_const_component(value));
+                if mutable_reborrow {
+                    self.const_error(value.span, "bind a mutable ref from a const view");
+                } else if !is_const_binding && self.const_view(target) {
+                    self.const_error(target.span, "write");
+                } else if whole_component_copy {
+                    self.const_error(value.span, "copy a component value");
+                }
                 self.expr(target);
                 self.expr(value);
             }
-            StmtKind::Expr(e) | StmtKind::Yield(e) | StmtKind::Release(e) => self.expr(e),
+            StmtKind::Expr(e) | StmtKind::Release(e) => self.expr(e),
             StmtKind::Return(e) => {
                 if let Some(e) = e {
+                    if self.const_view(e)
+                        && self.ty(e).is_some_and(|ty| self.is_component_type(&ty))
+                    {
+                        self.const_error(e.span, "return a component value");
+                    }
                     self.expr(e);
                 }
+            }
+            StmtKind::Yield(e) => {
+                if self.const_view(e)
+                    && self.ty(e).is_some_and(|ty| self.is_component_type(&ty))
+                {
+                    self.const_error(e.span, "yield a component value");
+                }
+                self.expr(e);
             }
             StmtKind::For(x) => {
                 self.expr(&x.iter);
@@ -837,6 +1016,21 @@ impl Walk<'_> {
                 }
             }
             StmtKind::Emit { name, args, .. } => {
+                if let Some((first, rest)) = name.segments.split_first() {
+                    let mut expr = Expr::new(ExprKind::Ident(first.clone()), first.span);
+                    for member in rest {
+                        expr = Expr::new(
+                            ExprKind::Field {
+                                target: expr,
+                                name: member.clone(),
+                            },
+                            name.span,
+                        );
+                    }
+                    if self.const_view(&expr) {
+                        self.const_error(name.span, "emit an event");
+                    }
+                }
                 self.path(name);
                 for arg in args {
                     match arg {
@@ -968,6 +1162,7 @@ impl Walk<'_> {
             match trigger {
                 CoverTrigger::Clock(expr) => self.expr(expr),
                 CoverTrigger::Hook { call, .. } => {
+                    self.check_hook_target(call);
                     if let ExprKind::Call { callee, args } = &*call.kind {
                         self.expr(callee);
                         let signature = self.method_params(callee);
@@ -1158,7 +1353,7 @@ pub(crate) fn diagnostics_normalized(files: &[SourceFile]) -> Vec<PrivacyError> 
             })
         })
     };
-    if !model.has_private && !private_extension() {
+    if !model.has_private && !model.has_const_refs && !private_extension() {
         return errors;
     }
     let mut file_applies: HashMap<SourceId, Vec<ApplyDecl>> = HashMap::new();

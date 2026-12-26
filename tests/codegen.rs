@@ -6322,7 +6322,12 @@ fn all_fixtures_emit_cleanly() {
         let result = cpp_tb::emit(&to_emit);
         // These fixtures exercise explicit handles in TB-IR. The retiring
         // v1 backend must reject them rather than silently emit value copies.
-        if matches!(name, "component_ref_handles_test.harc" | "component_ref_mt_test.harc") {
+        if matches!(
+            name,
+            "component_ref_handles_test.harc"
+                | "component_ref_mt_test.harc"
+                | "const_ref_test.harc"
+        ) {
             match result {
                 Err(e) if e.0.contains("component refs require --codegen tbir") => {}
                 Err(e) => failures.push(format!("[emit] {name}: unexpected rejection: {}", e.0)),

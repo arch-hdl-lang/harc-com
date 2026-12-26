@@ -1513,6 +1513,9 @@ pub struct ComponentFieldSchema {
     pub name: String,
     pub kind: ComponentFieldKind,
     pub is_ref: bool,
+    /// A `const ref` is a read-only view of its target. This qualifier is
+    /// attached to the binding slot, not the target object itself.
+    pub is_const_ref: bool,
     /// The source body that declared this field.
     pub activation: Activation,
 }

@@ -848,8 +848,8 @@ pub(crate) fn lower_component_schema(
                         );
                         error
                     })?;
-                    if f.is_ref && (f.is_const || f.default.is_some() || !matches!(fk, ComponentFieldKind::Sub { .. } | ComponentFieldKind::ScoreboardSub { .. })) {
-                        return Err(LowerError::Invalid(format!("`ref` field `{name}.{}` must be a component or scoreboard without a default; const refs are not supported", f.name.name)));
+                    if f.is_ref && (f.default.is_some() || !matches!(fk, ComponentFieldKind::Sub { .. } | ComponentFieldKind::ScoreboardSub { .. })) {
+                        return Err(LowerError::Invalid(format!("`ref` field `{name}.{}` must be a component or scoreboard without a default", f.name.name)));
                     }
                     if fields.iter().any(|x| x.name == f.name.name) {
                         return Err(LowerError::Invalid(format!(
@@ -861,6 +861,7 @@ pub(crate) fn lower_component_schema(
                         name: f.name.name.clone(),
                         kind: fk,
                         is_ref: f.is_ref,
+                        is_const_ref: f.is_ref && f.is_const,
                         activation,
                     });
                 }

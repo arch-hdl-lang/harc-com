@@ -1858,14 +1858,26 @@ fn prepare_suite<'a>(
     if opts.sv_integer_semantics {
         return Err(EmitError("SV integer semantics requires the TB-IR backend".into()));
     }
-    if file.items.iter().any(|item| {
-        let fields = match item {
-            Item::Agent(c) | Item::Env(c) | Item::Scoreboard(c) | Item::Sequencer(c) => &c.items,
-            Item::Transactor(c) => &c.items,
-            _ => return false,
-        };
-        fields.iter().any(|f| matches!(f, ComponentItem::Field(f) if f.is_ref))
-    }) {
+    fn has_ref(items: &[ComponentItem]) -> bool {
+        items.iter().any(|item| match item {
+            ComponentItem::Field(field) => field.is_ref,
+            _ => false,
+        })
+    }
+    fn item_has_ref(item: &Item) -> bool {
+        match item {
+            Item::Agent(c) | Item::Env(c) | Item::Scoreboard(c) | Item::Sequencer(c) => {
+                has_ref(&c.items)
+            }
+            Item::Transactor(c) => {
+                has_ref(&c.items) || c.when_active.as_deref().is_some_and(has_ref)
+            }
+            Item::Package(package) => package.items.iter().any(item_has_ref),
+            Item::Extend(extension) => matches!(&extension.body, ExtendBody::Component(items) if has_ref(items)),
+            _ => false,
+        }
+    }
+    if file.items.iter().any(item_has_ref) {
         return Err(EmitError("component refs require --codegen tbir".into()));
     }
     // Desugar `impl <name> for <TbType>` tests into the classic
