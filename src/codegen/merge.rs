@@ -20,19 +20,36 @@ use crate::ast::*;
 /// still need their parsed files afterwards should clone at the call site,
 /// where the cost is visible.
 pub fn merge_for_sim(files: Vec<SourceFile>, pick: Option<&str>) -> Result<SourceFile, String> {
-    merge_sources(files, pick, true)
+    merge_sources(files, pick, true, true)
 }
 
 /// Compose source declarations and extensions without requiring a runnable test.
 pub fn merge_for_check(files: Vec<SourceFile>) -> Result<SourceFile, String> {
-    merge_sources(files, None, false)
+    merge_sources(files, None, false, false)
+}
+
+/// Compose for a frontend pass that will run `semantic::check` before
+/// lowering or emission. This lets privacy and other errors be reported together.
+pub fn merge_for_analysis(
+    files: Vec<SourceFile>, pick: Option<&str>,
+) -> Result<SourceFile, String> {
+    merge_sources(files, pick, true, false)
 }
 
 fn merge_sources(
-    files: Vec<SourceFile>,
+    mut files: Vec<SourceFile>,
     pick: Option<&str>,
     require_test: bool,
+    check_privacy: bool,
 ) -> Result<SourceFile, String> {
+    if let Err(error) = crate::component_namespace::normalize(&mut files) {
+        return Err(error.render(&files));
+    }
+    if check_privacy {
+        if let Err(error) = crate::component_privacy::validate(&files) {
+            return Err(error.render(&files));
+        }
+    }
     // Index test bases by name and collect extends targeting tests.
     let mut tests: std::collections::HashMap<String, (TestDecl, SourceId)> =
         std::collections::HashMap::new();
@@ -48,7 +65,43 @@ fn merge_sources(
         }
     }
 
-    for file in files {
+    // The parser cannot distinguish `extend X on ...` from a test
+    // extension until all declarations are available. Resolve it here.
+    let mut component_names = std::collections::HashSet::new();
+    let mut test_names = std::collections::HashSet::new();
+    for f in &files {
+        for item in &f.items {
+            match item {
+                Item::Agent(c) | Item::Env(c) | Item::Scoreboard(c) | Item::Sequencer(c) => {
+                    component_names.insert(c.name.name.clone());
+                }
+                Item::Transactor(c) => { component_names.insert(c.name.name.clone()); }
+                Item::Test(t) => { test_names.insert(t.name.name.clone()); }
+                _ => {}
+            }
+        }
+    }
+    for mut file in files {
+        for item in &mut file.items {
+            if let Item::Extend(e) = item {
+                if e.target.segments.len() == 1 {
+                    let target = &e.target.segments[0].name;
+                    if component_names.contains(target) && !test_names.contains(target) {
+                        if let ExtendBody::Test(items) = &mut e.body {
+                            let mut members = Vec::new();
+                            for item in std::mem::take(items) {
+                                match item {
+                                    TestItem::Stmt(Stmt { kind: StmtKind::On(h), .. }) =>
+                                        members.push(ComponentItem::OnHandler(h)),
+                                    _ => return Err(format!("component extension `{target}` must contain component members")),
+                                }
+                            }
+                            e.body = ExtendBody::Component(members);
+                        }
+                    }
+                }
+            }
+        }
         let SourceFile {
             items: file_items,
             item_sources: file_item_sources,
@@ -223,8 +276,8 @@ impl ExtendTargetError {
 /// one of them must declare `T` as a *base* declaration. A qualifier that
 /// names no package is an error, and so is one whose package only holds
 /// `extend T`: extending an extension is the depth-2 chain the spec
-/// forbids. Packages are collected from the given files only — a `use`
-/// import carries buses, never packages.
+/// forbids. Packages are collected from the supplied sources, including
+/// source files resolved by the import loader.
 pub fn validate_extend_targets(files: &[&SourceFile]) -> Result<(), ExtendTargetError> {
     use crate::diagnostics::CompileError;
     use std::collections::HashMap;
@@ -306,13 +359,15 @@ pub fn validate_extend_targets(files: &[&SourceFile]) -> Result<(), ExtendTarget
                             None => format!("`{qual_name}` is not a declared package"),
                         };
                         let root = qual[0].name.as_str();
+                        let root_is_declared = packages.contains_key(root)
+                            || (!enclosing.is_empty()
+                                && packages.contains_key(&format!("{enclosing}.{root}")));
                         let use_note = match uses.get(root).or_else(|| uses.get(&qual_name)) {
-                            Some(written) => format!(
-                                "; `use {written}` does not make package `{root}` visible — `use` \
-                                 imports only carry buses, so pass the file declaring package \
-                                 `{root}` as an input"
+                            Some(written) if !root_is_declared => format!(
+                                "; `use {written}` does not declare package `{root}` — pass the \
+                                 source declaring package `{root}` as an input"
                             ),
-                            None => String::new(),
+                            _ => String::new(),
                         };
                         return Err(CompileError::general(
                             &format!(

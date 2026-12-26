@@ -983,7 +983,8 @@ pub(super) fn component_struct(
                 ComponentFieldKind::ScoreboardSub { scoreboard } => &scoreboards[scoreboard.index()].name,
                 _ => unreachable!("validated component reference"),
             };
-            writeln!(out, "{INDENT}{name}* {} = nullptr;", f.name).ok();
+            let qualifier = if f.is_const_ref { "const " } else { "" };
+            writeln!(out, "{INDENT}{qualifier}{name}* {} = nullptr;", f.name).ok();
             continue;
         }
         match &f.kind {

@@ -754,7 +754,7 @@ impl Emitter {
                 self.emit_expr(inner);
                 write!(self.out, ")").ok();
             }
-            ExprKind::RangeLit { lo, hi } => {
+            ExprKind::RangeLit { lo, hi, .. } => {
                 // Bare ranges outside of `for`/`in` aren't representable in C++.
                 // Emit a comment so the user sees the issue without a hard fail.
                 write!(self.out, "/* range ").ok();
