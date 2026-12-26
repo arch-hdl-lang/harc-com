@@ -306,6 +306,7 @@ impl FuncBuilder<'_> {
                     // not guess which one corresponds to the source expression.
                     if let [(block, statement)] = sites.as_slice() {
                         self.assignment_sources.push(crate::ir::AssignmentSource {
+                            source_id: self.current_source_id,
                             ports,
                             block: crate::ir::BlockId(*block as u32),
                             statement: *statement,
@@ -328,6 +329,7 @@ impl FuncBuilder<'_> {
                 }
                 if let [(block,statement)] = sites.as_slice() {
                     self.write_sources.push(crate::ir::ConditionSource {
+                        source_id: self.current_source_id,
                         block: crate::ir::BlockId(*block as u32), statement:Some(*statement), expression, bindings, ports,
                     });
                 }
@@ -7333,6 +7335,7 @@ impl FuncBuilder<'_> {
         if !self.fmt_requires_statement_materialization(msg)? {
             let on_fail = self.lower_fmt(msg)?;
             self.condition_sources.push(crate::ir::ConditionSource {
+                source_id: self.current_source_id,
                 ports,
                 block: crate::ir::BlockId(self.current as u32),
                 statement: Some(self.blocks[self.current].stmts.len()),

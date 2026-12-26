@@ -2574,6 +2574,7 @@ pub(crate) fn sequence_element_compatible(expected: &IrType, actual: &IrType) ->
 /// Block/statement coordinates refer to the freshly lowered function only.
 #[derive(Debug, Clone)]
 pub struct AssignmentSource {
+    pub source_id: crate::ast::SourceId,
     pub ports: std::collections::BTreeMap<String, PortRef>,
     pub block: BlockId,
     pub statement: usize,
@@ -2597,6 +2598,7 @@ pub struct ResolvedAssignment {
 /// None identifies a branch terminator; Some identifies an immediate check.
 #[derive(Debug, Clone)]
 pub struct ConditionSource {
+    pub source_id: crate::ast::SourceId,
     pub ports: std::collections::BTreeMap<String, PortRef>,
     pub block: BlockId,
     pub statement: Option<usize>,

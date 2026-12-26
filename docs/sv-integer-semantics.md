@@ -69,8 +69,8 @@ the resolved sizing pass, allowing narrow counters such as `count = count + 1`.
 The opt-in lowering entry also defers local scalar storage and literal-peer
 fit rules to SV preparation; direct sized literals in predicates retain their
 source width. Other frontend checks remain in force, including legacy
-mixed-sign operand restrictions. `harc check` still uses the existing rules; it
-does not certify SV-mode support.
+mixed-sign operand restrictions. The optional sizing diagnostics in
+`harc check --integer-semantics sv` cover resolved source expressions.
 
 The range/wide-element regression is `tests/fixtures/sv_integer_ranges_test.harc`:
 
@@ -115,8 +115,37 @@ narrow complements assigned wide and signed `>>` intentionally change values.
 
 ### Implemented inspection stage
 
-`harc dump-ir --pass sv-integer-sizing <files.harc>` provides a read-only
-preview for ordinary local declarations, assignments, and helper returns.
+Run sizing diagnostics and inspect effective operation widths without building a DUT:
+
+```sh
+harc check --integer-semantics sv test.harc
+harc dump-ir --pass sv-integer-sizing test.harc
+```
+
+`check` reports the following warnings with file, line, and column:
+
+- `SV-OVERSHIFT` when a resolvable constant count reaches the shift's effective
+  width. An 8-bit operand shifted by 40 in a 64-bit assignment has a 64-bit
+  effective width and produces no overshift warning.
+- `SV-WIDENED-SHIFT` when an explicit width boundary widens a shift result
+  after the shift has already evaluated at a narrower width.
+- `SV-UNSIZED-SHIFT` when a directly shifted unsized literal widens beyond its
+  self-determined width.
+- `SV-WIDE-COMPLEMENT` when context extends an operand before complementing
+  it. For example, a 64-bit destination makes `~(one << 1)` operate at
+  64 bits even when `one` is an 8-bit local.
+
+Warnings leave the exit status successful. The default `harc check` behavior
+uses legacy source checks. The optional preview requires successful TB-IR
+lowering and covers captured sites in lowered bodies. Pure helpers can be
+inspected without a test declaration. Impure helpers appear where lowering
+instantiates them.
+
+`dump-ir` shows the regular IR followed by resolved sizing for ordinary local
+declarations, assignments, lowered helper returns, immediate checks, branch
+conditions, and DUT writes with available port types. For example,
+`Shl:u64(ZeroExtend:u64(%0:u8), Reinterpret:u32(40:s32))` shows extension before the shift;
+`ZeroExtend:u64(Shl:u8(...))` shows extension after the shift.
 Lowering preserves the original expression AST (including literal spelling and
 source spans), lexical local bindings, and declared-versus-inferred status in an
 assignment side table. The preview reconstructs source expressions and prints
@@ -130,11 +159,11 @@ their source initializer without destination context; subsequent assignments use
 that fixed type. Legacy inferred types and folded literals are not substituted.
 Binding capture precedes declarations, preserving shadowing and self-shadowing
 initializers. Block coordinates are remapped when lowering removes unreachable
-blocks. The side table is valid for freshly lowered IR; clients that mutate
-statements, local types, or block layout must discard it before running the
-preview. The CLI runs the preview directly after lowering and verification.
+blocks. Clients that mutate statements, local types, or block layout must clear
+the assignment, condition, and write source tables before running the preview.
+The dump runs the preview immediately after lowering and IR verification.
 
-Each local assignment is reported as resolved or `UNRESOLVED`; command success
+Each captured site is reported as resolved or `UNRESOLVED`; command success
 means inspection completed, not full conformance. General calls, wrapping
 operators, and non-local destinations remain outside this local inspection pass.
 Port expressions require the resolved interface metadata supplied by SV-mode
