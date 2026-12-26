@@ -5320,23 +5320,43 @@ impl TbirRandomizeEmitter {
             .ok();
         }
         let coverage_state = (!auto_goals.is_empty()).then(|| self.auto_cov_state_ref(&cache_tag));
+        // With an empty merged constraint body, these field attributes
+        // are the only possible restrictions beyond the field domains.
+        let independent_ranges = with_body.is_empty()
+            && fields.len() == free_fields.len()
+            && fields.iter().all(|field| {
+                field.enum_variants.is_none()
+                    && field.attrs.len() == 1
+                    && field.attrs[0].name.name == "range"
+            });
         crate::codegen::solver_preferences::emit_preference_setup(
             &mut self.out,
             depth + 1,
-            free_fields.iter().map(|f| {
-                crate::codegen::solver_preferences::PreferenceField {
+            free_fields
+                .iter()
+                .map(|f| crate::codegen::solver_preferences::PreferenceField {
                     name: &f.name,
                     signed: f.signed,
                     width: f.width,
-                }
-            }),
+                    independent_range: if independent_ranges {
+                        field_attr_range(f).and_then(|(lo, hi)| {
+                            crate::codegen::solver_preferences::independent_range(
+                                lo,
+                                hi,
+                                f.width,
+                                f.signed,
+                                solver_width,
+                            )
+                        })
+                    } else {
+                        None
+                    },
+                }),
             &cache_tag,
             solver_width,
             !solve_order_directives.is_empty(),
             coverage_state.as_deref(),
         );
-        self.pad(depth + 1);
-        writeln!(self.out, "auto _r = _s.check();").ok();
         self.pad(depth + 1);
         writeln!(
             self.out,
