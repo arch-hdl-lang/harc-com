@@ -874,10 +874,11 @@ fn emit_runtime_decls(
         let ret = hook_registry_ret_ty(e, prep, reg);
         writeln!(
             o,
-            "{INDENT}{ret} {ty}_{m}({ty}& self{csv});",
+            "{INDENT}{ret} {ty}_{m}({receiver}{ty}& self{csv});",
             ret = ret,
             ty = reg.comp_ty,
             m = reg.method,
+            receiver = if reg.readonly { "const " } else { "" },
             csv = if args.is_empty() {
                 String::new()
             } else {
@@ -2422,6 +2423,7 @@ pub(crate) struct HookRegistryDesc {
     pub comp_ty: String,
     pub method: String,
     pub watchdog: bool,
+    readonly: bool,
     pub pre: bool,
 }
 impl HookRegistryDesc {
@@ -2457,6 +2459,7 @@ fn collect_hook_registries(file: &SourceFile, component_order: &[usize]) -> Vec<
                                 comp_ty: c.name.name.clone(),
                                 method: h.name.name.clone(),
                                 watchdog: false,
+                                readonly: h.is_readonly,
                                 pre,
                             });
                         }
@@ -2470,6 +2473,7 @@ fn collect_hook_registries(file: &SourceFile, component_order: &[usize]) -> Vec<
                                 comp_ty: c.name.name.clone(),
                                 method: String::new(),
                                 watchdog: true,
+                                readonly: false,
                                 pre,
                             });
                         }
@@ -2485,6 +2489,7 @@ fn collect_hook_registries(file: &SourceFile, component_order: &[usize]) -> Vec<
                                 comp_ty: synth.name.name.clone(),
                                 method: h.name.name.clone(),
                                 watchdog: false,
+                                readonly: h.is_readonly,
                                 pre,
                             });
                         }
@@ -2498,6 +2503,7 @@ fn collect_hook_registries(file: &SourceFile, component_order: &[usize]) -> Vec<
                                 comp_ty: synth.name.name.clone(),
                                 method: String::new(),
                                 watchdog: true,
+                                readonly: false,
                                 pre,
                             });
                         }

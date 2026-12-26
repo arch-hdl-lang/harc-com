@@ -1041,7 +1041,20 @@ impl Parser {
             // hook-vector machinery for it. Docs/test-ergonomics.md
             // §3.2 covers the surface.
             Some(TokenKind::Function) => {
-                Ok(ComponentItem::Hookable(self.parse_component_function()?))
+                Ok(ComponentItem::Hookable(self.parse_component_function(false)?))
+            }
+            Some(TokenKind::Ident(word)) if word == "readonly"
+                && matches!(self.peek2_kind(), Some(TokenKind::Function)) =>
+            {
+                if matches!(component_kind, ComponentKind::Transactor | ComponentKind::Testbench) {
+                    return Err(CompileError::unsupported_syntax(
+                        "`readonly function` receiver contracts are not supported in transactors or testbenches",
+                        "use `readonly function` in an agent, env, scoreboard, or sequencer",
+                        self.peek_span(),
+                    ));
+                }
+                self.advance();
+                Ok(ComponentItem::Hookable(self.parse_component_function(true)?))
             }
             Some(TokenKind::Apply) => Ok(ComponentItem::Apply(self.parse_apply()?)),
             Some(TokenKind::Watchdog) => Ok(ComponentItem::Watchdog(self.parse_watchdog()?)),
@@ -1496,6 +1509,7 @@ impl Parser {
             body: self.block(stmts, body_start.merge(end)),
             span: start.merge(end),
             is_hookable: true,
+            is_readonly: false,
         })
     }
 
@@ -1509,7 +1523,7 @@ impl Parser {
     /// The `end` form is `end function [<name>]` (spec.md §1, block
     /// syntax): an optional closing name must match and sit on the same
     /// line as `end function`, exactly like a top-level function.
-    fn parse_component_function(&mut self) -> Result<HookableMethod, CompileError> {
+    fn parse_component_function(&mut self, is_readonly: bool) -> Result<HookableMethod, CompileError> {
         let start = self.expect(TokenKind::Function)?.span;
         let name = self.expect_ident()?;
         let params = self.parse_paren_params()?;
@@ -1554,6 +1568,7 @@ impl Parser {
             body: self.block(stmts, body_start.merge(end)),
             span: start.merge(end),
             is_hookable: false,
+            is_readonly,
         })
     }
 
@@ -1952,7 +1967,10 @@ impl Parser {
                 }
                 ExtendBody::Component(items)
             }
-            _ if self.check_ident("private") => {
+            _ if self.check_ident("private")
+                || (self.check_ident("readonly")
+                    && matches!(self.peek2_kind(), Some(TokenKind::Function))) =>
+            {
                 let mut items = Vec::new();
                 while !self.check_end_keyword() {
                     items.push(self.parse_component_item(ComponentKind::Env, "<extend>", &items)?);
