@@ -310,10 +310,17 @@ end test SolverPathTest"#,
     let cpp = tbir::emit(&program, &parsed, &cpp_tb::EmitOpts::default())
         .expect("TB-IR emits solver paths");
 
-    assert!(
-        cpp.contains("z3::context _ctx;") && cpp.contains("z3::solver _s(_ctx);"),
-        "keep-backed and with-backed randomize calls should still use the existing Z3 path:\n{cpp}"
-    );
+    for statement in [
+        "HarcZ3ContextLease _harc_ctx_lease(",
+        "auto& _ctx = _harc_ctx_lease.context();",
+        "auto& _s = _harc_ctx_lease.solver();",
+    ] {
+        assert_eq!(
+            cpp.matches(statement).count(),
+            3,
+            "keep, with-body, and relation calls must each lease a context and lease a persistent solver ({statement}):\n{cpp}"
+        );
+    }
     assert!(
         cpp.contains("z3::uge(_z_len") && cpp.contains("z3::ule(_z_len"),
         "transaction keeps should still reach codegen solver constraints:\n{cpp}"
@@ -639,5 +646,41 @@ end transaction Parent"#,
             .map(|field| field.name.as_str())
             .collect::<Vec<_>>(),
         ["left.value", "right.value"]
+    );
+}
+
+#[test]
+fn typed_solver_keeps_the_full_value_of_named_wide_constants() {
+    use harc::solver::problem_table::{build_typed_solver_problem_table, TypedSolverProblemBuild};
+
+    let parsed = parse_source(
+        r#"const HIGH : uint<96> = 0x100000000000000000003
+const LOW : sint<96> = -0x100000000000000000005
+
+transaction Packet
+    u : uint<96>
+    s : sint<96>
+    keep u == HIGH
+    keep s == LOW
+end transaction Packet"#,
+    )
+    .unwrap();
+
+    let table = build_typed_solver_problem_table(&parsed);
+    let [entry] = table.entries.as_slice() else {
+        panic!("expected exactly one transaction template: {table:#?}");
+    };
+    let TypedSolverProblemBuild::Z3 { z3, .. } = &entry.build else {
+        panic!("named 96-bit constants must lower to typed solver values: {entry:#?}");
+    };
+    assert!(
+        z3.smt.contains("(_ bv1208925819614629174706179 96)"),
+        "{}",
+        z3.smt
+    );
+    assert!(
+        z3.smt.contains("(bvneg (_ bv1208925819614629174706181 96))"),
+        "{}",
+        z3.smt
     );
 }

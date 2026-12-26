@@ -38,10 +38,11 @@ host state, constraints, and other schemas are rejected.
 Calls remain outside the source adapter. Direct whole scalar DUT ports of
 1–128 bits support reads, writes, predicates and hexadecimal diagnostics. The elaborated
 interface catalog supplies width, signedness and direction; missing/unresolved
-metadata and writes to outputs fail explicitly. Packed lane selections and unpacked element accesses support
-constant and dynamic indices. Packed storage and individual unpacked elements
-are limited to 128 bits. Unnamed packed selections are unsigned; elements of a named signed type and
-unpacked elements retain their declared signedness.
+metadata and writes to outputs fail explicitly. Packed lane selections and
+unpacked element accesses support constant and dynamic indices. Packed storage
+and individual unpacked elements are limited to 128 bits. Indexed packed lanes
+are limited to 64 bits. Unnamed packed selections are unsigned. Elements of a
+named signed type and unpacked elements retain their declared signedness.
 Declared packed and unpacked index ranges may ascend or descend and may have
 nonzero or negative bounds. Endpoints must resolve to signed 64-bit constants;
 range lengths must fit 32 bits and agree with the interface shape. Packed indices

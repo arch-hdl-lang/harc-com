@@ -842,7 +842,7 @@ end test RuntimeProblemTableTest
     assert!(cpp.contains("harc_rt::random::harc_solve_constrained("));
     assert!(cpp.contains("harc_rt::random::HarcSolveMode::Queued"));
     assert!(
-        cpp.contains("z3::context _ctx;"),
+        cpp.contains("HarcZ3ContextLease _harc_ctx_lease("),
         "runtime constrained callback must still delegate to generated inline Z3 for now; got:\n{cpp}"
     );
 }
@@ -878,7 +878,7 @@ end test RuntimeFastPathTest
     assert!(cpp.contains("harc_rt::random::harc_handle_solve_status(_harc_rt_status);"));
     assert!(!cpp.contains("randomize_Empty(&t);"));
     assert!(
-        !cpp.contains("z3::context _ctx;"),
+        !cpp.contains("HarcZ3ContextLease _harc_ctx_lease("),
         "unconstrained fast path should not enter inline Z3; got:\n{cpp}"
     );
 }
@@ -4014,7 +4014,7 @@ end test KeepTest"#,
     let cpp = cpp_tb::emit(&parsed).expect("emit");
     // Z3 block emitted even though there's no `with`.
     assert!(
-        cpp.contains("z3::context _ctx;") && cpp.contains("z3::solver _s(_ctx);"),
+        cpp.contains("HarcZ3ContextLease _harc_ctx_lease(") && cpp.contains("auto& _s = _harc_ctx_lease.solver();"),
         "bare randomize on a keep-bearing txn should still emit the Z3 block; got:\n{cpp}"
     );
     // The keep constraints are added to the solver — len in [1..16]
@@ -4774,7 +4774,7 @@ end test UniqueTest"#,
     .unwrap();
     let cpp = cpp_tb::emit(&parsed).expect("emit");
     assert!(
-        cpp.contains("z3::solver _s(_ctx);")
+        cpp.contains("auto& _s = _harc_ctx_lease.solver();")
             && cpp.contains(
                 "for (auto _v : harc_rt::random::harc_unique_values(ctx.rng.unique.get<uint64_t>("
             )
@@ -4869,7 +4869,7 @@ test BareUniqueTest
     end run
 end test BareUniqueTest"#;
     let cpp = v1_cpp(src);
-    assert!(cpp.contains("z3::solver _s(_ctx);"), "{cpp}");
+    assert!(cpp.contains("auto& _s = _harc_ctx_lease.solver();"), "{cpp}");
     assert!(!cpp.contains("harc_unique_values("), "{cpp}");
     assert!(!cpp.contains("harc_unique_clear("), "{cpp}");
     assert!(!cpp.contains("harc_unique_remember("), "{cpp}");
@@ -5880,9 +5880,9 @@ end test WhenSubtypeFieldTest"#,
     assert!(
         cpp.contains("uint64_t wdata = 0;")
             && cpp.contains("uint64_t rdata = 0;")
-            && cpp.contains("if (t.op == 0) {   // active when-subtype field rdata")
+            && cpp.contains("if (_m.eval(_z_op == _ctx.bv_val((uint64_t)0, 64), true).is_true()) {   // active when-subtype field rdata")
             && cpp.contains("t.rdata = _val_rdata;")
-            && cpp.contains("if (t.op == 1) {   // active when-subtype field wdata")
+            && cpp.contains("if (_m.eval(_z_op == _ctx.bv_val((uint64_t)1, 64), true).is_true()) {   // active when-subtype field wdata")
             && cpp.contains("t.wdata = _val_wdata;"),
         "when subtype fields should exist but assign only under their active guard; got:\n{cpp}",
     );
@@ -5956,7 +5956,7 @@ end test UnsatOriginDiagnosticTest"#,
                 "sim_log_line(\"FAIL\", \"%s\", _harc_rt_status.message ? _harc_rt_status.message : \"randomize(t) with: constraint UNSAT\");"
             )
             && cpp.contains("randomize(t) with: constraint UNSAT")
-            && cpp.contains("z3::context _ctx;"),
+            && cpp.contains("HarcZ3ContextLease _harc_ctx_lease("),
         "UNSAT should construct a runtime status while preserving inline Z3 and message; got:\n{cpp}",
     );
     assert!(
@@ -5993,7 +5993,7 @@ end test WhenSubtypeRangeAttrTest"#,
     .unwrap();
     let cpp = cpp_tb::emit(&parsed).expect("emit");
     assert!(
-        cpp.contains("_s.add(!(_z_op == _ctx.bv_val((uint64_t)1, 64)) || z3::uge(_z_wdata, _ctx.bv_val((uint64_t)8, 64)) && z3::ule(_z_wdata, _ctx.bv_val((uint64_t)15, 64)));")
+        cpp.contains("_harc_guarded.push_back(!(_z_op == _ctx.bv_val((uint64_t)1, 64)) || z3::uge(_z_wdata, _ctx.bv_val((uint64_t)8, 64)) && z3::ule(_z_wdata, _ctx.bv_val((uint64_t)15, 64)));")
             && !cpp.contains("_s.add(z3::uge(_z_wdata, _ctx.bv_val((uint64_t)8, 64)) && z3::ule(_z_wdata, _ctx.bv_val((uint64_t)15, 64)));"),
         "when subtype [range] attributes should only constrain the active branch; got:\n{cpp}",
     );
@@ -6028,7 +6028,7 @@ end test WhenSubtypeListFieldTest"#,
     let cpp = cpp_tb::emit(&parsed).expect("emit");
     assert!(
         cpp.contains("std::vector<uint64_t> items = {};")
-            && cpp.contains("if (t.enabled) {   // active when-subtype field items")
+            && cpp.contains("if (_m.eval(_z_enabled != _ctx.bv_val((uint64_t)0, 64), true).is_true()) {   // active when-subtype field items")
             && cpp.contains("t.items.resize((size_t)_raw_items_len);")
             && cpp.contains("t.items[0] = (uint64_t)_raw_items_0;"),
         "when subtype list fields should exist but assign only under their active guard; got:\n{cpp}",
@@ -13284,34 +13284,34 @@ end test StableB"#,
     let expected = vec![
         (
             "stable__suite_api.hpp".to_string(),
-            "99c99d89e005aa3b".to_string(),
+            "1af802dd0efa2231".to_string(),
         ),
         (
             "stable__runtime.cpp".to_string(),
-            "59f0aba72d69ff70".to_string(),
+            "6edac2d5797f6c82".to_string(),
         ),
         (
             "stable__test_StableA.cpp".to_string(),
-            "15fea417e4556517".to_string(),
+            "d4b3995d2ad2dccb".to_string(),
         ),
         (
             "stable__test_StableB.cpp".to_string(),
-            "2dce9cb55fdd7979".to_string(),
+            "036683b22864f169".to_string(),
         ),
         (
             "stable__registry.cpp".to_string(),
-            "4ce0917cd773e4bc".to_string(),
+            "521fafab324920d8".to_string(),
         ),
     ];
     assert_eq!(actual, expected);
-    assert_eq!(output.interface_abi, "89f50de3cb667d76");
+    assert_eq!(output.interface_abi, "963413040f707db9");
     assert_eq!(output.build_profile, "f11cada50936fa42");
     assert_eq!(
         output
             .artifact_plan
             .render_manifest(&output.interface_abi, &output.build_profile)
             .expect("render stable manifest"),
-        "{\"schema_version\":1,\"interface_abi\":\"89f50de3cb667d76\",\"build_profile\":\"f11cada50936fa42\",\"tests\":[\"StableA\",\"StableB\"],\"artifacts\":[\"stable__suite_api.hpp\",\"stable__runtime.cpp\",\"stable__test_StableA.cpp\",\"stable__test_StableB.cpp\",\"stable__registry.cpp\",\"harc_thread_rt.h\",\"harc_random_rt.h\",\"harc_queue_rt.h\",\"harc_trace_rt.h\",\"harc_log_rt.h\",\"harc_z3_rt.h\"]}\n"
+        "{\"schema_version\":1,\"interface_abi\":\"963413040f707db9\",\"build_profile\":\"f11cada50936fa42\",\"tests\":[\"StableA\",\"StableB\"],\"artifacts\":[\"stable__suite_api.hpp\",\"stable__runtime.cpp\",\"stable__test_StableA.cpp\",\"stable__test_StableB.cpp\",\"stable__registry.cpp\",\"harc_thread_rt.h\",\"harc_random_rt.h\",\"harc_queue_rt.h\",\"harc_trace_rt.h\",\"harc_log_rt.h\",\"harc_z3_rt.h\"]}\n"
     );
 }
 
@@ -13504,4 +13504,94 @@ end test T
     assert!(cpp.contains("uint64_t cycle_count = 0;"));
     assert!(cpp.contains("HarcLogAttrScope _harc_log_attrs(0, \"DRV\")"));
     assert!(cpp.contains("if (harc_rt::log::harc_log_enabled(\"DEBUG\"))"));
+}
+
+#[test]
+fn persistent_solver_keeps_static_base_outside_dynamic_scope() {
+    let parsed = parse_source(include_str!("../benchmarks/solver_context_reuse/benchmark.harc"))
+        .expect("parse constrained benchmark");
+    let program = harc::ir::lower::lower_program(&parsed).expect("lower");
+    let cpp = tbir::emit(&program, &parsed, &cpp_tb::EmitOpts::default()).expect("emit");
+    let static_keep = cpp.find("_s.add(_z_a + _z_b ==").expect("static keep");
+    let call_scope = cpp.find("HarcZ3SolverCall _harc_solver_call(").expect("call scope");
+    let captured_bound = cpp.find("_ctx.bv_val((uint64_t)(limit)").expect("captured bound");
+    assert!(static_keep < call_scope && call_scope < captured_bound, "{cpp}");
+    assert_eq!(cpp[..call_scope].matches("if (_harc_ctx_lease.initializing())").count(), 3);
+    assert_eq!(cpp.matches("HarcZ3SolverCall _harc_solver_call(").count(), 1);
+}
+
+#[test]
+fn extended_static_bases_keep_pins_and_guard_application_in_the_call() {
+    let emit = |source: &str| {
+        let parsed = parse_source(source).expect("parse benchmark");
+        let program = harc::ir::lower::lower_program(&parsed).expect("lower");
+        tbir::emit(&program, &parsed, &cpp_tb::EmitOpts::default()).expect("emit")
+    };
+    let lists = emit(include_str!("../benchmarks/extended_static_reuse/lists.harc"));
+    let scope = lists.find("HarcZ3SolverCall _harc_solver_call(").unwrap();
+    let unrolled = lists.find("_s.add(z3::ule(_z_items_len, _ctx.bv_val((uint64_t)0,").unwrap();
+    assert!(unrolled < scope, "bounded foreach clauses must be initialized before the call");
+    let pinned = emit(include_str!("../benchmarks/extended_static_reuse/pinned.harc"));
+    let scope = pinned.find("HarcZ3SolverCall _harc_solver_call(").unwrap();
+    assert!(pinned.find("_s.add(_z_a + _z_b ==").unwrap() < scope);
+    assert!(pinned.find("_s.add(_z_mode == harc_z3_bv_value").unwrap() > scope);
+    let guarded = emit(include_str!("../benchmarks/extended_static_reuse/guarded.harc"));
+    let scope = guarded.find("HarcZ3SolverCall _harc_solver_call(").unwrap();
+    let discriminator = guarded.find("auto _when_r = _s.check();").unwrap();
+    assert!(guarded.find("_harc_guarded.push_back(").unwrap() < scope);
+    assert!(scope < discriminator);
+    assert!(discriminator < guarded.find("_s.add(_harc_ctx_lease.guarded_assertions());").unwrap());
+}
+
+fn v1_captured_constraint_source(field_type: &str, condition: &str) -> String {
+    format!(
+        r#"enum CaptureMode {{ A, B }}
+transaction Inner
+    flag : {field_type}
+end transaction Inner
+transaction Capture
+    flag : {field_type}
+    inner : Inner
+end transaction Capture
+transaction Req
+    flag : bool
+end transaction Req
+test CapturePredicate
+    let dut : Top
+    run
+        let c : Capture
+        let p : Req
+        blocking randomize(p) with
+            {condition}
+        end randomize
+    end run
+end test CapturePredicate"#
+    )
+}
+
+#[test]
+fn v1_captured_flag_predicates_use_declared_field_types() {
+    for field_type in ["bool", "uint<1>"] {
+        for field in ["c.flag", "c.inner.flag"] {
+            let cpp = v1_cpp(&v1_captured_constraint_source(field_type, field));
+            assert!(
+                cpp.contains(&format!("_s.add(_ctx.bool_val((bool)({field})))")),
+                "captured {field_type} {field} must be a Z3 Boolean:\n{cpp}"
+            );
+        }
+    }
+    for field_type in ["uint<8>", "sint<1>", "CaptureMode"] {
+        for field in ["c.flag", "c.inner.flag"] {
+            let error = v1_emit_err(&v1_captured_constraint_source(field_type, field));
+            assert!(
+                error.contains(&format!("`{field}` is a value, not a condition")),
+                "captured {field_type} {field} must not be coerced to bool: {error}"
+            );
+        }
+    }
+    let error = v1_emit_err(&v1_captured_constraint_source("bool", "c.missing"));
+    assert!(
+        error.contains("unknown captured field `c.missing`"),
+        "{error}"
+    );
 }

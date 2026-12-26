@@ -1,12 +1,13 @@
 //! Whole-program callable ownership and common-object placement analysis.
 
 use crate::ir::{
-    BusBindingId, ComponentBase, ComponentId, ConnectEdgeSchema, ConnectSink, EventChannelRef,
-    Expr, FunctionId, FunctionKind, MethodHookTarget, Stmt, TbFunction, TbProgram, Terminator,
-    TestCallableMember, TestId, TestSchema, TestbenchId, TestbenchSchema, TestbenchTypeId,
-    TransactorId, TransactorMethodTarget,
+    BusBindingId, ComponentBase, ComponentFieldKind, ComponentFieldSchema, ComponentId,
+    ConnectEdgeSchema, ConnectSink, EventChannelRef, Expr, FunctionId, FunctionKind,
+    MethodHookTarget, Stmt, TbFunction, TbProgram,
+    Terminator, TestCallableMember, TestId, TestSchema, TestbenchId, TestbenchSchema,
+    TestbenchTypeId, TransactorId, TransactorMethodTarget,
 };
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -216,7 +217,17 @@ impl CallableCatalog {
                 root.0
             ))
         })?;
-        let root_receivers = effect_root_receivers(prog, test, root_callable)?;
+        let testbench = testbench_for_test(prog, test)?;
+        let instances = concrete_component_instances(prog, testbench)?;
+        let ref_bindings = collect_ref_bindings(prog, self, test, testbench, &instances);
+        let context = EffectContext {
+            prog,
+            test,
+            testbench,
+            instances: &instances,
+            ref_bindings: ref_bindings.as_ref(),
+        };
+        let root_receivers = effect_root_receivers(&context, root_callable)?;
         let mut queue = root_receivers
             .into_iter()
             .map(|receiver| {
@@ -259,7 +270,7 @@ impl CallableCatalog {
                 names.push(effect.to_string());
                 return Ok(Some(names));
             }
-            let dependencies = effect_dependencies(prog, body, test, &node.receiver)?;
+            let dependencies = effect_dependencies(&context, body, &node.receiver)?;
             for dependency in dependencies {
                 let mut dependency_path = path.clone();
                 dependency_path.push(dependency);
@@ -357,6 +368,21 @@ impl CallableCatalog {
     }
 }
 
+struct EffectContext<'a> {
+    prog: &'a TbProgram,
+    test: &'a TestSchema,
+    testbench: &'a TestbenchSchema,
+    instances: &'a [EffectReceiver],
+    ref_bindings: Option<&'a RefBindings<'a>>,
+}
+
+type RefBindings<'a> = BTreeMap<(ComponentId, &'a str), RefTargets>;
+
+enum RefTargets {
+    Known(BTreeSet<EffectReceiver>),
+    Dynamic,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct EffectNode {
     function: FunctionId,
@@ -380,6 +406,17 @@ enum EffectReceiver {
         field: String,
         mode: crate::ir::ComponentInstanceMode,
     },
+}
+
+impl EffectReceiver {
+    fn component(&self) -> Option<ComponentId> {
+        match self {
+            Self::Component { component, .. } | Self::DetachedComponent { component, .. } => {
+                Some(*component)
+            }
+            _ => None,
+        }
+    }
 }
 
 fn effect_node_path_names(prog: &TbProgram, path: &[EffectNode]) -> Vec<String> {
@@ -447,17 +484,18 @@ fn intrinsic_expr_time_advance(expr: &Expr) -> Option<&'static str> {
 }
 
 fn effect_root_receivers(
-    prog: &TbProgram,
-    test: &TestSchema,
+    context: &EffectContext<'_>,
     root: &CallablePlan,
 ) -> Result<Vec<EffectReceiver>, PlacementError> {
+    let prog = context.prog;
     let body = prog.function(root.function);
     match body.kind {
         FunctionKind::ComponentMethod { component, .. } => {
             let activation = component_function_activation(prog, component, root.function)?;
             Ok(
-                concrete_component_instances(prog, testbench_for_test(prog, test)?)?
-                    .into_iter()
+                context
+                    .instances
+                    .iter()
                     .filter(|receiver| {
                         matches!(
                             receiver,
@@ -469,19 +507,20 @@ fn effect_root_receivers(
                                 && crate::ir::component_mode_includes_activation(*mode, activation)
                         )
                     })
+                    .cloned()
                     .collect(),
             )
         }
         FunctionKind::TransactorBody { transactor, .. } => {
-            let testbench = testbench_for_test(prog, test)?;
-            Ok(testbench
+            Ok(context
+                .testbench
                 .transactor_fields
                 .iter()
                 .filter(|(_, found)| *found == transactor)
                 .map(|(field, _)| EffectReceiver::Transactor {
                     transactor,
                     field: field.clone(),
-                    mode: transactor_field_mode(testbench, field),
+                    mode: transactor_field_mode(context.testbench, field),
                 })
                 .collect())
         }
@@ -490,19 +529,26 @@ fn effect_root_receivers(
 }
 
 fn effect_dependencies(
-    prog: &TbProgram,
+    context: &EffectContext<'_>,
     function: &TbFunction,
-    test: &TestSchema,
     receiver: &EffectReceiver,
 ) -> Result<BTreeSet<EffectNode>, PlacementError> {
-    let mut dependencies = hook_subscribers_for_callable(prog, function, test, receiver)?;
+    let EffectContext { prog, test, .. } = *context;
+    let mut dependencies = hook_subscribers_for_callable(context, function, receiver)?;
     for block in &function.blocks {
         for stmt in &block.stmts {
             match stmt {
-                Stmt::ComponentEmit { base, event, .. } => {
-                    let source =
-                        component_receiver_for_base(prog, function, test, receiver, base, None)?;
-                    dependencies.extend(event_dispatch_dependencies(prog, test, source, event)?);
+                Stmt::ComponentEmit {
+                    base,
+                    subpath,
+                    event,
+                    ..
+                } => {
+                    for source in component_receivers_for_base(
+                        context, function, receiver, base, subpath, None,
+                    )? {
+                        dependencies.extend(event_dispatch_dependencies(context, source, event)?);
+                    }
                 }
                 Stmt::ComponentCall {
                     base,
@@ -510,17 +556,19 @@ fn effect_dependencies(
                     function: target,
                     ..
                 } => {
-                    dependencies.insert(EffectNode {
-                        function: *target,
-                        receiver: component_receiver_for_base(
-                            prog,
-                            function,
-                            test,
+                    for receiver in component_receivers_for_base(
+                        context,
+                        function,
+                        receiver,
+                        base,
+                        &[],
+                        Some(*component),
+                    )? {
+                        dependencies.insert(EffectNode {
+                            function: *target,
                             receiver,
-                            base,
-                            Some(*component),
-                        )?,
-                    });
+                        });
+                    }
                 }
                 Stmt::TestbenchCall {
                     function: target, ..
@@ -629,11 +677,11 @@ fn collect_effect_expr_dependencies(
 }
 
 fn hook_subscribers_for_callable(
-    prog: &TbProgram,
+    context: &EffectContext<'_>,
     function: &TbFunction,
-    test: &TestSchema,
     receiver: &EffectReceiver,
 ) -> Result<BTreeSet<EffectNode>, PlacementError> {
+    let EffectContext { prog, test, .. } = *context;
     let method = match &function.kind {
         FunctionKind::ComponentMethod { component, .. } => {
             prog.components.get(component.index()).and_then(|schema| {
@@ -677,14 +725,15 @@ fn hook_subscribers_for_callable(
                         },
                         EffectReceiver::Component { .. },
                     ) if target_method == method => {
-                        component_receiver_for_base(
-                            prog,
+                        component_receivers_for_base(
+                            context,
                             test_function,
-                            test,
                             &EffectReceiver::None,
                             base,
+                            &[],
                             Some(*component),
-                        )? == *receiver
+                        )?
+                        .contains(receiver)
                     }
                     (
                         MethodHookTarget::Transactor {
@@ -717,16 +766,20 @@ fn hook_subscribers_for_callable(
 }
 
 fn event_dispatch_dependencies(
-    prog: &TbProgram,
-    test: &TestSchema,
+    context: &EffectContext<'_>,
     source: EffectReceiver,
     event: &str,
 ) -> Result<BTreeSet<EffectNode>, PlacementError> {
+    let EffectContext {
+        prog,
+        test,
+        testbench,
+        instances,
+        ..
+    } = *context;
     let mut dependencies = BTreeSet::new();
     let mut pending = VecDeque::from([(source, event.to_string())]);
     let mut visited = BTreeSet::new();
-    let testbench = testbench_for_test(prog, test)?;
-    let instances = concrete_component_instances(prog, testbench)?;
     while let Some((source, event)) = pending.pop_front() {
         if !visited.insert((source.clone(), event.clone())) {
             continue;
@@ -780,15 +833,17 @@ fn event_dispatch_dependencies(
                         ..
                     } = stmt
                     {
-                        let subscribed = component_receiver_for_base(
-                            prog,
-                            test_function,
-                            test,
-                            &EffectReceiver::None,
-                            base,
-                            Some(*target),
-                        )?;
-                        if subscribed == source && *target_event == event {
+                        if *target_event == event
+                            && component_receivers_for_base(
+                                context,
+                                test_function,
+                                &EffectReceiver::None,
+                                base,
+                                &[],
+                                Some(*target),
+                            )?
+                            .contains(&source)
+                        {
                             dependencies.insert(EffectNode {
                                 function: *handler,
                                 receiver: EffectReceiver::None,
@@ -808,7 +863,7 @@ fn event_dispatch_dependencies(
                 add_connect_sink(prog, edge, edge_sink, &mut dependencies, &mut pending)?;
             }
         }
-        for owner in &instances {
+        for owner in instances {
             let EffectReceiver::Component {
                 component: owner_component,
                 ..
@@ -1046,6 +1101,7 @@ fn concrete_component_instances(
             ))
         })?;
         for field in &schema.fields {
+            if field.is_ref { continue; }
             if let crate::ir::ComponentFieldKind::Sub {
                 component: child, ..
             } = field.kind
@@ -1083,43 +1139,96 @@ fn concrete_component_instances(
     Ok(out)
 }
 
-fn component_receiver_for_base(
-    prog: &TbProgram,
-    function: &TbFunction,
+/// Collect every possible direct binding for each schema field in this test.
+/// A value copy preserves the field's target. Fall back to the full test
+/// inventory if a store's destination cannot be resolved.
+fn collect_ref_bindings<'a>(
+    prog: &'a TbProgram,
+    catalog: &CallableCatalog,
     test: &TestSchema,
-    receiver: &EffectReceiver,
-    base: &ComponentBase,
-    expected: Option<ComponentId>,
-) -> Result<EffectReceiver, PlacementError> {
-    let resolved = match base {
-        ComponentBase::SelfField => match receiver {
-            EffectReceiver::Component { .. } | EffectReceiver::DetachedComponent { .. } => {
-                receiver.clone()
+    testbench: &TestbenchSchema,
+    instances: &[EffectReceiver],
+) -> Option<RefBindings<'a>> {
+    if !prog
+        .components
+        .iter()
+        .any(|schema| schema.fields.iter().any(|field| field.is_ref))
+    {
+        return None;
+    }
+    let mut bindings = BTreeMap::new();
+    for callable in catalog.callables() {
+        match callable.owner {
+            CallableOwner::Test { id, .. } if id != test.id => continue,
+            CallableOwner::TestbenchType(id) if id != testbench.type_id => continue,
+            _ => {}
+        }
+        let function = prog.function(callable.function);
+        for statement in function.blocks.iter().flat_map(|block| &block.stmts) {
+            let Stmt::ComponentSubAssign {
+                dst,
+                field,
+                src,
+                is_ref: true,
+            } = statement
+            else {
+                continue;
+            };
+            if !matches!(
+                callable.owner,
+                CallableOwner::Test { .. } | CallableOwner::TestbenchType(_)
+            ) {
+                return None;
             }
-            _ => {
-                return Err(PlacementError(format!(
-                    "time-effect analysis found a self component without a receiver in fn{}",
-                    function.id.0
-                )));
-            }
-        },
-        ComponentBase::Local(local) => {
-            match function.locals.get(local.index()).map(|slot| &slot.ty) {
-                Some(crate::ir::IrType::Component(component)) => {
-                    EffectReceiver::DetachedComponent {
-                        component: *component,
-                        mode: component_local_mode(function, *local),
-                    }
+            let ComponentBase::Path(path) = dst else {
+                return None;
+            };
+            let owner = testbench_connect_endpoint(prog, testbench, path)
+                .ok()?
+                .component()?;
+            let schema = prog.components.get(owner.index())?;
+            let target_field = schema.field(field)?;
+            let ComponentFieldKind::Sub {
+                component: target_type,
+                ..
+            } = target_field.kind
+            else {
+                // Scoreboard refs do not participate in component event dispatch.
+                continue;
+            };
+            let candidate = match src {
+                ComponentBase::Path(path) => instances.iter().find(|instance| {
+                    matches!(instance, EffectReceiver::Component { path: owned_path, component, .. }
+                        if owned_path == path && *component == target_type)
+                }),
+                _ => None,
+            };
+            let targets = bindings
+                .entry((owner, field.as_str()))
+                .or_insert_with(|| RefTargets::Known(BTreeSet::new()));
+            match (targets, candidate) {
+                (RefTargets::Known(known), Some(candidate)) => {
+                    known.insert(candidate.clone());
                 }
-                _ => {
-                    return Err(PlacementError(format!(
-                        "time-effect analysis found an invalid component local %{} in fn{}",
-                        local.0, function.id.0
-                    )));
-                }
+                (targets, None) => *targets = RefTargets::Dynamic,
+                (RefTargets::Dynamic, Some(_)) => {}
             }
         }
-        ComponentBase::LocalPath { local, path } => {
+    }
+    Some(bindings)
+}
+
+fn component_receivers_for_base(
+    context: &EffectContext<'_>,
+    function: &TbFunction,
+    receiver: &EffectReceiver,
+    base: &ComponentBase,
+    subpath: &[String],
+    expected: Option<ComponentId>,
+) -> Result<Vec<EffectReceiver>, PlacementError> {
+    let (root, path) = match base {
+        ComponentBase::SelfField => (receiver.clone(), &[][..]),
+        ComponentBase::Local(local) | ComponentBase::LocalPath { local, .. } => {
             let Some(crate::ir::IrType::Component(component)) =
                 function.locals.get(local.index()).map(|slot| &slot.ty)
             else {
@@ -1128,45 +1237,94 @@ fn component_receiver_for_base(
                     local.0, function.id.0
                 )));
             };
-            let root = EffectReceiver::DetachedComponent {
-                component: *component,
-                mode: component_local_mode(function, *local),
+            let path = match base {
+                ComponentBase::LocalPath { path, .. } => path.as_slice(),
+                _ => &[],
             };
-            component_connect_endpoint(prog, &root, path)?
+            (
+                EffectReceiver::DetachedComponent {
+                    component: *component,
+                    mode: component_local_mode(function, *local),
+                },
+                path,
+            )
         }
         ComponentBase::Path(path) if path.first().is_some_and(|segment| segment == "self") => {
-            component_connect_endpoint(prog, receiver, &path[1..])?
+            (receiver.clone(), &path[1..])
         }
-        ComponentBase::Path(path) => {
-            testbench_connect_endpoint(prog, testbench_for_test(prog, test)?, path)?
-        }
+        ComponentBase::Path(path) => testbench_path_root(context.testbench, path)?,
     };
-    if let Some(expected) = expected {
-        let found = match resolved {
-            EffectReceiver::Component { component, .. }
-            | EffectReceiver::DetachedComponent { component, .. } => component,
-            _ => {
-                return Err(PlacementError(format!(
-                    "time-effect analysis expected component c{} in fn{}",
-                    expected.0, function.id.0
-                )));
-            }
+    let mut component = root.component().ok_or_else(|| {
+        PlacementError(format!(
+            "time-effect analysis found a relative component path without a component receiver in fn{}",
+            function.id.0
+        ))
+    })?;
+    let mut receivers = vec![root];
+    for segment in path.iter().chain(subpath) {
+        let schema = context.prog.components.get(component.index()).ok_or_else(|| {
+            PlacementError(format!(
+                "time-effect analysis references missing component c{}",
+                component.0
+            ))
+        })?;
+        let Some(ComponentFieldSchema {
+            kind: ComponentFieldKind::Sub { component: child, .. },
+            is_ref,
+            name,
+            ..
+        }) = schema.field(segment)
+        else {
+            return Err(PlacementError(format!(
+                "`{segment}` is not a sub-component of `{}`",
+                schema.name
+            )));
         };
-        if found != expected {
+        if *is_ref {
+            if !receivers.is_empty() {
+                // Copies carry the pointer unchanged, so consider bindings from
+                // all instances of this schema field. A binding through another
+                // reference may point at any test-owned instance of the type.
+                let targets = context
+                    .ref_bindings
+                    .map(|bindings| bindings.get(&(component, name.as_str())));
+                receivers = match targets {
+                    Some(Some(RefTargets::Known(targets))) => targets.iter().cloned().collect(),
+                    Some(None) => Vec::new(),
+                    Some(Some(RefTargets::Dynamic)) | None => context
+                        .instances
+                        .iter()
+                        .filter(|candidate| candidate.component() == Some(*child))
+                        .cloned()
+                        .collect(),
+                };
+            }
+        } else {
+            for receiver in &mut receivers {
+                *receiver = component_connect_endpoint(
+                    context.prog,
+                    receiver,
+                    std::slice::from_ref(segment),
+                )?;
+            }
+        }
+        component = *child;
+    }
+    if let Some(expected) = expected {
+        if component != expected {
             return Err(PlacementError(format!(
                 "time-effect analysis component receiver c{} does not match expected c{} in fn{}",
-                found.0, expected.0, function.id.0
+                component.0, expected.0, function.id.0
             )));
         }
     }
-    Ok(resolved)
+    Ok(receivers)
 }
 
-fn testbench_connect_endpoint(
-    prog: &TbProgram,
+fn testbench_path_root<'a>(
     testbench: &TestbenchSchema,
-    path: &[String],
-) -> Result<EffectReceiver, PlacementError> {
+    path: &'a [String],
+) -> Result<(EffectReceiver, &'a [String]), PlacementError> {
     let (head, tail) = path.split_first().ok_or_else(|| {
         PlacementError(format!(
             "time-effect analysis testbench `{}` has an empty component path",
@@ -1183,18 +1341,23 @@ fn testbench_connect_endpoint(
                 testbench.name
             ))
         })?;
-    let resolved = crate::ir::resolve_component_path_mode(
-        &prog.components,
-        binding.component,
-        binding.mode,
+    Ok((
+        EffectReceiver::Component {
+            component: binding.component,
+            path: vec![head.clone()],
+            mode: binding.mode,
+        },
         tail,
-    )
-    .map_err(|error| PlacementError(error.to_string()))?;
-    Ok(EffectReceiver::Component {
-        component: resolved.component,
-        path: path.to_vec(),
-        mode: resolved.effective_mode,
-    })
+    ))
+}
+
+fn testbench_connect_endpoint(
+    prog: &TbProgram,
+    testbench: &TestbenchSchema,
+    path: &[String],
+) -> Result<EffectReceiver, PlacementError> {
+    let (root, tail) = testbench_path_root(testbench, path)?;
+    component_connect_endpoint(prog, &root, tail)
 }
 
 fn component_connect_endpoint(

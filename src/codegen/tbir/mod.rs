@@ -13,6 +13,7 @@
 
 pub mod common;
 mod covergroup;
+pub(crate) use covergroup::{hook_field_key, source_coverpoint_shape};
 mod expr;
 mod func;
 mod runtime;
@@ -60,6 +61,7 @@ pub(in crate::codegen::tbir) fn emit_component_covergroup_registrations(
 ) -> Result<(), EmitError> {
     let schema = &prog.components[component.index()];
     for field in &schema.fields {
+        if field.is_ref { continue; }
         match &field.kind {
             ir::ComponentFieldKind::Covgroup { covgroup } => {
                 let cov = &prog.covgroups[covgroup.index()];
@@ -170,6 +172,7 @@ pub(super) fn emit_component_dut_bindings(
     })?;
     let pad = INDENT.repeat(depth);
     for field in &schema.fields {
+        if field.is_ref { continue; }
         match &field.kind {
             ir::ComponentFieldKind::Dut {
                 dut_type: field_type,
@@ -322,11 +325,11 @@ impl SuiteScaffold {
         };
         let randomize_snippets = randomize.snippets;
         let randomize_site_states = randomize.site_states;
-        // The runtime metadata table intentionally excludes component-scope
-        // sites. Include detection must follow the source/codegen decision,
-        // not table non-emptiness, or a component-only kept struct emits Z3
-        // calls without the runtime header.
-        let uses_constraint_solver = crate::codegen::randomize::uses_constraint_solver(file);
+        // Lowering can introduce solver sites when folding component extensions
+        // and applied aspects, which the source scan does not see. Keep the
+        // source check for source-driven solver helpers as well.
+        let uses_constraint_solver = !prog.constraint_sites.is_empty()
+            || crate::codegen::randomize::uses_constraint_solver(file);
 
         // Probe reads/forces dereference `dut->rootp->...`, which needs the
         // root struct's full definition (`V<Top>___024root.h`) — the `rootp`
@@ -637,6 +640,7 @@ fn emit_selected_tests(
     // defined first. Source order usually puts subs before the env, but
     // a user may declare the env first — so emit in dependency order
     // (DFS over `Sub` fields), mirroring v1's `topo_sort_component_indices`.
+    emit_component_ref_declarations(&mut out, prog);
     for ci in component_emit_order(prog) {
         runtime::component_struct(
             &mut out,
@@ -1262,7 +1266,7 @@ fn program_has_probes(prog: &TbProgram) -> bool {
                 for value in &bin.values {
                     let has_probe = match value {
                         ir::CovBinValue::Eq(ir::CovBinBound::Runtime(expr)) => expr_has_probe(expr),
-                        ir::CovBinValue::Range { lo, hi } => {
+                        ir::CovBinValue::Range { lo, hi, .. } => {
                             [lo, hi].into_iter().flatten().any(|bound| match bound {
                                 ir::CovBinBound::Runtime(expr) => expr_has_probe(expr),
                                 ir::CovBinBound::Const(_) | ir::CovBinBound::ConstSigned(_) => false,
@@ -2300,6 +2304,31 @@ fn record_emit_order(records: &[ir::RecordSchema]) -> Vec<usize> {
     order
 }
 
+/// Pointer fields need declarations of their targets, even when the target
+/// owns the referring component. By-value fields still require full definitions.
+fn emit_component_ref_declarations(out: &mut String, prog: &TbProgram) {
+    let mut targets = std::collections::BTreeSet::new();
+    for component in &prog.components {
+        for field in &component.fields {
+            if !field.is_ref {
+                continue;
+            }
+            match &field.kind {
+                ir::ComponentFieldKind::Sub { component, .. } => {
+                    targets.insert(prog.components[component.index()].name.as_str());
+                }
+                ir::ComponentFieldKind::ScoreboardSub { scoreboard } => {
+                    targets.insert(prog.scoreboards[scoreboard.index()].name.as_str());
+                }
+                _ => unreachable!("validated component reference"),
+            }
+        }
+    }
+    for target in targets {
+        writeln!(out, "struct {target};").ok();
+    }
+}
+
 fn component_emit_order(prog: &TbProgram) -> Vec<usize> {
     let n = prog.components.len();
     let mut order = Vec::with_capacity(n);
@@ -2310,6 +2339,7 @@ fn component_emit_order(prog: &TbProgram) -> Vec<usize> {
         }
         visited[i] = true;
         for f in &prog.components[i].fields {
+            if f.is_ref { continue; }
             if let ir::ComponentFieldKind::Sub { component, .. } = &f.kind {
                 visit(component.index(), prog, visited, order);
             }
@@ -2598,6 +2628,7 @@ fn emit_component_runtime_reset(
         }
     }
     for field in &comp.fields {
+        if field.is_ref { continue; }
         match &field.kind {
             ir::ComponentFieldKind::Event { .. } => {
                 writeln!(out, "{pad}{inst_path}.{}.clear();", field.name).ok();
@@ -3781,7 +3812,6 @@ fn emit_test(
                     outofline_lifecycle: Some(outofline_lifecycle),
                     durable_capture: false,
                     async_scheduler: "sched",
-                    async_slots: "_harc_callback_slots",
                 },
             )?;
         }

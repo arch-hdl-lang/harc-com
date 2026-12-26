@@ -49,7 +49,7 @@ mod exprs;
 pub(crate) use exprs::cast_relabel_width;
 pub(crate) use exprs::parse_int_literal;
 pub(crate) use exprs::untyped_literal_exact;
-mod helpers;
+pub(crate) mod helpers;
 mod records;
 mod regblock;
 mod scoreboards;
@@ -93,6 +93,8 @@ pub enum LowerError {
     /// backend (v1 either rejects it too or silently mis-evaluates
     /// it), never a TB-IR subset gap, so no `--codegen v1` suggestion.
     Invalid(String),
+    /// A reachable access to an explicit component handle before binding.
+    UnboundComponentRef(String),
 }
 
 /// What `--codegen v1` does with a construct TB-IR does not implement.
@@ -168,7 +170,7 @@ impl std::fmt::Display for LowerError {
                 }
                 write!(f, "; {}", v1.clause())
             }
-            LowerError::Invalid(msg) => write!(f, "{msg}"),
+            LowerError::Invalid(msg) | LowerError::UnboundComponentRef(msg) => write!(f, "{msg}"),
         }
     }
 }
@@ -2238,6 +2240,18 @@ fn lower_program_impl(
     sv_semantics: bool,
     require_test: bool,
 ) -> Result<TbProgram, LowerError> {
+    let mut prepared = file.clone();
+    if let Err(error) = crate::component_namespace::normalize(std::slice::from_mut(&mut prepared)) {
+        return Err(LowerError::Invalid(error.render(std::slice::from_ref(file))));
+    }
+    if let Err(error) = crate::component_privacy::validate(std::slice::from_ref(&prepared)) {
+        return Err(LowerError::Invalid(error.render(std::slice::from_ref(&prepared))));
+    }
+    crate::component_namespace::fold_associated(&mut prepared);
+    if let Err(error) = crate::component_namespace::specialize_component_aspects(&mut prepared, false) {
+        return Err(LowerError::Invalid(error.render(std::slice::from_ref(&prepared))));
+    }
+    let file = &prepared;
     // Testbench desugaring turns fields into test-owned storage and does not
     // retain handle qualifiers. Reject unsupported qualifiers before that
     // transformation, rather than silently constructing an owned value.
@@ -2730,6 +2744,17 @@ fn lower_program_impl(
     // `emit_record_struct`, exactly as transactions do), so a `let r : S`
     // resolves `S` via `record_ids` and every record-local op (`RecordInit`
     // / `RecordFieldWrite` / `Expr::RecordField`) works for free.
+    let guarded_transactions: HashSet<_> = record_order
+        .iter()
+        .filter_map(|(_, item)| match item {
+            Item::Transaction(t)
+                if t.body.iter().any(|item| matches!(item, crate::ast::TxnBodyItem::When(_))) =>
+            {
+                record_ids.get(&t.name.name).copied()
+            }
+            _ => None,
+        })
+        .collect();
     let mut record_schemas: Vec<RecordSchema> = Vec::new();
     for (source_id, it) in record_order {
         let schema = match it {
@@ -2751,6 +2776,15 @@ fn lower_program_impl(
             )?,
             _ => unreachable!("record_order holds only transactions and structs"),
         };
+        for field in &schema.fields {
+            if matches!(field.ty, IrType::Record(id) if guarded_transactions.contains(&id)) {
+                return Err(not_implemented(
+                    &format!("nested transaction with `when` subtype blocks in field `{}.{}`", schema.name, field.name),
+                    "guarded transactions must be randomized directly; v1 drops guards when randomizing an enclosing record",
+                    V1Status::SilentlyMisLowers,
+                ));
+            }
+        }
         record_schemas.push(schema);
     }
     // Reject recursive / mutually-recursive nested records: an outer struct
@@ -3901,6 +3935,7 @@ fn lower_program_impl(
         prog.components.push(schema);
     }
     components::validate_mode_metadata(&prog.components)?;
+    components::validate_owned_component_cycles(&prog.components)?;
     // Pass 1b: resolve `connect` edges (env + agent components — both carry
     // a `connect` block wiring their sub-components), now that every
     // component schema (fields + methods) exists. An agent's
@@ -4371,6 +4406,8 @@ fn lower_program_impl(
         &side_tables.synchronous_callbacks,
         &diagnostics,
     )?;
+    crate::ir::component_ref_binding::validate(&prog)
+        .map_err(LowerError::UnboundComponentRef)?;
     Ok(prog)
 }
 
@@ -9271,7 +9308,7 @@ pub(crate) fn fold_signed_const(
 /// A copy of the constant-expression `e` with every sized integer literal
 /// that fits 64 bits (`8'h3`) replaced by its plain decimal value. Only the
 /// node kinds the constant folder evaluates are descended into.
-fn sized_literals_as_values(e: &crate::ast::Expr) -> crate::ast::Expr {
+pub(crate) fn sized_literals_as_values(e: &crate::ast::Expr) -> crate::ast::Expr {
     let kind = match &*e.kind {
         ExprKind::Int(lit) if lit.contains('\'') => match exprs::parse_sized_int_literal(lit) {
             Some(value) => ExprKind::Int(value.to_string()),
