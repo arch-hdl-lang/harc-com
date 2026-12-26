@@ -224,3 +224,15 @@ inline bool harc_z3_incremental_preferences(
     }
     return rejected;
 }
+
+// The caller proves every candidate satisfies its independent field domain,
+// then retains the same assertion order as the incremental solver.
+inline void harc_z3_assert_preferences(
+    z3::solver& solver, const z3::expr_vector& preferences, uint64_t iteration) {
+    const unsigned count = preferences.size();
+    if (count == 0) return;
+    const unsigned start = iteration % count;
+    for (unsigned offset = 0; offset < count; ++offset) {
+        solver.add(preferences[(start + offset) % count]);
+    }
+}

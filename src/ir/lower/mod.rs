@@ -54,6 +54,7 @@ mod records;
 mod regblock;
 mod scoreboards;
 mod stmts;
+pub(crate) mod sv_constants;
 mod transactors;
 mod tseqs;
 
@@ -2525,14 +2526,17 @@ fn lower_program_impl(
                 // where it lowers to its numeric value. Normalized here, at
                 // the declaration, rather than inside `fold_const`, whose
                 // other callers classify a sized literal by role.
-                let value = sized_literals_as_values(&c.value);
-                let folded =
+                let folded = if sv_semantics {
+                    sv_constants::fold(c, &const_vals)
+                } else {
+                    let value = sized_literals_as_values(&c.value);
                     fold_const_with_helpers(&value, &const_vals, &c.name.name, &helper_registry)
                         .and_then(|v| check_const_decl_type(c.ty.as_ref(), v).map_err(FoldInvalid))
                         .and_then(|v| {
                             check_const_result_width(c.ty.as_ref(), &value, &const_vals)?;
                             Ok(v)
-                        });
+                        })
+                };
                 let v = match folded {
                     Ok(v) => v,
                     Err(ConstFoldErr::Unsupported(detail)) => {
@@ -3473,6 +3477,11 @@ fn lower_program_impl(
 
     let mut prog = TbProgram {
         requires_sv_preparation: sv_semantics,
+        sv_constants: sv_semantics.then(|| {
+            const_vals.iter().filter_map(|(name, value)| {
+                Some((name.clone(), sv_constants::as_expr(value)?))
+            }).collect()
+        }),
         probes: program_probes,
         covgroups,
         records: record_schemas,
@@ -3493,7 +3502,11 @@ fn lower_program_impl(
     // `file` v1 uses (`cpp_tb` desugars, then builds the table), so the
     // randomize-target spans this table is keyed by match the spans the
     // lowering sees. Drives `ConstraintSite::problem_id`.
-    let solver_table = crate::solver::problem_table::build_typed_solver_problem_table(&file);
+    let solver_table = if sv_semantics {
+        crate::solver::problem_table::TypedSolverProblemTable { entries: Vec::new() }
+    } else {
+        crate::solver::problem_table::build_typed_solver_problem_table(&file)
+    };
 
     // Randomize-target source site → problem-id, keyed exactly like v1's
     // `runtime_randomize_problem_ids` (only Z3-ready sites populate).
@@ -3555,7 +3568,12 @@ fn lower_program_impl(
     // blocks into the bound test while leaving the component intact.
     // The duplicate costs nothing: both tables produce the same error
     // and the first one wins.
-    for entry in &crate::solver::problem_table::build_component_scope_problem_table(&file).entries {
+    let component_table = if sv_semantics {
+        crate::solver::problem_table::TypedSolverProblemTable { entries: Vec::new() }
+    } else {
+        crate::solver::problem_table::build_component_scope_problem_table(&file)
+    };
+    for entry in &component_table.entries {
         if let crate::solver::problem_table::TypedSolverProblemBuild::LowerError(errs) =
             &entry.build
         {

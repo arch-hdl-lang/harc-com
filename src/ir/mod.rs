@@ -156,6 +156,8 @@ impl TseqElem {
 pub struct TbProgram {
     /// Lowered with deferred SV checks; executable emission must prepare it first.
     pub requires_sv_preparation: bool,
+    /// Folded SV constants retain width and sign for captured source expressions.
+    pub sv_constants: Option<std::collections::BTreeMap<String, Expr>>,
     pub functions: Vec<TbFunction>,
     /// Canonical reusable testbench declarations. Multiple `impl` tests may
     /// point at one type while each keeps its own per-run `TestbenchSchema`.
@@ -426,6 +428,8 @@ pub struct CoverCheckSchema {
 /// solver. See `docs/tbir-mvp.md` for the divergence record.
 #[derive(Debug, Clone)]
 pub struct ConstraintSite {
+    /// Resolved SV scalar clauses. The runtime must use these in SV mode.
+    pub sv_constraints: Option<crate::constraints::sv::SvConstraints>,
     /// Record type name (`transaction`/`struct`) of the target local.
     pub record: String,
     /// Source `randomize(t)` target expression. Together with `source_id`,

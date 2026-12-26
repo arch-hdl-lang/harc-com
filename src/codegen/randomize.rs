@@ -45,9 +45,16 @@ pub(crate) fn plan_tbir_randomize_emission(
     sites: &[crate::ir::ConstraintSite],
     depth: usize,
 ) -> Result<TbirRandomizeEmissionPlan, EmitError> {
-    let typed_table = crate::solver::problem_table::build_typed_solver_problem_table(file);
-    let mut runtime_table =
-        crate::solver::runtime::RuntimeProblemTable::from_typed_solver_table(&typed_table);
+    let sv = sites.iter().any(|site| site.sv_constraints.is_some());
+    let mut runtime_table = if sv {
+        // The typed clauses live on each site and are rendered directly into
+        // the live solver. A legacy descriptor would describe a different
+        // problem and must not be attached to the SV callback.
+        crate::solver::runtime::RuntimeProblemTable { problems: Vec::new() }
+    } else {
+        let typed_table = crate::solver::problem_table::build_typed_solver_problem_table(file);
+        crate::solver::runtime::RuntimeProblemTable::from_typed_solver_table(&typed_table)
+    };
     if sites.is_empty() {
         return Ok(TbirRandomizeEmissionPlan {
             runtime_table,
@@ -90,7 +97,11 @@ pub(crate) fn plan_tbir_randomize_emission(
     }
     let emission_source = transformed_source.as_deref().unwrap_or(file);
 
-    let mut emitter = TbirRandomizeEmitter::new(emission_source, opts);
+    let mut emitter = if sv {
+        TbirRandomizeEmitter::new_sv(emission_source)
+    } else {
+        TbirRandomizeEmitter::new(emission_source, opts)
+    };
     let mut snippets = Vec::with_capacity(sites.len());
     let mut site_states = Vec::with_capacity(sites.len());
     for (index, site) in sites.iter().enumerate() {

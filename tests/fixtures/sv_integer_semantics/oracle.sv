@@ -1,5 +1,13 @@
 // Oracle for future HARC semantics; does not exercise the HARC compiler.
 module sv_integer_semantics;
+  localparam logic [7:0] const_one = 1;
+  localparam logic [63:0] const_shift = const_one << 40;
+  localparam logic [63:0] const_mask = ~8'h0f;
+  localparam logic [7:0] const_trunc = 16'h1234;
+  localparam logic [127:0] const_wide = const_one << 100;
+  localparam logic signed [7:0] const_signed = -128;
+  localparam logic signed [7:0] const_logical = const_signed >> 1;
+
   logic [127:0] range_wide [5:2];
   logic signed [64:0] range_signed [-2:1];
   logic [4:7][7:0] range_ascending;
@@ -201,6 +209,11 @@ module sv_integer_semantics;
     range_negative[-4] = 8'hdd;
     $display("CASE range_ascending_write 32 %h", range_ascending);
     $display("CASE range_negative_write 32 %h", range_negative);
+    $display("CASE const_shift 64 %h", const_shift);
+    $display("CASE const_mask 64 %h", const_mask);
+    $display("CASE const_trunc 8 %h", const_trunc);
+    $display("CASE const_wide 128 %h", const_wide);
+    $display("CASE const_logical 8 %h", const_logical);
     $finish;
   end
 endmodule

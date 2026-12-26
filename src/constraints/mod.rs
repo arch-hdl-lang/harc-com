@@ -6,6 +6,7 @@
 //! Follow-on solver work should lower from these schemas instead of emitting
 //! Z3 directly from raw syntax.
 
+pub mod sv;
 pub mod typed;
 pub mod typed_lower;
 pub mod typed_verify;

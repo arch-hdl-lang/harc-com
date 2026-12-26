@@ -51,40 +51,64 @@ fn scalar_type(expr: &TypedExpr) -> IrType {
     }
 }
 
-fn source_expression(
-    source: &crate::ir::AssignmentSource,
-    leaf: &impl Fn(&Expr) -> Option<IrType>,
-) -> Result<Expr, SizingError> {
-    crate::ir::integer_source::lower_typed(
-        source.expression.as_ref().ok_or(SizingError(
-            "implicit initialization has no source expression",
-        ))?,
-        &|name| source.bindings.get(name).copied(),
-        &|key| source.ports.get(key).cloned(),
-        leaf,
-    )
+struct SourceScope<'a> {
+    program: &'a TbProgram,
+    function: &'a crate::ir::TbFunction,
+    bindings: &'a std::collections::BTreeMap<String, LocalId>,
+    ports: &'a std::collections::BTreeMap<String, crate::ir::PortRef>,
 }
 
-fn inspect_source(
-    source: &AstExpr,
-    typed: &TypedExpr,
-    source_id: SourceId,
-    bindings: &std::collections::BTreeMap<String, LocalId>,
-    ports: &std::collections::BTreeMap<String, crate::ir::PortRef>,
-    leaf: &impl Fn(&Expr) -> Option<IrType>,
-    warnings: &mut Vec<SizingWarning>,
-) {
-    let natural_width = |expr: &AstExpr| {
-        let expr = crate::ir::integer_source::lower_typed(
-            expr,
-            &|name| bindings.get(name).copied(),
-            &|key| ports.get(key).cloned(),
+impl SourceScope<'_> {
+    fn lower(
+        &self,
+        source: &AstExpr,
+        leaf: &impl Fn(&Expr) -> Option<IrType>,
+    ) -> Result<Expr, SizingError> {
+        let binding = |name: &str| self.bindings.get(name).copied();
+        crate::ir::integer_source::lower_with_names(
+            source,
+            &binding,
+            &|key| self.ports.get(key).cloned(),
             leaf,
+            &|expr| {
+                crate::ir::integer_source::named_leaf(
+                    expr,
+                    &binding,
+                    &self.function.locals,
+                    &self.program.records,
+                    self.program.sv_constants.as_ref(),
+                )
+            },
         )
-        .ok()?;
-        Some(resolve(&expr, leaf, None).ok()?.ty.width)
-    };
-    inspect(source, typed, source_id, &natural_width, warnings);
+    }
+
+    fn inspect(
+        &self,
+        source: &AstExpr,
+        typed: &TypedExpr,
+        source_id: SourceId,
+        leaf: &impl Fn(&Expr) -> Option<IrType>,
+        warnings: &mut Vec<SizingWarning>,
+    ) {
+        let natural_width = |expr: &AstExpr| {
+            let expr = self.lower(expr, leaf).ok()?;
+            Some(resolve(&expr, leaf, None).ok()?.ty.width)
+        };
+        inspect(source, typed, source_id, &natural_width, warnings);
+    }
+}
+
+fn assignment_scope<'a>(
+    program: &'a TbProgram,
+    function: &'a crate::ir::TbFunction,
+    source: &'a crate::ir::AssignmentSource,
+) -> SourceScope<'a> {
+    SourceScope {
+        program,
+        function,
+        bindings: &source.bindings,
+        ports: &source.ports,
+    }
 }
 
 /// Inspect freshly lowered IR. Callers that rewrite statements, block layout,
@@ -140,11 +164,18 @@ pub fn run(program: &TbProgram) -> SizingReport {
                 let leaf = |expr: &Expr| match expr {
                     Expr::Local(id) => types.get(id).cloned(),
                     Expr::Port(port) => port.value_type.clone(),
-                    _ => None,
+                    _ => crate::ir::integer_source::record_leaf_type(
+                        expr,
+                        &function.locals,
+                        &program.records,
+                    ),
                 };
-                if let Ok(expr) =
-                    source_expression(source, &leaf).and_then(|expr| resolve(&expr, &leaf, None))
-                {
+                if let Some(expr) = source.expression.as_ref().and_then(|ast| {
+                    assignment_scope(program, function, source)
+                        .lower(ast, &leaf)
+                        .and_then(|expr| resolve(&expr, &leaf, None))
+                        .ok()
+                }) {
                     types.insert(source.destination, scalar_type(&expr));
                     progress = true;
                 }
@@ -156,7 +187,11 @@ pub fn run(program: &TbProgram) -> SizingReport {
         let leaf = |expr: &Expr| match expr {
             Expr::Local(id) => types.get(id).cloned(),
             Expr::Port(port) => port.value_type.clone(),
-            _ => None,
+            _ => crate::ir::integer_source::record_leaf_type(
+                expr,
+                &function.locals,
+                &program.records,
+            ),
         };
         for (block_index, block) in function.blocks.iter().enumerate() {
             for (statement, stmt) in block.stmts.iter().enumerate() {
@@ -171,17 +206,25 @@ pub fn run(program: &TbProgram) -> SizingReport {
                         })
                         .collect();
                     let result = if let [source] = sources.as_slice() {
-                        source_expression(source, &leaf).and_then(|expr| {
-                            if source.declaration == Some(false) {
-                                resolve(&expr, &leaf, None)
-                            } else {
-                                let destination = types
-                                    .get(destination)
-                                    .cloned()
-                                    .ok_or(SizingError("source destination type is unresolved"))?;
-                                resolve(&expr, &leaf, Some(destination))
-                            }
-                        })
+                        source
+                            .expression
+                            .as_ref()
+                            .ok_or(SizingError(
+                                "implicit initialization has no source expression",
+                            ))
+                            .and_then(|ast| {
+                                assignment_scope(program, function, source).lower(ast, &leaf)
+                            })
+                            .and_then(|expr| {
+                                if source.declaration == Some(false) {
+                                    resolve(&expr, &leaf, None)
+                                } else {
+                                    let destination = types.get(destination).cloned().ok_or(
+                                        SizingError("source destination type is unresolved"),
+                                    )?;
+                                    resolve(&expr, &leaf, Some(destination))
+                                }
+                            })
                     } else if sources.is_empty()
                         && matches!(stmt, Stmt::DutRead(..))
                         && function.port_snapshots.contains(destination)
@@ -197,12 +240,10 @@ pub fn run(program: &TbProgram) -> SizingReport {
                     };
                     if let (Ok(typed), [source]) = (&result, sources.as_slice()) {
                         if let Some(expr) = &source.expression {
-                            inspect_source(
+                            assignment_scope(program, function, source).inspect(
                                 expr,
                                 typed,
                                 source.source_id,
-                                &source.bindings,
-                                &source.ports,
                                 &leaf,
                                 &mut report.warnings,
                             );
@@ -223,6 +264,12 @@ pub fn run(program: &TbProgram) -> SizingReport {
             ("DUT write", &function.write_sources),
         ] {
             for source in sources {
+                let scope = SourceScope {
+                    program,
+                    function,
+                    bindings: &source.bindings,
+                    ports: &source.ports,
+                };
                 let result = (|| {
                     let destination = if context == "DUT write" {
                         let statement = source
@@ -241,21 +288,14 @@ pub fn run(program: &TbProgram) -> SizingReport {
                     } else {
                         None
                     };
-                    let expr = crate::ir::integer_source::lower_typed(
-                        &source.expression,
-                        &|name| source.bindings.get(name).copied(),
-                        &|key| source.ports.get(key).cloned(),
-                        &leaf,
-                    )?;
+                    let expr = scope.lower(&source.expression, &leaf)?;
                     resolve(&expr, &leaf, destination)
                 })();
                 if let Ok(typed) = &result {
-                    inspect_source(
+                    scope.inspect(
                         &source.expression,
                         typed,
                         source.source_id,
-                        &source.bindings,
-                        &source.ports,
                         &leaf,
                         &mut report.warnings,
                     );

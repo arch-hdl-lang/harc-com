@@ -1,6 +1,6 @@
 use super::{AstExpr, ExprKind, SizingWarning, SourceId};
-use crate::ir::integer_semantics::{Conversion, TypedExpr, TypedExprKind};
-use crate::ir::{BinOp, Expr, UnOp};
+use crate::ir::integer_semantics::{constant_bits, TypedExpr, TypedExprKind};
+use crate::ir::{BinOp, UnOp};
 
 fn unconverted(mut expr: &TypedExpr) -> &TypedExpr {
     while let TypedExprKind::Convert(_, inner) = &expr.kind {
@@ -14,49 +14,6 @@ fn unparenthesized(mut expr: &AstExpr) -> &AstExpr {
         expr = inner;
     }
     expr
-}
-
-fn mask(width: u32) -> Option<u128> {
-    match width {
-        1..=127 => Some((1u128 << width) - 1),
-        128 => Some(u128::MAX),
-        _ => None,
-    }
-}
-
-// Evaluate the supported constant count expressions as typed bit patterns.
-// The resolver has already reinterpreted the shift count as unsigned.
-fn constant_bits(expr: &TypedExpr) -> Option<u128> {
-    let value = match &expr.kind {
-        TypedExprKind::Leaf(Expr::Literal { value, .. }) => u128::from(*value),
-        TypedExprKind::Convert(op, inner) => {
-            let value = constant_bits(inner)?;
-            if *op == Conversion::SignExtend && value & (1 << (inner.ty.width - 1)) != 0 {
-                value | !mask(inner.ty.width)?
-            } else {
-                value
-            }
-        }
-        TypedExprKind::Unary(UnOp::Neg, inner) => constant_bits(inner)?.wrapping_neg(),
-        TypedExprKind::Unary(UnOp::BitNot, inner) => !constant_bits(inner)?,
-        TypedExprKind::Binary(op, lhs, rhs) => {
-            let (lhs, rhs) = (constant_bits(lhs)?, constant_bits(rhs)?);
-            match op {
-                BinOp::Add => lhs.wrapping_add(rhs),
-                BinOp::Sub => lhs.wrapping_sub(rhs),
-                BinOp::Mul => lhs.wrapping_mul(rhs),
-                BinOp::BitOr => lhs | rhs,
-                BinOp::BitAnd => lhs & rhs,
-                BinOp::BitXor => lhs ^ rhs,
-                BinOp::Shl if rhs < 128 => lhs << rhs,
-                BinOp::Shr if rhs < 128 => lhs >> rhs,
-                BinOp::Shl | BinOp::Shr => 0,
-                _ => return None,
-            }
-        }
-        _ => return None,
-    };
-    Some(value & mask(expr.ty.width)?)
 }
 
 pub(super) fn inspect(

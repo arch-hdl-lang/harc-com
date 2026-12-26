@@ -238,5 +238,25 @@
   "range_negative_write": {
     "width": 32,
     "hex": "cc6677dd"
+  },
+  "const_shift": {
+    "width": 64,
+    "hex": "0000010000000000"
+  },
+  "const_mask": {
+    "width": 64,
+    "hex": "fffffffffffffff0"
+  },
+  "const_trunc": {
+    "width": 8,
+    "hex": "34"
+  },
+  "const_wide": {
+    "width": 128,
+    "hex": "00000010000000000000000000000000"
+  },
+  "const_logical": {
+    "width": 8,
+    "hex": "40"
   }
 }

@@ -34,7 +34,7 @@ not an additional source-expression sizing context.
 
 Unresolved assignments or conditions, wider values, division/remainder,
 `for`/`repeat` synthetic counters, `wait until`, concurrent assertions,
-host state, constraints, and other schemas are rejected.
+host state, and other schemas are rejected.
 Calls remain outside the source adapter. Direct whole scalar DUT ports of
 1–128 bits support reads, writes, predicates and hexadecimal diagnostics. The elaborated
 interface catalog supplies width, signedness and direction; missing/unresolved
@@ -69,7 +69,7 @@ the resolved sizing pass, allowing narrow counters such as `count = count + 1`.
 The opt-in lowering entry also defers local scalar storage and literal-peer
 fit rules to SV preparation; direct sized literals in predicates retain their
 source width. Other frontend checks remain in force, including legacy
-mixed-sign operand restrictions. The optional sizing diagnostics in
+mixed-sign operand restrictions for procedural expressions. The optional sizing diagnostics in
 `harc check --integer-semantics sv` cover resolved source expressions.
 
 The range/wide-element regression is `tests/fixtures/sv_integer_ranges_test.harc`:
@@ -112,6 +112,38 @@ The current subset is sufficient for the issue's small reproducer, not a general
 large-testbench migration. Unsupported diagnostics and changed checker results
 must be triaged before expanding support or changing defaults. In particular,
 narrow complements assigned wide and signed `>>` intentionally change values.
+
+### Constants and scalar constraints
+
+SV mode folds file-scope integral constants using the same effective widths as
+procedural expressions. A declared destination supplies context, and assignment
+conversions happen after evaluation. An inferred constant keeps the width and
+signedness of its self-determined expression. A declared `bool` or `bit` constant
+converts to one bit, matching SV-mode local storage. Use a comparison to express
+a full-width nonzero test. Earlier constants can be used in later initializers,
+procedural expressions, and solver clauses. The scalar limit is 128 bits.
+Constant function calls and division/remainder are outside this subset.
+
+SV mode resolves scalar hard `keep` and `randomize ... with` clauses against
+transaction field types and these folded constants. The live Z3 solver uses
+explicit extensions, truncations and signedness for each resolved operation.
+`>>` is logical. Shift counts keep their entire value before Z3 operands are
+adapted to the same width. Comparisons supply context to their operands, so
+`result == one << 40` with a 64-bit field `result` evaluates the shift at 64 bits.
+
+The stage supports plain scalar records and direct field reads. It rejects
+runtime captures, relation calls, soft constraints, sets/ranges, solver
+directives, field attributes, and aggregate or conditional fields. The legacy
+constraint renderer and the legacy solver descriptor table serve legacy mode.
+SV clauses go directly to the generated Z3 solver, and are visible under
+`dump-ir --pass sv-integer-sizing`.
+
+The paired runtime fixture runs with Verilator and Z3:
+
+```sh
+harc sim --integer-semantics sv --sv tests/dut/top_counter.sv --top Top \
+  tests/fixtures/sv_integer_constants_constraints_test.harc --outdir /tmp/harc-sv-solver
+```
 
 ### Implemented inspection stage
 

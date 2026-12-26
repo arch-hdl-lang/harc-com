@@ -933,6 +933,7 @@ fn validate_program_tables(prog: &TbProgram, has_randomize_plan: bool) -> Result
     // enter common layout until its ownership is classified deliberately.
     let TbProgram {
         requires_sv_preparation: _,
+        sv_constants: _,
         functions: _,
         testbench_types: _,
         testbenches: _,
