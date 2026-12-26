@@ -3882,11 +3882,28 @@ pub(super) fn comp_base_cpp_subst_cx(cx: &ECx<'_>, base: &crate::ir::ComponentBa
             || c.cycle_handlers.iter().any(|h| h.function == cx.func.id)
             || c.watchdog.as_ref().is_some_and(|w| w.function == cx.func.id)).and_then(|c| prog.components.iter().position(|p| std::ptr::eq(p, c))).map(|i| crate::ir::ComponentId(i as u32));
     }
+    let mut const_view = false;
     for segment in path {
         let field = component.and_then(|id| prog.components.get(id.index())).and_then(|c| c.field(segment));
         rendered = format!("{rendered}.{segment}");
-        if field.is_some_and(|f| f.is_ref) { rendered = format!("harc_ref({rendered}, \"{segment}\")"); }
-        component = field.and_then(|f| match f.kind { K::Sub { component, .. } => Some(component), _ => None });
+        if let Some(field) = field {
+            if field.is_ref {
+                const_view |= field.is_const_ref;
+                if const_view {
+                    let target = match field.kind {
+                        K::Sub { component, .. } => prog.components.get(component.index()).map(|c| c.name.as_str()),
+                        K::ScoreboardSub { scoreboard } => prog.scoreboards.get(scoreboard.index()).map(|s| s.name.as_str()),
+                        _ => None,
+                    }.ok_or_else(|| EmitError(format!("tbir: component ref `{segment}` has no target type")))?;
+                    rendered = format!("harc_ref<const {target}>({rendered}, \"{segment}\")");
+                } else {
+                    rendered = format!("harc_ref({rendered}, \"{segment}\")");
+                }
+            }
+            component = match field.kind { K::Sub { component, .. } => Some(component), _ => None };
+        } else {
+            component = None;
+        }
     }
     Ok(rendered)
 }

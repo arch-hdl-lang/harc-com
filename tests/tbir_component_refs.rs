@@ -69,6 +69,89 @@ fn handles_lower_and_verify() {
 }
 
 #[test]
+fn const_ref_reads_and_const_to_const_binding_work() {
+    let file = merged(include_str!("fixtures/const_ref_test.harc"));
+    let prog = lower::lower_program(&file).expect("const refs lower");
+    verify::verify_program(&prog).expect("const refs verify");
+    let cpp = tbir::emit(&prog, &file, &cpp_tb::EmitOpts::default()).expect("const refs emit");
+    assert!(cpp.contains("const Board* view = nullptr"), "{cpp}");
+    assert!(cpp.contains("const Holder* view = nullptr"), "{cpp}");
+    assert!(cpp.contains("harc_ref<const Board>"), "{cpp}");
+    assert!(cpp.contains("harc_ref<const Holder>"), "{cpp}");
+}
+
+#[test]
+fn const_ref_capability_escapes_are_rejected_before_codegen() {
+    let const_source = include_str!("fixtures/const_ref_test.harc");
+    let cases = [
+        (
+            const_source.replace(
+                "board.increment()",
+                "pair.first.view.count = 4",
+            ),
+            "write through a `const ref`",
+        ),
+        (
+            const_source.replace(
+                "board.increment()",
+                "pair.first.view.values[0] = 4",
+            ),
+            "write through a `const ref`",
+        ),
+        (
+            const_source.replace(
+                "board.increment()",
+                "pair.first.view.pending.push(4)",
+            ),
+            "call a method or emit an event through a `const ref`",
+        ),
+        (
+            const_source.replace(
+                "board.increment()",
+                "emit pair.first.view.pulse(4)",
+            ),
+            "emit an event through a `const ref`",
+        ),
+        (
+            const_source.replace(
+                "board.increment()",
+                "pair.first.view.increment()",
+            ),
+            "call a method or emit an event through a `const ref`",
+        ),
+        (
+            const_source.replace("board.increment()", "pair.first.view.size()"),
+            "call a method or emit an event through a `const ref`",
+        ),
+        (
+            const_source.replace(
+                "    second : Reader",
+                "    second : Reader\n    mutable : MutableReader",
+            )
+            .replace("agent Reader\n    view : const ref Board\nend agent Reader", "agent Reader\n    view : const ref Board\nend agent Reader\nagent MutableReader\n    view : ref Board\nend agent MutableReader")
+            .replace("pair.second.view = ref pair.first.view", "pair.mutable.view = ref pair.first.view"),
+            "bind a mutable ref from a const view",
+        ),
+        (
+            const_source.replace(
+                "        board.increment()",
+                "        let escape : Board = pair.first.view\n        board.increment()",
+            ),
+            "copy a component value through a `const ref`",
+        ),
+    ];
+    for (source, expected) in cases {
+        let file = parse_source(&source).expect("parse const-ref negative case");
+        let diagnostics = harc::component_privacy::diagnostics(std::slice::from_ref(&file));
+        assert!(
+            diagnostics.iter().any(|d| d.message.contains(expected)),
+            "expected `{expected}` in {diagnostics:?}"
+        );
+        assert!(lower::lower_program(&file).is_err(), "accepted unsafe const-ref use");
+    }
+}
+
+#[test]
 fn invalid_bindings_are_rejected() {
     for (from, to) in [
         ("env.checker.sb = ref sb", "env.checker.sb = sb"),
@@ -83,7 +166,7 @@ fn invalid_bindings_are_rejected() {
         ("sb : ref Board", "sb : ref Board default 0"),
     ] {
         assert!(SOURCE.contains(from));
-        let file = merged(&SOURCE.replace(from, to));
+        let file = parse_source(&SOURCE.replace(from, to)).expect("parse invalid binding");
         assert!(lower::lower_program(&file).is_err(), "accepted {to}");
     }
 }
@@ -171,6 +254,25 @@ fn check_and_sim_reject_before_emission() {
             && log.contains("env.checker.sb"),
         "{log}"
     );
+    let const_bad = dir.join("const_write.harc");
+    std::fs::write(
+        &const_bad,
+        include_str!("fixtures/const_ref_test.harc").replace(
+            "board.increment()",
+            "pair.first.view.count = 4",
+        ),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_harc"))
+        .arg("check")
+        .arg(&const_bad)
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && log.contains("cannot write through a `const ref`"),
+        "{log}"
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -193,6 +295,7 @@ fn handles_simulate_and_fail_closed() {
     for (name, src, expected) in [
         ("alias", SOURCE.to_owned(), None),
         ("split", SOURCE.to_owned(), None),
+        ("const_ref", include_str!("fixtures/const_ref_test.harc").to_owned(), None),
         (
             "unbound",
             SOURCE.replace("env.checker.sb = ref sb", "// intentionally unbound"),
@@ -262,8 +365,10 @@ fn testbench_ref_qualifiers_are_never_silently_discarded() {
         "ref Board default 0",
         "const ref Board default 0",
     ] {
-        let source = SOURCE.replace("    sb : Board\n", &format!("    sb : {qualifier}\n"));
-        let file = merged(&source);
+        let source = format!(
+            "scoreboard Board\n    count : uint<32>\nend scoreboard Board\ntestbench Tb\n    sb : {qualifier}\nend testbench Tb\nimpl Example for Tb\n    run\n    end run\nend impl Example\n"
+        );
+        let file = parse_source(&source).expect("parse testbench ref field");
         let error = lower::lower_program(&file)
             .expect_err("testbench refs must be rejected before desugaring");
         assert!(
@@ -287,7 +392,8 @@ fn data_scoreboard_ref_qualifiers_are_not_discarded() {
             "scoreboard DataBoard\n    count : uint<32>",
             &format!("scoreboard DataBoard\n    count : {qualifier}"),
         );
-        let error = lower::lower_program(&merged(&source)).expect_err("unsupported scoreboard ref");
+        let parsed = parse_source(&source).expect("parse scoreboard ref");
+        let error = lower::lower_program(&parsed).expect_err("unsupported scoreboard ref");
         assert!(
             error
                 .to_string()
