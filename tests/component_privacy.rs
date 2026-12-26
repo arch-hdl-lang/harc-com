@@ -269,3 +269,122 @@ end extend Vault
         component_privacy::validate(&[files[0].clone(), parse("bad-hook.harc", &bad)]).unwrap_err();
     assert!(err.message.contains("Vault.change"), "{err:?}");
 }
+
+#[test]
+fn readonly_receiver_methods_are_callable_and_checked_transitively() {
+    let types = r#"
+scoreboard Leaf
+    private value : uint<8> default 3
+    readonly function read() -> uint<8>
+        return value
+    end function read
+    readonly function read_local() -> uint<8>
+        let local : uint<8> = value
+        local = local + 1
+        return local
+    end function read_local
+    function mutate()
+        value = value + 1
+    end function mutate
+end scoreboard Leaf
+scoreboard Root
+    leaf : Leaf
+    readonly function read_leaf() -> uint<8>
+        return leaf.read()
+    end function read_leaf
+end scoreboard Root
+agent Reader
+    view : const ref Root
+end agent Reader
+"#;
+    let types_file = parse("types.harc", types);
+    let use_file = parse("use.harc", r#"
+test Example
+    let r : Reader
+    run
+        assert r.view.read_leaf() == 3
+    end run
+end test Example
+"#);
+    component_privacy::validate(&[types_file.clone(), use_file])
+        .expect("readonly receiver calls are allowed through const refs");
+
+    for (member, body) in [
+        ("bad_write", "leaf.value = 1"),
+        ("bad_call", "leaf.mutate()"),
+    ] {
+        let invalid = format!(
+            "scoreboard Bad\n    leaf : Leaf\n    readonly function bad()\n        {}\n    end function bad\nend scoreboard Bad",
+            body
+        );
+        let bad_files = [parse("types.harc", &format!("{}\n{}", types, invalid))];
+        let err = component_privacy::validate(&bad_files).expect_err(member);
+        assert!(err.message.contains("readonly receiver"), "{err:?}");
+    }
+
+    let invalid_param = format!(
+        "scoreboard Bad\n    readonly function bad(other : Leaf)\n    end function bad\nend scoreboard Bad"
+    );
+    let bad_files = [parse("types.harc", &format!("{}\n{}", types, invalid_param))];
+    let err = component_privacy::validate(&bad_files).expect_err("handle parameter");
+    assert!(err.message.contains("mutable-capability parameter"), "{err:?}");
+}
+
+#[test]
+fn readonly_methods_reject_implicit_dut_mutation() {
+    for body in ["dut.en = 1", "release dut.inject", "bus.request.valid = 1"] {
+        let source = format!(
+            "agent Driver\n    readonly function touch()\n        {body}\n    end function touch\nend agent Driver"
+        );
+        let err = component_privacy::validate(&[parse("driver.harc", &source)]).unwrap_err();
+        assert!(err.message.contains("readonly receiver"), "{body}: {err:?}");
+    }
+}
+
+#[test]
+fn readonly_methods_reject_randomizing_receiver_fields_in_expressions() {
+    let source = r#"
+transaction Packet
+    value : uint<8>
+end transaction Packet
+agent Driver
+    packet : Packet
+    readonly function trial() -> bool
+        return randomize(packet)
+    end function trial
+end agent Driver
+"#;
+    let err = component_privacy::validate(&[parse("driver.harc", source)]).unwrap_err();
+    assert!(
+        err.message.contains("cannot randomize through a readonly receiver"),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn readonly_extension_keeps_its_receiver_contract() {
+    let extension = r#"
+extend Target
+    readonly function read() -> uint<8>
+        return value
+    end function read
+end extend Target
+"#;
+    let component = "agent Target\n    value : uint<8>\nend agent Target";
+    let files = [
+        parse("component.harc", component),
+        parse("extension.harc", extension),
+    ];
+    component_privacy::validate(&files).unwrap();
+    let pretty = harc::pretty::print(&files[1]);
+    assert!(pretty.contains("readonly function read"), "{pretty}");
+    parse("pretty.harc", &pretty);
+
+    let unsupported = "transactor Target\n    value : uint<8>\nend transactor Target";
+    let files = [parse("transactor.harc", unsupported), files[1].clone()];
+    let err = component_privacy::validate(&files).unwrap_err();
+    assert!(
+        err.message.contains("not supported in transactors or testbenches"),
+        "{err:?}"
+    );
+}

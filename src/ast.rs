@@ -685,6 +685,9 @@ pub struct HookableMethod {
     /// `[&]`-capturing lambda named `<Type>_<method>` resolved by
     /// `resolve_component_method_call` at any call site.
     pub is_hookable: bool,
+    /// Explicit receiver-readonly contract (`readonly function`). Hookable
+    /// methods are not readonly until hook dispatch has a sound const contract.
+    pub is_readonly: bool,
 }
 
 // ── Transactor (§8.1) ──────────────────────────────────────────────────────

@@ -1716,6 +1716,7 @@ fn specialize_component_aspects_with_roots(
                 body: h.body,
                 span: h.span,
                 is_hookable: false,
+                is_readonly: false,
             };
             *index += 1;
             by_method
