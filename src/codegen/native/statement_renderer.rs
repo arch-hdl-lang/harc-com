@@ -3,6 +3,105 @@
 use super::*;
 
 impl Emitter {
+    fn numeric_range_requires_signed(&self, expr: &Expr) -> bool {
+        let consts = self
+            .consts
+            .iter()
+            .map(|(name, value)| {
+                let ty = if value.signedness == crate::constraints::Signedness::Signed {
+                    crate::ir::IrType::SInt(value.width)
+                } else {
+                    crate::ir::IrType::UInt(value.width)
+                };
+                (
+                    name.clone(),
+                    crate::ir::lower::ConstVal::typed(value.value, ty),
+                )
+            })
+            .collect();
+        crate::ir::lower::fold_const(expr, &consts, "").is_ok_and(|v| v.is_negative())
+            || self.numeric_range_signedness(expr) == Some(true)
+    }
+
+    // None denotes an untyped integer, which adopts the other operand's type,
+    // matching TB-IR common_expr_type rather than C++ literal signedness.
+    fn numeric_range_signedness(&self, expr: &Expr) -> Option<bool> {
+        fn common(a: Option<bool>, b: Option<bool>) -> Option<bool> {
+            match (a, b) {
+                (Some(a), Some(b)) => Some(a && b),
+                _ => a.or(b),
+            }
+        }
+        match &*expr.kind {
+            ExprKind::Int(_) => None,
+            ExprKind::Paren(inner) => self.numeric_range_signedness(inner),
+            ExprKind::Unary {
+                op: UnaryOp::Not | UnaryOp::NotKw,
+                ..
+            } => Some(false),
+            ExprKind::Unary { expr: inner, .. } => self.numeric_range_signedness(inner),
+            ExprKind::Binary { op, lhs, rhs } => match op {
+                BinaryOp::Eq
+                | BinaryOp::Ne
+                | BinaryOp::Lt
+                | BinaryOp::Le
+                | BinaryOp::Gt
+                | BinaryOp::Ge
+                | BinaryOp::AndAnd
+                | BinaryOp::OrOr
+                | BinaryOp::AndKw
+                | BinaryOp::OrKw => Some(false),
+                BinaryOp::Shl | BinaryOp::Shr => self.numeric_range_signedness(lhs),
+                BinaryOp::AddWrap | BinaryOp::SubWrap | BinaryOp::MulWrap => Some(false),
+                _ => common(
+                    self.numeric_range_signedness(lhs),
+                    self.numeric_range_signedness(rhs),
+                ),
+            },
+            ExprKind::Ternary {
+                then_branch,
+                else_branch,
+                ..
+            } => common(
+                self.numeric_range_signedness(then_branch),
+                self.numeric_range_signedness(else_branch),
+            ),
+            ExprKind::Ident(id) if self.consts.contains_key(&id.name) => {
+                Some(self.consts[&id.name].signedness == crate::constraints::Signedness::Signed)
+            }
+            _ => Some(self.infer_expr_signed_best_effort(expr)),
+        }
+    }
+
+    pub(super) fn emit_numeric_for_header(&mut self, f: &ForStmt, lo: &Expr, hi: &Expr) {
+        let var = &f.var.name;
+        if let Some(end) = f.range_end {
+            let bound = self.fresh_internal_name("range_end");
+            let lower = self.fresh_internal_name("range_start");
+            let done = self.fresh_internal_name("range_done");
+            let signed =
+                self.numeric_range_requires_signed(lo) || self.numeric_range_requires_signed(hi);
+            let ty = if signed { "int64_t" } else { "uint64_t" };
+            write!(self.out, "for ({ty} {lower} = ").ok();
+            self.emit_expr(lo);
+            write!(self.out, ", {bound} = ").ok();
+            self.emit_expr(hi);
+            let cmp = if end == RangeEnd::Exclusive {
+                "<"
+            } else {
+                "<="
+            };
+            // The update clause runs on continue, and never increments MAX.
+            writeln!(self.out, ", {var} = {lower}, {done} = 0; !{done} && {var} {cmp} {bound}; {done} = ({var} >= {bound}), {var} += !{done}) {{").ok();
+        } else {
+            write!(self.out, "for (int64_t {var} = ").ok();
+            self.emit_expr(lo);
+            write!(self.out, "; {var} <= ").ok();
+            self.emit_expr(hi);
+            writeln!(self.out, "; {var}++) {{").ok();
+        }
+    }
+
     pub(super) fn emit_tseq(&mut self, t: &TseqDecl, depth: usize) {
         // Inner type: pull T out of `TSeq<T>`. Default to `int64_t` if
         // the user wrote a bare `tseq`-as-block without a return clause.
@@ -199,17 +298,14 @@ impl Emitter {
                 if let ExprKind::RangeLit {
                     lo: Some(lo),
                     hi: Some(hi),
+                    ..
                 } = &*f.iter.kind
                 {
                     // `for i in lo .. hi` — emit as an indexed C++ for loop.
                     // The range is INCLUSIVE of `hi` (matches ARCH), so the
                     // bound is `<=`, not `<`. Keep in lockstep with the tbir
                     // lowering in `ir::lower::control::lower_for`.
-                    write!(self.out, "for (int64_t {var} = ").ok();
-                    self.emit_expr(lo);
-                    write!(self.out, "; {var} <= ").ok();
-                    self.emit_expr(hi);
-                    writeln!(self.out, "; {var}++) {{").ok();
+                    self.emit_numeric_for_header(f, lo, hi);
                     self.emit_block_with_bindings(
                         &f.body,
                         depth + 1,

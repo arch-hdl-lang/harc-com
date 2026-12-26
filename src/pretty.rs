@@ -595,6 +595,7 @@ fn print_component_item(out: &mut String, it: &ComponentItem, depth: usize) {
             print_doc(out, &f.doc, depth);
             if !f.probes.is_empty() {
                 pad(out, depth);
+                if f.visibility == MemberVisibility::Private { write!(out, "private ").ok(); }
                 write!(out, "let {} : ", f.name.name).ok();
                 print_type(out, &f.ty);
                 writeln!(out).ok();
@@ -606,6 +607,10 @@ fn print_component_item(out: &mut String, it: &ComponentItem, depth: usize) {
                 return;
             }
             pad(out, depth);
+            match f.visibility {
+                MemberVisibility::Private => write!(out, "private ").ok(),
+                MemberVisibility::Public => None,
+            };
             write!(out, "{} : ", f.name.name).ok();
             if let Some(d) = f.direction {
                 let s = match d {
@@ -666,6 +671,10 @@ fn print_component_item(out: &mut String, it: &ComponentItem, depth: usize) {
             // methods use `end function [<name>]` so the closer
             // mirrors the opener.
             pad(out, depth);
+            match h.visibility {
+                MemberVisibility::Private => write!(out, "private ").ok(),
+                MemberVisibility::Public => None,
+            };
             if h.is_hookable {
                 write!(out, "hookable {}", h.name.name).ok();
             } else {
@@ -1119,7 +1128,30 @@ fn print_stmt(out: &mut String, s: &Stmt, depth: usize) {
         StmtKind::For(f) => {
             pad(out, depth);
             write!(out, "for {} in ", f.var.name).ok();
-            print_expr(out, &f.iter);
+            if let (
+                Some(end),
+                ExprKind::RangeLit {
+                    lo: Some(lo),
+                    hi: Some(hi),
+                    ..
+                },
+            ) = (f.range_end, &*f.iter.kind)
+            {
+                print_expr(out, lo);
+                write!(
+                    out,
+                    " {} ",
+                    if end == RangeEnd::Exclusive {
+                        "..<"
+                    } else {
+                        "..="
+                    }
+                )
+                .ok();
+                print_expr(out, hi);
+            } else {
+                print_expr(out, &f.iter);
+            }
             writeln!(out).ok();
             print_block_inner(out, &f.body, depth + 1);
             pad(out, depth);
@@ -1518,6 +1550,11 @@ pub fn print_expr(out: &mut String, e: &Expr) {
         }
         ExprKind::Index { target, index } => {
             print_expr(out, target);
+            if matches!(&*index.kind, ExprKind::RangeLit { lo: Some(_), hi: Some(_), .. } | ExprKind::RangeLit { end: Some(_), .. }) {
+                // The range printer includes its own brackets.
+                print_expr(out, index);
+                return;
+            }
             write!(out, "[").ok();
             print_expr(out, index);
             write!(out, "]").ok();
@@ -1603,12 +1640,21 @@ pub fn print_expr(out: &mut String, e: &Expr) {
             print_hash_count(out, count);
             write!(out, "]").ok();
         }
-        ExprKind::RangeLit { lo, hi } => {
+        ExprKind::RangeLit { lo, hi, end } => {
             write!(out, "[").ok();
             if let Some(l) = lo {
                 print_expr(out, l);
             }
-            write!(out, "..").ok();
+            write!(
+                out,
+                "{}",
+                match end {
+                    Some(RangeEnd::Exclusive) => "..<",
+                    Some(RangeEnd::Inclusive) => "..=",
+                    None => "..",
+                }
+            )
+            .ok();
             if let Some(h) = hi {
                 print_expr(out, h);
             }

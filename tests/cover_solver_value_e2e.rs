@@ -47,6 +47,10 @@ fn scratch(name: &str) -> PathBuf {
 /// Simulate `source` against `tests/dut/top_counter.sv` and require a clean
 /// pass. Returns stdout for extra checks.
 fn simulate(name: &str, source: &str) -> Option<String> {
+    simulate_with_codegen(name, source, "tbir")
+}
+
+fn simulate_with_codegen(name: &str, source: &str, backend: &str) -> Option<String> {
     if !verilator_present() {
         eprintln!("skipping {name}: verilator not found on PATH");
         return None;
@@ -59,7 +63,7 @@ fn simulate(name: &str, source: &str) -> Option<String> {
         .arg("--sv")
         .arg(root().join("tests/dut/top_counter.sv"))
         .arg(&file)
-        .args(["--top", "Top", "--jobs", "2", "--outdir"])
+        .args(["--top", "Top", "--codegen", backend, "--jobs", "2", "--outdir"])
         .arg(dir.join("out"))
         .env("HARC_NO_LEARN", "1")
         .output()
@@ -671,4 +675,136 @@ impl Test for Tb
 end impl Test
 "#,
     );
+}
+
+#[test]
+fn named_wide_constants_keep_all_bits_in_randomize_constraints() {
+    simulate(
+        "randomize_wide_constants",
+        r#"const BASE : uint<96> = 0x100000000000000000000
+const WANT : uint<96> = BASE +% 8'd3
+const UNTYPED = BASE
+const NEG_ONE = -1
+const NEG : sint<160> = -0x100000000000000000000000000000005
+const SMALL : uint<8> = 7
+
+transaction Packet
+    u : uint<96>
+    s : sint<160>
+    small : uint<8>
+    keep u == WANT
+end transaction Packet
+
+transaction SmallPacket
+    value : uint<8>
+    keep (WANT >> 80) == 1
+    keep NEG_ONE < UNTYPED
+    keep value == SMALL
+end transaction SmallPacket
+
+transaction SmallRange
+    value : uint<8> with [range(WANT >> 80, WANT >> 80)]
+    keep value >= 0
+end transaction SmallRange
+
+test NamedWideConstraintConstants
+    let dut : Top
+    run
+        let p : Packet
+        randomize(p) with
+            p.s == NEG
+            p.small == SMALL
+        end randomize
+        assert p.u == WANT else fail("lost high bits of an unsigned constant in keep")
+        assert p.s == NEG else fail("lost high bits of a signed constant in randomize with")
+        assert p.small == SMALL else fail("narrow constant changed in a wide solver")
+        let small : SmallPacket
+        randomize(small)
+        assert small.value == SMALL else fail("solver width ignored a wide constant")
+        let bounded : SmallRange
+        randomize(bounded)
+        assert bounded.value == 1 else fail("range bounds lost the wide constant")
+    end run
+end test NamedWideConstraintConstants
+"#,
+    );
+}
+
+#[test]
+fn wide_named_guard_writes_back_the_active_subtype_on_both_backends() {
+    let source = r#"const LIMIT : uint<96> = 0x100000000000000000003
+
+transaction Packet
+    selector : uint<96>
+    when selector == LIMIT
+        payload : uint<8>
+        keep payload == 42
+    end when
+end transaction Packet
+
+test NamedWideGuard
+    let dut : Top
+    run
+        let p : Packet
+        randomize(p) with
+            p.selector == LIMIT
+        end randomize
+        assert p.selector == LIMIT else fail("lost high bits of the selector")
+        assert p.payload == 42 else fail("did not write back the active subtype")
+    end run
+end test NamedWideGuard
+"#;
+    simulate("wide_named_guard_tbir", source);
+    simulate_with_codegen("wide_named_guard_v1", source, "v1");
+}
+
+#[test]
+fn a_record_qualifier_does_not_select_a_shadowed_wide_constant() {
+    let source = format!(
+        r#"const SELECTOR = 0x1{}
+
+transaction Packet
+    value : uint<8>
+end transaction Packet
+
+test WideConstantShadow
+    let dut : Top
+    run
+        let SELECTOR : Packet
+        randomize(SELECTOR) with
+            SELECTOR.value == 7
+        end randomize
+        assert SELECTOR.value == 7 else fail("record qualifier resolved as a constant")
+    end run
+end test WideConstantShadow
+"#,
+        "0".repeat(256)
+    );
+    simulate("wide_constant_shadow", &source);
+}
+
+#[test]
+fn an_untyped_1024_bit_constant_has_sign_headroom_in_the_solver() {
+    let source = format!(
+        r#"const HIGH = 0x8{}
+const LOW = -1
+
+transaction Packet
+    value : uint<8>
+    keep LOW < HIGH
+    keep value == 7
+end transaction Packet
+
+test FullWidthConstant
+    let dut : Top
+    run
+        let p : Packet
+        randomize(p)
+        assert p.value == 7 else fail("1024-bit unsigned constant became negative")
+    end run
+end test FullWidthConstant
+"#,
+        "0".repeat(255)
+    );
+    simulate("wide_constant_sign_headroom", &source);
 }

@@ -13,10 +13,16 @@ pub struct Parser {
     pos: usize,
     /// When true, `>` is not treated as a binary operator (inside type angle brackets).
     no_angle: bool,
+    in_bin_spec: bool,
+    in_constraint: bool,
+    // Only the direct list argument of the constraint builtin accepts range subscripts.
+    sum_argument_start: Option<usize>,
+    sum_range_warnings: Vec<Span>,
     /// Source text — kept so that newline-aware disambiguation (e.g.
     /// `property foo\n(body)` vs `property foo(args) body`) can check for
     /// newlines between tokens.
     source: Arc<str>,
+    pub bare_range_warnings: Vec<Span>,
     source_id: SourceId,
     source_name: Arc<str>,
 }
@@ -99,6 +105,28 @@ pub fn parse_type_expr_fragment(source: &str) -> Result<TypeExpr, CompileError> 
     p.parse_type_expr()
 }
 
+/// Parse with source spans for the configurable bare-loop-range warning.
+pub fn parse_source_with_warnings(source: &str) -> Result<(SourceFile, Vec<Span>), CompileError> {
+    parse_source_named_with_warnings("<input>", source)
+}
+
+pub fn parse_source_named_with_warnings(name: impl Into<String>, source: &str) -> Result<(SourceFile, Vec<Span>), CompileError> {
+    let (file, loops, _) = parse_source_with_range_diagnostics(name, source)?;
+    Ok((file, loops))
+}
+
+/// Operator spans for bare numeric-loop and constraint-sum ranges, respectively.
+pub fn parse_source_with_range_diagnostics(
+    name: impl Into<String>,
+    source: &str,
+) -> Result<(SourceFile, Vec<Span>, Vec<Span>), CompileError> {
+    let tokens = crate::lexer::tokenize(source).map_err(lex_error)?;
+    let source_id = SourceId(NEXT_SOURCE_ID.fetch_add(1, Ordering::Relaxed));
+    let mut p = Parser::new_named(tokens, source, source_id, Arc::from(name.into()));
+    let file = p.parse_source_file()?;
+    Ok((file, p.bare_range_warnings, p.sum_range_warnings))
+}
+
 pub fn parse_source(source: &str) -> Result<SourceFile, CompileError> {
     parse_source_named("<input>", source)
 }
@@ -108,6 +136,9 @@ pub fn parse_source_named(
     source: &str,
 ) -> Result<SourceFile, CompileError> {
     let tokens = crate::lexer::tokenize(source).map_err(lex_error)?;
+    if let Some(token) = tokens.iter().find(|t| matches!(&t.kind, TokenKind::Ident(s) if s.starts_with(crate::component_namespace::PREFIX))) {
+        return Err(CompileError::general("identifier prefix __harc_pkg_ is reserved for package components", token.span));
+    }
     let source_id = SourceId(NEXT_SOURCE_ID.fetch_add(1, Ordering::Relaxed));
     let mut p = Parser::new_named(tokens, source, source_id, Arc::from(name.into()));
     p.parse_source_file()
@@ -128,7 +159,12 @@ impl Parser {
             tokens,
             pos: 0,
             no_angle: false,
+            in_bin_spec: false,
+            in_constraint: false,
+            sum_argument_start: None,
+            sum_range_warnings: Vec::new(),
             source: Arc::from(source),
+            bare_range_warnings: Vec::new(),
             source_id,
             source_name,
         }
@@ -851,13 +887,13 @@ impl Parser {
         // Spec §4.2: `relation AxiAlignedBurst(t) = AxiBurstLegal(t) && t.addr % 64 == 0`
         let (body, end_span) = if self.check(TokenKind::Eq) {
             self.advance();
-            let e = self.parse_expr()?;
+            let e = self.parse_constraint_expr()?;
             let s = e.span;
             (RelationBody::Alias(e), s)
         } else {
             let mut block = Vec::new();
             while !self.check_end_keyword() {
-                let e = self.parse_expr()?;
+                let e = self.parse_constraint_expr()?;
                 block.push(e);
             }
             let end = self.expect_end(TokenKind::Relation, &name.name)?;
@@ -958,7 +994,15 @@ impl Parser {
         existing_items: &[ComponentItem],
     ) -> Result<ComponentItem, CompileError> {
         let doc = self.consume_outer_doc();
-        match self.peek_kind() {
+        let visibility = if self.check_ident("private")
+            && !self.peek2().is_some_and(|t| t.kind == TokenKind::Colon)
+        {
+            self.advance();
+            MemberVisibility::Private
+        } else {
+            MemberVisibility::Public
+        };
+        let mut item = match self.peek_kind() {
             Some(TokenKind::Setup | TokenKind::Check | TokenKind::Teardown)
                 if component_kind == ComponentKind::Testbench =>
             {
@@ -1002,7 +1046,15 @@ impl Parser {
             Some(TokenKind::Apply) => Ok(ComponentItem::Apply(self.parse_apply()?)),
             Some(TokenKind::Watchdog) => Ok(ComponentItem::Watchdog(self.parse_watchdog()?)),
             _ => Ok(ComponentItem::Field(self.parse_component_field(doc)?)),
+        }?;
+        match &mut item {
+            ComponentItem::Field(f) => f.visibility = visibility,
+            ComponentItem::Hookable(m) => m.visibility = visibility,
+            _ if visibility != MemberVisibility::Public => return Err(CompileError::general(
+                "visibility applies only to component fields and methods".into(), self.peek_span())),
+            _ => {}
         }
+        Ok(item)
     }
 
     fn parse_testbench_let_field(
@@ -1023,6 +1075,7 @@ impl Parser {
             ));
         }
         Ok(ComponentField {
+            visibility: MemberVisibility::Public,
             name: l.name,
             direction: None,
             ty: l.ty.expect("checked above"),
@@ -1315,6 +1368,7 @@ impl Parser {
             .or(bound_to.as_ref().map(|t| t.span()))
             .unwrap_or(ty.span());
         Ok(ComponentField {
+            visibility: MemberVisibility::Public,
             name,
             direction,
             ty,
@@ -1435,6 +1489,7 @@ impl Parser {
         let stmts = self.parse_stmt_list_until_end()?;
         let end = self.expect_hookable_end(&name.name)?;
         Ok(HookableMethod {
+            visibility: MemberVisibility::Public,
             name,
             params,
             return_ty,
@@ -1492,6 +1547,7 @@ impl Parser {
         }
         let end = self.expect_end(TokenKind::Function, &name.name)?;
         Ok(HookableMethod {
+            visibility: MemberVisibility::Public,
             name,
             params,
             return_ty,
@@ -1637,7 +1693,11 @@ impl Parser {
         let start = self.expect(TokenKind::Impl)?.span;
         let name = self.expect_ident()?;
         self.expect(TokenKind::For)?;
-        let tb_ty = self.expect_ident()?;
+        let tb_path = self.parse_dotted_path()?;
+        let tb_ty = Ident {
+            name: tb_path.segments.iter().map(|i| i.name.as_str()).collect::<Vec<_>>().join("."),
+            span: tb_path.span,
+        };
         let inner_doc = self.consume_inner_doc();
 
         // Body — same shape as `parse_test`. Bare statements +
@@ -1881,7 +1941,7 @@ impl Parser {
             // `On` would be reachable here too, but the test-body arm above
             // already claims it (the dispatcher disambiguates structurally,
             // not by target-kind lookup). Keep the component-only tokens.
-            Some(TokenKind::Connect) | Some(TokenKind::Hookable) => {
+            Some(TokenKind::Connect) | Some(TokenKind::Hookable) | Some(TokenKind::Function) => {
                 let mut items = Vec::new();
                 while !self.check_end_keyword() {
                     items.push(self.parse_component_item(
@@ -1889,6 +1949,13 @@ impl Parser {
                         "<extend>",
                         &items,
                     )?);
+                }
+                ExtendBody::Component(items)
+            }
+            _ if self.check_ident("private") => {
+                let mut items = Vec::new();
+                while !self.check_end_keyword() {
+                    items.push(self.parse_component_item(ComponentKind::Env, "<extend>", &items)?);
                 }
                 ExtendBody::Component(items)
             }
@@ -2042,6 +2109,61 @@ impl Parser {
         Ok(())
     }
 
+    fn bin_bracket_has_explicit_range(&self) -> bool {
+        let mut depth = 0usize;
+        for token in self.tokens.iter().skip(self.pos + 1) {
+            match token.kind {
+                TokenKind::LBracket | TokenKind::LParen | TokenKind::LBrace => depth += 1,
+                TokenKind::RBracket if depth == 0 => return false,
+                TokenKind::RBracket | TokenKind::RParen | TokenKind::RBrace => {
+                    depth = depth.saturating_sub(1)
+                }
+                TokenKind::DotDotLt | TokenKind::DotDotEq if depth == 0 => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn parse_bin_range(&mut self) -> Result<Expr, CompileError> {
+        let start = self.expect(TokenKind::LBracket)?.span;
+        self.in_bin_spec = false;
+        let parsed = (|| {
+            let lo = if matches!(
+                self.peek_kind(),
+                Some(TokenKind::DotDot | TokenKind::DotDotLt | TokenKind::DotDotEq)
+            ) {
+                None
+            } else {
+                Some(self.parse_expr_bp(9)?)
+            };
+            let end = match self.peek_kind() {
+                Some(TokenKind::DotDot) => None,
+                Some(TokenKind::DotDotLt) => Some(RangeEnd::Exclusive),
+                Some(TokenKind::DotDotEq) => Some(RangeEnd::Inclusive),
+                _ => {
+                    let close = self.expect(TokenKind::RBracket)?.span;
+                    let mut value = lo.expect("a non-range bracket has a value");
+                    value.span = start.merge(close);
+                    return Ok(value);
+                }
+            };
+            self.advance();
+            let hi = if self.check(TokenKind::RBracket) {
+                None
+            } else {
+                Some(self.parse_expr_bp(9)?)
+            };
+            let close = self.expect(TokenKind::RBracket)?.span;
+            Ok(Expr::new(
+                ExprKind::RangeLit { lo, hi, end },
+                start.merge(close),
+            ))
+        })();
+        self.in_bin_spec = true;
+        parsed
+    }
+
     fn parse_cover_item(&mut self) -> Result<CoverItem, CompileError> {
         if self.check(TokenKind::Cross) {
             let start = self.advance().unwrap().span;
@@ -2083,7 +2205,10 @@ impl Parser {
                         ));
                     }
                     self.expect(TokenKind::Eq)?;
-                    let spec = self.parse_expr()?;
+                    self.in_bin_spec = true;
+                    let spec = self.parse_expr();
+                    self.in_bin_spec = false;
+                    let spec = spec?;
                     let span = bn.span.merge(spec.span);
                     bins.push(CoverBin {
                         name: bn,
@@ -4020,11 +4145,38 @@ impl Parser {
             self.expect_ident()?
         };
         self.expect(TokenKind::In)?;
-        let iter = self.parse_expr()?;
+        let first_token = self.pos;
+        let mut iter = self.parse_expr()?;
+        let range_end = match self.peek_kind() {
+            Some(TokenKind::DotDotLt) => Some(RangeEnd::Exclusive),
+            Some(TokenKind::DotDotEq) => Some(RangeEnd::Inclusive),
+            _ => None,
+        };
+        if range_end.is_some() {
+            self.advance();
+            let hi = self.parse_expr_bp(9)?;
+            let span = iter.span.merge(hi.span);
+            iter = Expr::new(
+                ExprKind::RangeLit {
+                    end: None,
+                    lo: Some(iter),
+                    hi: Some(hi),
+                },
+                span,
+            );
+        } else if matches!(&*iter.kind, ExprKind::RangeLit { .. }) {
+            if let Some(token) = self.tokens[first_token..self.pos]
+                .iter()
+                .find(|t| t.kind == TokenKind::DotDot)
+            {
+                self.bare_range_warnings.push(token.span);
+            }
+        }
         let body_start = self.peek_span();
         let stmts = self.parse_stmt_list_until_end()?;
         let end = self.expect_end_anon(TokenKind::For)?;
         Ok(ForStmt {
+            range_end,
             var,
             iter,
             body: self.block(stmts, body_start.merge(end)),
@@ -4033,10 +4185,14 @@ impl Parser {
     }
 
     fn parse_constraint_expr(&mut self) -> Result<Expr, CompileError> {
-        if self.check(TokenKind::For) {
-            return self.parse_foreach_constraint_expr();
-        }
-        self.parse_expr()
+        let previous = std::mem::replace(&mut self.in_constraint, true);
+        let result = if self.check(TokenKind::For) {
+            self.parse_foreach_constraint_expr()
+        } else {
+            self.parse_expr()
+        };
+        self.in_constraint = previous;
+        result
     }
 
     fn parse_randomize_constraint_expr(&mut self) -> Result<Expr, CompileError> {
@@ -4258,6 +4414,42 @@ impl Parser {
     }
 
     fn parse_expr_bp(&mut self, min_bp: u8) -> Result<Expr, CompileError> {
+        self.parse_infix(min_bp, false)
+    }
+
+    /// Older formatter output wrapped the range inside a second pair of brackets.
+    fn parse_sum_index(&mut self) -> Result<Expr, CompileError> {
+        if self.check(TokenKind::LBracket) {
+            self.advance();
+            let index = self.parse_sum_index()?;
+            self.expect(TokenKind::RBracket)?;
+            return Ok(index);
+        }
+        if matches!(
+            self.peek_kind(),
+            Some(TokenKind::DotDot | TokenKind::DotDotEq | TokenKind::DotDotLt)
+        ) {
+            let token = self.advance().unwrap();
+            let end = match token.kind {
+                TokenKind::DotDotEq => Some(RangeEnd::Inclusive),
+                TokenKind::DotDotLt => Some(RangeEnd::Exclusive),
+                _ => {
+                    self.sum_range_warnings.push(token.span);
+                    None
+                }
+            };
+            let hi = if self.check(TokenKind::RBracket) {
+                None
+            } else {
+                Some(self.parse_expr()?)
+            };
+            let span = hi.as_ref().map_or(token.span, |h| token.span.merge(h.span));
+            return Ok(Expr::new(ExprKind::RangeLit { lo: None, hi, end }, span));
+        }
+        self.parse_infix(0, true)
+    }
+
+    fn parse_infix(&mut self, min_bp: u8, sum_index: bool) -> Result<Expr, CompileError> {
         let mut lhs = self.parse_unary()?;
         loop {
             // Treat `>` specially when inside type-arg list context.
@@ -4291,7 +4483,21 @@ impl Parser {
             }
             // Postfix: `(`, `[`, `.`, `as`, `<-` — handled in parse_postfix already.
             // Here we handle infix operators only.
-            let (l_bp, r_bp, op_kind) = match infix_bp(&op) {
+            let explicit_sum_end = if sum_index {
+                match op {
+                    TokenKind::DotDotLt => Some(RangeEnd::Exclusive),
+                    TokenKind::DotDotEq => Some(RangeEnd::Inclusive),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let precedence = if explicit_sum_end.is_some() {
+                &TokenKind::DotDot
+            } else {
+                &op
+            };
+            let (l_bp, r_bp, op_kind) = match infix_bp(precedence) {
                 Some(x) => x,
                 None => break,
             };
@@ -4299,14 +4505,22 @@ impl Parser {
                 break;
             }
             // `..` produces a range literal rather than a normal binary node.
-            if op == TokenKind::DotDot {
-                self.advance();
-                let rhs = self.parse_expr_bp(r_bp)?;
-                let span = lhs.span.merge(rhs.span);
+            if op == TokenKind::DotDot || explicit_sum_end.is_some() {
+                let span = self.advance().unwrap().span;
+                if sum_index && explicit_sum_end.is_none() {
+                    self.sum_range_warnings.push(span);
+                }
+                let rhs = if sum_index && self.check(TokenKind::RBracket) {
+                    None
+                } else {
+                    Some(self.parse_expr_bp(r_bp)?)
+                };
+                let span = lhs.span.merge(rhs.as_ref().map_or(span, |r| r.span));
                 lhs = Expr::new(
                     ExprKind::RangeLit {
+                        end: explicit_sum_end,
                         lo: Some(lhs),
-                        hi: Some(rhs),
+                        hi: rhs,
                     },
                     span,
                 );
@@ -4477,6 +4691,7 @@ impl Parser {
     }
 
     fn parse_postfix(&mut self) -> Result<Expr, CompileError> {
+        let start_pos = self.pos;
         let mut e = self.parse_primary()?;
         loop {
             match self.peek_kind() {
@@ -4541,6 +4756,10 @@ impl Parser {
                         break;
                     }
                     self.advance();
+                    let previous = self.sum_argument_start;
+                    let sum = self.in_constraint
+                        && matches!(&*e.kind, ExprKind::Ident(id) if id.name == "sum");
+                    self.sum_argument_start = sum.then_some(self.pos);
                     let mut args = Vec::new();
                     while !self.check(TokenKind::RParen) {
                         args.push(self.parse_call_arg()?);
@@ -4550,6 +4769,7 @@ impl Parser {
                             break;
                         }
                     }
+                    self.sum_argument_start = previous;
                     let close = self.expect(TokenKind::RParen)?.span;
                     let span = e.span.merge(close);
                     e = Expr::new(ExprKind::Call { callee: e, args }, span);
@@ -4562,7 +4782,13 @@ impl Parser {
                     }
                     self.advance();
                     // Could be `[i]`, `[m:n]`, `[m..n]`. Parse the first expression and check.
-                    let first = self.parse_expr()?;
+                    let sum_index = self.sum_argument_start == Some(start_pos)
+                        && matches!(&*e.kind, ExprKind::Ident(_) | ExprKind::Field { .. });
+                    let first = if sum_index {
+                        self.parse_sum_index()?
+                    } else {
+                        self.parse_expr()?
+                    };
                     if self.check(TokenKind::Colon) {
                         self.advance();
                         let lo = self.parse_expr()?;
@@ -4583,6 +4809,7 @@ impl Parser {
                         let range_span = first.span.merge(hi.span);
                         let range = Expr::new(
                             ExprKind::RangeLit {
+                                end: None,
                                 lo: Some(first),
                                 hi: Some(hi),
                             },
@@ -4679,6 +4906,11 @@ impl Parser {
                 let close = self.expect(TokenKind::RBrace)?.span;
                 Ok(Expr::new(ExprKind::SetLit(items), span0.merge(close)))
             }
+            Some(TokenKind::LBracket)
+                if self.in_bin_spec && self.bin_bracket_has_explicit_range() =>
+            {
+                self.parse_bin_range()
+            }
             Some(TokenKind::LBracket) => {
                 // Bracket-enclosed range literal: `[a..b]`, `[..b]`, `[a..]`,
                 // or `[..]`. The body is parsed via the normal expression path
@@ -4694,7 +4926,11 @@ impl Parser {
                     };
                     let close = self.expect(TokenKind::RBracket)?.span;
                     return Ok(Expr::new(
-                        ExprKind::RangeLit { lo: None, hi },
+                        ExprKind::RangeLit {
+                            end: None,
+                            lo: None,
+                            hi,
+                        },
                         span0.merge(close),
                     ));
                 }

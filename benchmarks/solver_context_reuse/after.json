@@ -1,0 +1,21 @@
+{
+  "label": "per-run-site-context",
+  "platform": "macOS-26.6.2-arm64-arm-64bit-Mach-O",
+  "machine": "arm64",
+  "seed": 7,
+  "draws": 500,
+  "samples_seconds": [
+    0.2812648327089846,
+    0.2721564578823745,
+    0.2618680000305176,
+    0.26579579105600715,
+    0.26174800004810095
+  ],
+  "median_seconds": 0.26579579105600715,
+  "median_ms_per_draw": 0.5315915821120143,
+  "checksums": [
+    "[cycle:0 INFO] CHECKSUM 1790"
+  ],
+  "compiler": "harc 0.3.0 (git 03bf99bf0fbc+dirty)",
+  "z3": "4.15.4.0"
+}

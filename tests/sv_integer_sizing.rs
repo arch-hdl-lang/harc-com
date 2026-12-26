@@ -106,6 +106,30 @@ fn real_lowering_exposes_typed_assignments_without_mutation() {
 }
 
 #[test]
+fn stale_dut_write_coordinates_are_reported_as_unresolved() {
+    let parsed = parse_source(include_str!("fixtures/sv_integer_ports_test.harc")).unwrap();
+    let merged = merge::merge_for_check(vec![parsed]).unwrap();
+    let mut program = lower::lower_program_sv_preview(&merged).unwrap();
+    let source = program
+        .functions
+        .iter_mut()
+        .find_map(|function| function.write_sources.first_mut())
+        .expect("lowered DUT write");
+    source.block = harc::ir::BlockId(u32::MAX);
+    let report = sv_integer_sizing::run(&program);
+    let stale = report
+        .expressions
+        .iter()
+        .find(|row| row.block.0 == u32::MAX)
+        .unwrap();
+    assert_eq!(stale.context, "DUT write");
+    assert_eq!(
+        stale.result.as_ref().unwrap_err().to_string(),
+        "missing DUT write site"
+    );
+}
+
+#[test]
 fn cli_registers_preview_pass_and_reports_unresolved_work() {
     let path = std::env::temp_dir().join(format!("harc-sv-sizing-{}.harc", std::process::id()));
     std::fs::write(&path, SOURCE).unwrap();

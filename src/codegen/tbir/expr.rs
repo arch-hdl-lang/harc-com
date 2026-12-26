@@ -1956,11 +1956,13 @@ fn width_cast_cpp(
     src_width: Option<u32>,
     inner: &Expr,
 ) -> Result<String, EmitError> {
-    let low_bits = matches!(kind, WidthCastKind::Trunc) && width <= 64;
+    let low_bits = matches!(kind, WidthCastKind::Trunc | WidthCastKind::TruncMethod) && width <= 64;
     let e = with_low_bits_only(low_bits, || expr_cpp(cx, inner))?;
     if let Some(words) = super::wide_scalar_words(width) {
         return match kind {
-            WidthCastKind::Trunc => Ok(format!("harc_rt::harc_wide_trunc<{words}>({e}, {width})")),
+            WidthCastKind::Trunc | WidthCastKind::TruncMethod => {
+                Ok(format!("harc_rt::harc_wide_trunc<{words}>({e}, {width})"))
+            }
             WidthCastKind::Zext => Ok(match src_width {
                 Some(sw) => format!("harc_rt::harc_wide_zext<{words}>({e}, {sw})"),
                 None => format!("harc_rt::harc_wide_zext<{words}>({e})"),
@@ -2012,7 +2014,7 @@ fn width_cast_cpp(
         None => plain_cast(e),
     };
     Ok(match kind {
-        WidthCastKind::Trunc => trunc_shape(&e),
+        WidthCastKind::Trunc | WidthCastKind::TruncMethod => trunc_shape(&e),
         WidthCastKind::Zext => zext_shape(&e),
         WidthCastKind::Sext => match src_width {
             // `sw == width` is the `as sint<W>` cast: take the low `W` bits
@@ -3880,11 +3882,28 @@ pub(super) fn comp_base_cpp_subst_cx(cx: &ECx<'_>, base: &crate::ir::ComponentBa
             || c.cycle_handlers.iter().any(|h| h.function == cx.func.id)
             || c.watchdog.as_ref().is_some_and(|w| w.function == cx.func.id)).and_then(|c| prog.components.iter().position(|p| std::ptr::eq(p, c))).map(|i| crate::ir::ComponentId(i as u32));
     }
+    let mut const_view = false;
     for segment in path {
         let field = component.and_then(|id| prog.components.get(id.index())).and_then(|c| c.field(segment));
         rendered = format!("{rendered}.{segment}");
-        if field.is_some_and(|f| f.is_ref) { rendered = format!("harc_ref({rendered}, \"{segment}\")"); }
-        component = field.and_then(|f| match f.kind { K::Sub { component, .. } => Some(component), _ => None });
+        if let Some(field) = field {
+            if field.is_ref {
+                const_view |= field.is_const_ref;
+                if const_view {
+                    let target = match field.kind {
+                        K::Sub { component, .. } => prog.components.get(component.index()).map(|c| c.name.as_str()),
+                        K::ScoreboardSub { scoreboard } => prog.scoreboards.get(scoreboard.index()).map(|s| s.name.as_str()),
+                        _ => None,
+                    }.ok_or_else(|| EmitError(format!("tbir: component ref `{segment}` has no target type")))?;
+                    rendered = format!("harc_ref<const {target}>({rendered}, \"{segment}\")");
+                } else {
+                    rendered = format!("harc_ref({rendered}, \"{segment}\")");
+                }
+            }
+            component = match field.kind { K::Sub { component, .. } => Some(component), _ => None };
+        } else {
+            component = None;
+        }
     }
     Ok(rendered)
 }

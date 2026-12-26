@@ -1,0 +1,69 @@
+struct Payload
+    value : uint<32>
+end struct Payload
+
+function payload_value(p : Payload) -> uint<32>
+    return p.value
+end function payload_value
+
+scoreboard Board
+    count : uint<32>
+    payload : Payload
+    values : Vec<uint<8>, 2>
+    pending : queue<uint<32>>
+    pulse : event<uint<8>>
+    function increment()
+        count = count +% 1
+    end function increment
+    function size() -> uint<32>
+        return count
+    end function size
+end scoreboard Board
+
+agent Reader
+    view : const ref Board
+end agent Reader
+
+agent Holder
+    alias : ref Board
+end agent Holder
+
+agent HolderReader
+    view : const ref Holder
+end agent HolderReader
+
+env Pair
+    first : Reader
+    second : Reader
+    third : Reader
+    nested : HolderReader
+end env Pair
+
+testbench Tb
+    dut : Top
+    board : Board
+    holder : Holder
+    pair : Pair
+end testbench Tb
+
+impl ReadOnly for Tb
+    run
+        pair.first.view = ref board
+        pair.second.view = ref pair.first.view
+        pair.third = pair.first
+        pair.nested.view = ref holder
+        holder.alias = ref board
+        board.payload.value = 5
+        board.values[0] = 7
+        board.increment()
+        assert pair.first.view.count == 1 else fail("first const view")
+        assert pair.second.view.count == 1 else fail("const-to-const view")
+        assert pair.third.view.count == 1 else fail("copied const handle")
+        assert pair.first.view.payload.value == 5 else fail("record field view")
+        assert pair.second.view.values[0] == 7 else fail("indexed view")
+        assert pair.first.view.pending.empty() else fail("queue query view")
+        assert pair.nested.view.alias.count == 1 else fail("nested ref view")
+        let copied_payload : Payload = pair.first.view.payload
+        assert payload_value(pair.first.view.payload) == copied_payload.value else fail("record copy")
+    end run
+end impl ReadOnly
