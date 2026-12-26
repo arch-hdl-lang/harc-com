@@ -106,6 +106,30 @@ fn real_lowering_exposes_typed_assignments_without_mutation() {
 }
 
 #[test]
+fn stale_dut_write_coordinates_are_reported_as_unresolved() {
+    let parsed = parse_source(include_str!("fixtures/sv_integer_ports_test.harc")).unwrap();
+    let merged = merge::merge_for_check(vec![parsed]).unwrap();
+    let mut program = lower::lower_program_sv_preview(&merged).unwrap();
+    let source = program
+        .functions
+        .iter_mut()
+        .find_map(|function| function.write_sources.first_mut())
+        .expect("lowered DUT write");
+    source.block = harc::ir::BlockId(u32::MAX);
+    let report = sv_integer_sizing::run(&program);
+    let stale = report
+        .expressions
+        .iter()
+        .find(|row| row.block.0 == u32::MAX)
+        .unwrap();
+    assert_eq!(stale.context, "DUT write");
+    assert_eq!(
+        stale.result.as_ref().unwrap_err().to_string(),
+        "missing DUT write site"
+    );
+}
+
+#[test]
 fn cli_registers_preview_pass_and_reports_unresolved_work() {
     let path = std::env::temp_dir().join(format!("harc-sv-sizing-{}.harc", std::process::id()));
     std::fs::write(&path, SOURCE).unwrap();
@@ -121,9 +145,7 @@ fn cli_registers_preview_pass_and_reports_unresolved_work() {
         String::from_utf8_lossy(&output.stderr)
     );
     let text = String::from_utf8(output.stdout).unwrap();
-    assert!(
-        text.contains("sv-integer-sizing (preview; source local assignments; runtime unchanged)")
-    );
+    assert!(text.contains("sv-integer-sizing (preview; source expressions; runtime unchanged)"));
     assert!(text.contains("UNRESOLVED:"), "{text}");
 }
 
@@ -389,4 +411,99 @@ function complement"#,
     // The unreachable assertion creates a discarded block before later reachable
     // branches; checking their exact expressions also exercises finish's remap.
     assert_eq!((branches, assertions, assumptions, shadowed), (3, 3, 1, 2));
+}
+
+#[test]
+fn cli_sv_sizing_diagnoses_effective_widths_and_preserves_source_locations() {
+    let dir = std::env::temp_dir().join(format!("harc-sv-diagnostics-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let valid = dir.join("valid.harc");
+    let diagnostics = dir.join("diagnostics.harc");
+    std::fs::write(
+        &valid,
+        "function valid_context(one: uint<8>) -> uint<64>
+    let good : uint<64> = one << 40
+    let explicitly_wide : uint<64> = ~one.zext<64>()
+    return good
+end function valid_context
+",
+    )
+    .unwrap();
+    std::fs::write(
+        &diagnostics,
+        "test SizingCases
+    let dut : Top
+    run
+        let one : uint<8> = 1
+        let wide : uint<64> = 0
+        let true_overshift : uint<8> = one << (4 + 4)
+        let boundary : uint<64> = ((one << 9).zext<16>()).zext<64>()
+        let unsized : uint<64> = 1 << 40
+        let complement : uint<64> = ~(one << 1) & wide
+        if (one << 8) == 8'h00
+            assert (one << 0) == 8'h01
+        end if
+    end run
+end test SizingCases
+",
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_harc"))
+            .args(args)
+            .arg(&valid)
+            .arg(&diagnostics)
+            .output()
+            .unwrap()
+    };
+    let checked = run(&["check", "--integer-semantics", "sv"]);
+    let warnings = String::from_utf8(checked.stderr).unwrap();
+    assert!(checked.status.success(), "{warnings}");
+    let found: Vec<_> = warnings
+        .lines()
+        .filter(|line| line.contains("warning [SV-"))
+        .collect();
+    for (line, code) in [
+        (6, "SV-OVERSHIFT"),
+        (7, "SV-WIDENED-SHIFT"),
+        (7, "SV-OVERSHIFT"),
+        (8, "SV-UNSIZED-SHIFT"),
+        (9, "SV-WIDE-COMPLEMENT"),
+        (10, "SV-OVERSHIFT"),
+    ] {
+        let location = format!("{}:{line}:", diagnostics.display());
+        assert!(
+            found
+                .iter()
+                .any(|w| w.starts_with(&location) && w.contains(code)),
+            "{warnings}"
+        );
+    }
+    assert_eq!(found.len(), 6, "{warnings}");
+
+    let default = run(&["check"]);
+    assert!(
+        default.status.success(),
+        "{}",
+        String::from_utf8_lossy(&default.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&default.stderr).contains("warning [SV-"));
+
+    let dumped = run(&["dump-ir", "--pass", "sv-integer-sizing"]);
+    assert!(
+        dumped.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dumped.stderr)
+    );
+    let ir = String::from_utf8(dumped.stdout).unwrap();
+    for expected in [
+        "Shl:u64(ZeroExtend:u64(",
+        "ZeroExtend:u64(ZeroExtend:u16(Shl:u8(",
+        "BitNot:u64(Shl:u64(",
+        "terminator condition = Eq:u1(Shl:u8(",
+        "condition = Eq:u1(Shl:u8(",
+    ] {
+        assert!(ir.contains(expected), "missing {expected}:\n{ir}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
