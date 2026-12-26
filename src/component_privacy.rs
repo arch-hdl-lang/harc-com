@@ -430,7 +430,9 @@ impl Walk<'_> {
         match &*e.kind {
             ExprKind::Ident(i) => {
                 if self.local(&i.name).is_some() { return false; }
-                if i.name == "self" || i.name == "_tb" { return self.receiver_readonly; }
+                if matches!(i.name.as_str(), "self" | "_tb" | "dut" | "bus") {
+                    return self.receiver_readonly;
+                }
                 self.ident_member(&i.name).is_some_and(|(_, m)| m.is_const_ref || self.receiver_readonly)
             }
             ExprKind::ImplicitSelf => self.receiver_readonly,
@@ -953,7 +955,13 @@ impl Walk<'_> {
                 self.expr(target);
                 self.expr(value);
             }
-            StmtKind::Expr(e) | StmtKind::Release(e) => self.expr(e),
+            StmtKind::Expr(e) => self.expr(e),
+            StmtKind::Release(e) => {
+                if self.const_view(e) {
+                    self.const_error(e.span, "release a signal");
+                }
+                self.expr(e);
+            }
             StmtKind::Return(e) => {
                 if let Some(e) = e {
                     if self.const_view(e)
@@ -1106,6 +1114,20 @@ impl Walk<'_> {
                     let prior_readonly = self.receiver_readonly;
                     self.receiver_readonly = m.is_readonly;
                     if m.is_readonly {
+                        let unsupported_receiver = self
+                            .receiver()
+                            .and_then(|name| self.model.components.get(name))
+                            .is_some_and(|(item, _)| {
+                                matches!(item, Item::Transactor(_))
+                                    || matches!(item, Item::Env(c) if c.kind == ComponentKind::Testbench)
+                            });
+                        if unsupported_receiver {
+                            self.errors.push(PrivacyError {
+                                source: self.source,
+                                span: m.name.span,
+                                message: "`readonly function` receiver contracts are not supported in transactors or testbenches".to_owned(),
+                            });
+                        }
                         for param in &m.params {
                             if named(param.ty.as_ref()).is_some_and(|ty| self.has_mutable_capability(&ty)) {
                                 self.const_error(param.name.span, "accept a mutable-capability parameter");

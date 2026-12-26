@@ -329,3 +329,42 @@ end test Example
     let err = component_privacy::validate(&bad_files).expect_err("handle parameter");
     assert!(err.message.contains("mutable-capability parameter"), "{err:?}");
 }
+
+#[test]
+fn readonly_methods_reject_implicit_dut_mutation() {
+    for body in ["dut.en = 1", "release dut.inject", "bus.request.valid = 1"] {
+        let source = format!(
+            "agent Driver\n    readonly function touch()\n        {body}\n    end function touch\nend agent Driver"
+        );
+        let err = component_privacy::validate(&[parse("driver.harc", &source)]).unwrap_err();
+        assert!(err.message.contains("readonly receiver"), "{body}: {err:?}");
+    }
+}
+
+#[test]
+fn readonly_extension_keeps_its_receiver_contract() {
+    let extension = r#"
+extend Target
+    readonly function read() -> uint<8>
+        return value
+    end function read
+end extend Target
+"#;
+    let component = "agent Target\n    value : uint<8>\nend agent Target";
+    let files = [
+        parse("component.harc", component),
+        parse("extension.harc", extension),
+    ];
+    component_privacy::validate(&files).unwrap();
+    let pretty = harc::pretty::print(&files[1]);
+    assert!(pretty.contains("readonly function read"), "{pretty}");
+    parse("pretty.harc", &pretty);
+
+    let unsupported = "transactor Target\n    value : uint<8>\nend transactor Target";
+    let files = [parse("transactor.harc", unsupported), files[1].clone()];
+    let err = component_privacy::validate(&files).unwrap_err();
+    assert!(
+        err.message.contains("not supported in transactors or testbenches"),
+        "{err:?}"
+    );
+}

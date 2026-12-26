@@ -1967,7 +1967,10 @@ impl Parser {
                 }
                 ExtendBody::Component(items)
             }
-            _ if self.check_ident("private") => {
+            _ if self.check_ident("private")
+                || (self.check_ident("readonly")
+                    && matches!(self.peek2_kind(), Some(TokenKind::Function))) =>
+            {
                 let mut items = Vec::new();
                 while !self.check_end_keyword() {
                     items.push(self.parse_component_item(ComponentKind::Env, "<extend>", &items)?);
