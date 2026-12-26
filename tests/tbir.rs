@@ -29459,10 +29459,8 @@ end test T"#;
             .iter()
             .filter(|cast| **cast == (ir::WidthCastKind::Sext, 129, Some(65)))
             .count(),
-        3,
-        "direct, compound, and nested sext receivers must retain 65-bit metadata \
-         (a signed sum past 64 bits is not sign-extended in its carrier, so a cast keeps the \
-         operand width): {casts:?}"
+        1,
+        "the direct local keeps its declared 65-bit width: {casts:?}"
     );
     // `n & 0xFF` is an 8-bit unsigned value (a literal mask bounds `&`),
     // so a width method on it sees 8 bits.
@@ -29474,15 +29472,14 @@ end test T"#;
         1,
         "the masked sext receiver is the 8-bit mask result: {casts:?}"
     );
-    // The untyped `inferred = n + z` local is itself a `sint<66>` (owner
-    // decision D2), so its cast reads 66 declared bits.
+    // All three casts of the sum use its 66-bit ARCH result width.
     assert_eq!(
         casts
             .iter()
             .filter(|cast| **cast == (ir::WidthCastKind::Sext, 129, Some(66)))
             .count(),
-        1,
-        "the inferred local carries its 66-bit sum type: {casts:?}"
+        3,
+        "compound, stored, and nested sum casts all use 66 bits: {casts:?}"
     );
     assert_eq!(
         casts
