@@ -71,11 +71,16 @@ fn literal(text: &str) -> Result<Expr, SizingError> {
     } else {
         IrType::UInt(Some(width))
     };
+    Ok(bit_literal(value, ty, width))
+}
+
+/// Encode a typed bit pattern, including values beyond the IR literal carrier.
+pub(crate) fn bit_literal(value: u128, ty: IrType, width: u32) -> Expr {
     if value <= u64::MAX as u128 {
-        return Ok(Expr::Literal {
+        return Expr::Literal {
             value: value as u64,
             ty,
-        });
+        };
     }
     let lower = Expr::Literal {
         value: value as u64,
@@ -97,12 +102,12 @@ fn literal(text: &str) -> Result<Expr, SizingError> {
             }),
         )),
     );
-    Ok(Expr::WidthCast {
+    Expr::WidthCast {
         kind: WidthCastKind::Resize,
         width,
         src_width: Some(width),
         inner: Box::new(inner),
-    })
+    }
 }
 
 /// Translate retained source with its lexical local bindings. Unsupported syntax
@@ -145,7 +150,27 @@ pub fn lower_typed(
     port: &impl Fn(&str) -> Option<PortRef>,
     leaf: &impl Fn(&Expr) -> Option<IrType>,
 ) -> Result<Expr, SizingError> {
-    let lower_child = |e| lower_typed(e, local, port, leaf);
+    lower_with_names(expr, local, port, leaf, &|_| None)
+}
+
+/// Use the same source adapter with additional named leaves such as constants
+/// or constraint fields. Lexical local bindings take priority.
+pub(crate) fn lower_with_names(
+    expr: &AstExpr,
+    local: &impl Fn(&str) -> Option<LocalId>,
+    port: &impl Fn(&str) -> Option<PortRef>,
+    leaf: &impl Fn(&Expr) -> Option<IrType>,
+    named: &impl Fn(&AstExpr) -> Option<Expr>,
+) -> Result<Expr, SizingError> {
+    if let ExprKind::Ident(name) = expr.kind.as_ref() {
+        if let Some(id) = local(&name.name) {
+            return Ok(Expr::Local(id));
+        }
+    }
+    if let Some(value) = named(expr) {
+        return Ok(value);
+    }
+    let lower_child = |e| lower_with_names(e, local, port, leaf, named);
     let child = |e| lower_child(e).map(Box::new);
     let conversion = |inner: Expr, kind, width| -> Result<Expr, SizingError> {
         let source = crate::ir::integer_semantics::resolve(&inner, leaf, None)?;
@@ -162,9 +187,11 @@ pub fn lower_typed(
             value: u64::from(*value),
             ty: IrType::Bool,
         },
-        ExprKind::Ident(name) => Expr::Local(local(&name.name).ok_or(SizingError(
-            "source identifier has no captured local binding",
-        ))?),
+        ExprKind::Ident(_) => {
+            return Err(SizingError(
+                "source identifier has no captured integral binding",
+            ));
+        }
         ExprKind::Paren(inner) => lower_child(inner)?,
         ExprKind::Field { .. } => Expr::Port(
             port(&port_key(expr).ok_or(SizingError("unsupported DUT path"))?)
@@ -325,4 +352,66 @@ mod tests {
             if matches!(*a, Expr::Local(LocalId(7))) && matches!(*b, Expr::Unary(UnOp::Neg, _))));
         assert!(lower(&e, &|_| None).is_err());
     }
+}
+
+/// Resolve a constant or a scalar field of a lexical record local without
+/// mistaking a field path for a constant with the same spelling.
+pub(crate) fn named_leaf(
+    source: &AstExpr,
+    binding: &impl Fn(&str) -> Option<LocalId>,
+    locals: &[crate::ir::TypedLocal],
+    records: &[crate::ir::RecordSchema],
+    constants: Option<&std::collections::BTreeMap<String, Expr>>,
+) -> Option<Expr> {
+    if let ExprKind::Field { target, name } = source.kind.as_ref() {
+        if let ExprKind::Ident(base) = target.kind.as_ref() {
+            if let Some(local) = binding(&base.name) {
+                let IrType::Record(record) = locals.get(local.index())?.ty else {
+                    return None;
+                };
+                let field = records.get(record.index())?.field(&name.name)?;
+                if field.vec_len.is_some() {
+                    return None;
+                }
+                return Some(Expr::RecordField {
+                    local,
+                    field: name.name.clone(),
+                    path: Vec::new(),
+                    mid_indices: Vec::new(),
+                    index: None,
+                });
+            }
+        }
+    }
+    if let Some(key) = port_key(source) {
+        if binding(key.split('.').next()?).is_none() {
+            return constants?.get(&key).cloned();
+        }
+    }
+    None
+}
+
+pub(crate) fn record_leaf_type(
+    expr: &Expr,
+    locals: &[crate::ir::TypedLocal],
+    records: &[crate::ir::RecordSchema],
+) -> Option<IrType> {
+    let Expr::RecordField {
+        local,
+        field,
+        path,
+        mid_indices,
+        index,
+    } = expr
+    else {
+        return None;
+    };
+    if !path.is_empty() || !mid_indices.is_empty() || index.is_some() {
+        return None;
+    }
+    let IrType::Record(record) = locals.get(local.index())?.ty else {
+        return None;
+    };
+    let field = records.get(record.index())?.field(field)?;
+    field.vec_len.is_none().then(|| field.ty.clone())
 }

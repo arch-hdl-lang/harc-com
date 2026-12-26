@@ -74,14 +74,12 @@ fn annotate_expr(expr: &mut Expr, opts: &EmitOpts) -> Result<(), EmitError> {
 }
 
 /// Prepare a separate program: executable legacy IR in the caller is untouched.
-/// Supported scope is scalar assignments, conditions, leaf diagnostics, and fixed waits.
+/// Supported scope includes scalar statements and scalar randomize records.
 pub fn prepare(program: &TbProgram, opts: &EmitOpts) -> Result<TbProgram, EmitError> {
-    if !program.records.is_empty()
-        || !program.components.is_empty()
+    if !program.components.is_empty()
         || !program.transactors.is_empty()
         || !program.scoreboards.is_empty()
         || !program.covgroups.is_empty()
-        || !program.constraint_sites.is_empty()
         || !program.property_checks.is_empty()
         || !program.cover_checks.is_empty()
         || !program.cycle_handlers.is_empty()
@@ -89,7 +87,7 @@ pub fn prepare(program: &TbProgram, opts: &EmitOpts) -> Result<TbProgram, EmitEr
         || !program.probes.is_empty()
     {
         return Err(unsupported(
-            "this initial mode supports scalar tests only; schemas/constraints are not supported",
+            "this mode supports scalar tests and scalar randomize records only",
         ));
     }
     if program.testbenches.iter().any(|tb| {
@@ -101,6 +99,12 @@ pub fn prepare(program: &TbProgram, opts: &EmitOpts) -> Result<TbProgram, EmitEr
         return Err(unsupported(
             "testbench host state is outside the initial scalar-local subset",
         ));
+    }
+    if program.records.iter().any(|record| !crate::constraints::sv::scalar_record(record)) {
+        return Err(unsupported("record fields must be scalar, width 1..=128, without attributes"));
+    }
+    if program.constraint_sites.iter().any(|site| site.sv_constraints.is_none()) {
+        return Err(unsupported("randomize site is missing resolved SV constraints"));
     }
     let mut result = program.clone();
     for function in &mut result.functions {
@@ -180,115 +184,41 @@ pub fn prepare(program: &TbProgram, opts: &EmitOpts) -> Result<TbProgram, EmitEr
                 expression,
             });
     }
+    for row in report.expressions {
+        let expression = row.result.map_err(|e| unsupported(&e.to_string()))?;
+        super::sv_integer::render(&expression, &|_| Ok("0ULL".into()))?;
+        let function = &mut result.functions[row.function.index()];
+        let rows = if row.context == "condition" { &mut function.sv_conditions }
+            else { &mut function.sv_writes };
+        rows.as_mut().unwrap().push(ResolvedCondition {
+            block: row.block, statement: row.statement, expression,
+        });
+    }
     for function in &mut result.functions {
-        // The assignment pass has replaced legacy inference with source types.
-        // Conditions are self-determined: converting to bool before evaluation
-        // would incorrectly discard every bit except bit zero.
         for (block_index, block) in function.blocks.iter().enumerate() {
-            let locations = block
-                .stmts
-                .iter()
-                .enumerate()
-                .filter_map(|(index, stmt)| {
-                    matches!(stmt, Stmt::AssertCheck { .. } | Stmt::AssumeCheck { .. })
-                        .then_some(Some(index))
-                })
-                .chain(matches!(block.terminator, Terminator::Branch(..)).then_some(None));
-            for statement in locations {
-                let block = ir::BlockId(block_index as u32);
-                let sources: Vec<_> = function
-                    .condition_sources
-                    .iter()
-                    .filter(|source| source.block == block && source.statement == statement)
-                    .collect();
-                let [source] = sources.as_slice() else {
-                    return Err(unsupported(
-                        "missing or ambiguous condition source provenance",
-                    ));
-                };
-                let source_expr = ir::integer_source::lower_typed(
-                    &source.expression,
-                    &|name| source.bindings.get(name).copied(),
-                    &|key| source.ports.get(key).cloned(),
-                    &|expr| match expr {
-                        Expr::Local(id) => function.locals.get(id.index()).map(|l| l.ty.clone()),
-                        Expr::Port(port) => port.value_type.clone(),
-                        _ => None,
-                    },
-                )
-                .map_err(|error| unsupported(&error.to_string()))?;
-                let expression = ir::integer_semantics::resolve(
-                    &source_expr,
-                    &|expr| match expr {
-                        Expr::Local(id) => function
-                            .locals
-                            .get(id.index())
-                            .map(|local| local.ty.clone()),
-                        Expr::Port(port) => port.value_type.clone(),
-                        _ => None,
-                    },
-                    None,
-                )
-                .map_err(|error| unsupported(&error.to_string()))?;
-                super::sv_integer::render(&expression, &|_| Ok("0ULL".into()))?;
-                function
-                    .sv_conditions
-                    .as_mut()
-                    .unwrap()
-                    .push(ResolvedCondition {
-                        block,
-                        statement,
-                        expression,
-                    });
+            let block_id = ir::BlockId(block_index as u32);
+            let check = |rows: &[ResolvedCondition], statement, context| -> Result<(), EmitError> {
+                if rows.iter().filter(|row| row.block == block_id && row.statement == statement).count() != 1 {
+                    return Err(unsupported(&format!("missing or ambiguous {context} source provenance")));
+                }
+                Ok(())
+            };
+            if matches!(block.terminator, Terminator::Branch(..)) {
+                check(function.sv_conditions.as_deref().unwrap(), None, "condition")?;
             }
-        }
-        for (block_index, block) in function.blocks.iter().enumerate() {
-            for (statement, stmt) in block.stmts.iter().enumerate() {
-                if let Stmt::DutWrite(port, _) = stmt {
-                    let sources: Vec<_> = function
-                        .write_sources
-                        .iter()
-                        .filter(|s| {
-                            s.block.index() == block_index && s.statement == Some(statement)
-                        })
-                        .collect();
-                    let [source] = sources.as_slice() else {
-                        return Err(unsupported(
-                            "missing or ambiguous DUT write source provenance",
-                        ));
-                    };
-                    let leaf = |e: &Expr| match e {
-                        Expr::Local(id) => function.locals.get(id.index()).map(|l| l.ty.clone()),
-                        Expr::Port(p) => p.value_type.clone(),
-                        _ => None,
-                    };
-                    let expr = ir::integer_source::lower_typed(
-                        &source.expression,
-                        &|n| source.bindings.get(n).copied(),
-                        &|p| source.ports.get(p).cloned(),
-                        &leaf,
-                    )
-                    .map_err(|e| unsupported(&e.to_string()))?;
-                    let expression =
-                        ir::integer_semantics::resolve(&expr, &leaf, port.value_type.clone())
-                            .map_err(|e| unsupported(&e.to_string()))?;
-                    super::sv_integer::render(&expression, &|_| Ok("0ULL".into()))?;
-                    function
-                        .sv_writes
-                        .as_mut()
-                        .unwrap()
-                        .push(ResolvedCondition {
-                            block: ir::BlockId(block_index as u32),
-                            statement: Some(statement),
-                            expression,
-                        });
+            for (index, stmt) in block.stmts.iter().enumerate() {
+                match stmt {
+                    Stmt::AssertCheck { .. } | Stmt::AssumeCheck { .. } =>
+                        check(function.sv_conditions.as_deref().unwrap(), Some(index), "condition")?,
+                    Stmt::DutWrite(..) => check(function.sv_writes.as_deref().unwrap(), Some(index), "DUT write")?,
+                    _ => {}
                 }
             }
         }
         for local in &function.locals {
             if !matches!(
                 local.ty,
-                IrType::Bool | IrType::UInt(Some(1..=128)) | IrType::SInt(Some(1..=128))
+                IrType::Bool | IrType::UInt(Some(1..=128)) | IrType::SInt(Some(1..=128)) | IrType::Record(_)
             ) {
                 return Err(unsupported(&format!(
                     "local {} has unsupported type {:?}",
@@ -299,7 +229,7 @@ pub fn prepare(program: &TbProgram, opts: &EmitOpts) -> Result<TbProgram, EmitEr
         for block in &function.blocks {
             for stmt in &block.stmts {
                 match stmt {
-                    Stmt::Assign(..) | Stmt::DutRead(..) | Stmt::DutWrite(..) => {}
+                    Stmt::Assign(..) | Stmt::DutRead(..) | Stmt::DutWrite(..) | Stmt::RecordInit(..) => {}
                     Stmt::AssertCheck { on_fail, .. } | Stmt::AssumeCheck { on_fail, .. } => {
                         if on_fail
                             .args
@@ -326,10 +256,10 @@ pub fn prepare(program: &TbProgram, opts: &EmitOpts) -> Result<TbProgram, EmitEr
                 }
             }
             match &block.terminator {
-                Terminator::Return | Terminator::Jump(_) | Terminator::Branch(..) => {}
+                Terminator::Return | Terminator::Jump(_) | Terminator::Branch(..) | Terminator::Randomize { .. } => {}
                 Terminator::WaitCycles(Expr::Literal { .. }, _, _) => {}
                 _ => return Err(unsupported(
-                    "control flow supports only source-resolved branches, fixed cycle waits, returns and jumps",
+                    "control flow supports only source-resolved branches, fixed cycle waits, scalar randomize, returns and jumps",
                 )),
             }
         }

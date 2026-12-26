@@ -17,7 +17,7 @@ Icarus also requires `vvp`; Verilator requires its normal C++ build toolchain.
 The runner prints the simulator version and builds in a temporary directory.
 It rejects mismatched, missing, duplicate, extra, or unknown-valued results.
 
-The 60 cases cover the issue's three examples, narrow destinations, concatenation
+The 65 cases cover the issue's three examples, narrow destinations, concatenation
 boundaries, signed logical and arithmetic right shifts, unsigned arithmetic
 right shift, a negative signed shift count (interpreted unsigned), arithmetic,
 comparison and conditional contexts, a wide count, and 64/65/128/129-bit width
@@ -53,3 +53,8 @@ selections exercise 65/128-bit unpacked elements, signed widening, positive and
 negative bounds, and ascending/descending packed reads and writes. The HARC
 integration test additionally reverses unpacked declaration directions, checks
 invalid full-width indices and exercises failure-message interpolation.
+
+Five localparam cases pair with `../sv_integer_constants_constraints_test.harc`.
+They check declarative context, truncation, wide results and logical shift of a
+signed value. The HARC fixture checks the same expression rules in the live Z3
+solver with hard transaction and call-site constraints.
