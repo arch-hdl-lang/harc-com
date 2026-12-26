@@ -678,6 +678,9 @@ fn print_component_item(out: &mut String, it: &ComponentItem, depth: usize) {
             if h.is_hookable {
                 write!(out, "hookable {}", h.name.name).ok();
             } else {
+                if h.is_readonly {
+                    write!(out, "readonly ").ok();
+                }
                 write!(out, "function {}", h.name.name).ok();
             }
             print_paren_params(out, &h.params);

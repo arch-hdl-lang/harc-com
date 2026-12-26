@@ -18,6 +18,9 @@ scoreboard Board
     function size() -> uint<32>
         return count
     end function size
+    readonly function read_count() -> uint<32>
+        return count
+    end function read_count
 end scoreboard Board
 
 agent Reader
@@ -57,6 +60,7 @@ impl ReadOnly for Tb
         board.values[0] = 7
         board.increment()
         assert pair.first.view.count == 1 else fail("first const view")
+        assert pair.first.view.read_count() == 1 else fail("readonly method through const view")
         assert pair.second.view.count == 1 else fail("const-to-const view")
         assert pair.third.view.count == 1 else fail("copied const handle")
         assert pair.first.view.payload.value == 5 else fail("record field view")

@@ -52,6 +52,7 @@ struct Member {
     ty: Option<String>,
     params: Vec<Param>,
     method: bool,
+    readonly: bool,
     is_ref: bool,
     is_const_ref: bool,
     is_queue: bool,
@@ -64,8 +65,10 @@ struct Model {
     test_lets: HashMap<String, Vec<LetStmt>>,
     test_applies: HashMap<String, Vec<ApplyDecl>>,
     records: HashMap<String, HashMap<String, Option<String>>>,
+    value_types: std::collections::HashSet<String>,
     has_private: bool,
     has_const_refs: bool,
+    has_readonly_methods: bool,
     templates: HashMap<String, (Vec<Param>, Expr, SourceId)>,
     packages: HashMap<String, Vec<(Item, SourceId)>>,
     components: HashMap<String, (Item, SourceId)>,
@@ -83,6 +86,7 @@ impl Model {
                         ty: named(Some(&f.ty)),
                         params: vec![],
                         method: false,
+                        readonly: false,
                         is_ref: f.is_ref,
                         is_const_ref: f.is_ref && f.is_const,
                         is_queue: matches!(&f.ty, TypeExpr::Builtin { name: BuiltinTy::Queue, .. }),
@@ -95,6 +99,7 @@ impl Model {
                         ty: named(m.return_ty.as_ref()),
                         params: m.params.clone(),
                         method: true,
+                        readonly: m.is_readonly,
                         is_ref: false,
                         is_const_ref: false,
                         is_queue: false,
@@ -104,6 +109,7 @@ impl Model {
             };
             self.has_private |= member.private;
             self.has_const_refs |= member.is_const_ref;
+            self.has_readonly_methods |= member.readonly;
             // A duplicate declaration must never make a private member public.
             match members.entry(name.clone()) {
                 std::collections::hash_map::Entry::Occupied(mut entry) => {
@@ -190,6 +196,7 @@ impl Model {
                                 .collect(),
                         );
                     }
+                    Item::Enum(e) => { m.value_types.insert(e.name.name.clone()); }
                     Item::Transaction(r) => {
                         fn fields(
                             items: &[TxnBodyItem],
@@ -319,6 +326,7 @@ struct Walk<'a> {
     owner: Option<String>,
     // A bound test resolves bare testbench members without acquiring access.
     implicit: Option<String>,
+    receiver_readonly: bool,
     scopes: Vec<HashMap<String, Option<String>>>,
     source: SourceId,
     literal_span: Option<Span>,
@@ -420,15 +428,18 @@ impl Walk<'_> {
     /// qualification is transitive through owned subcomponents and handles.
     fn const_view(&self, e: &Expr) -> bool {
         match &*e.kind {
-            ExprKind::Ident(i) => self
-                .ident_member(&i.name)
-                .is_some_and(|(_, m)| m.is_const_ref),
+            ExprKind::Ident(i) => {
+                if self.local(&i.name).is_some() { return false; }
+                if i.name == "self" || i.name == "_tb" { return self.receiver_readonly; }
+                self.ident_member(&i.name).is_some_and(|(_, m)| m.is_const_ref || self.receiver_readonly)
+            }
+            ExprKind::ImplicitSelf => self.receiver_readonly,
             ExprKind::Field { target, name } => {
                 let direct = self
                     .ty(target)
                     .and_then(|ty| self.model.member(&ty, &name.name))
                     .is_some_and(|m| m.is_const_ref);
-                direct || self.const_view(target)
+                direct || self.receiver_readonly && self.is_self_path(target) || self.const_view(target)
             }
             ExprKind::Index { target, .. } | ExprKind::BitSlice { target, .. } => {
                 self.const_view(target)
@@ -437,6 +448,17 @@ impl Walk<'_> {
                 self.const_view(then_branch) || self.const_view(else_branch)
             }
             ExprKind::Paren(x) | ExprKind::Ref(x) => self.const_view(x),
+            _ => false,
+        }
+    }
+    fn is_self_path(&self, e: &Expr) -> bool {
+        match &*e.kind {
+            ExprKind::Ident(i) if self.local(&i.name).is_none() => {
+                i.name == "self" || i.name == "_tb" || self.ident_member(&i.name).is_some()
+            }
+            ExprKind::ImplicitSelf => true,
+            ExprKind::Field { target, .. } | ExprKind::Index { target, .. } => self.is_self_path(target),
+            ExprKind::Paren(inner) => self.is_self_path(inner),
             _ => false,
         }
     }
@@ -459,6 +481,21 @@ impl Walk<'_> {
     }
     fn is_component_type(&self, ty: &str) -> bool {
         self.model.components.contains_key(ty) || self.model.members.contains_key(ty)
+    }
+    fn has_mutable_capability(&self, ty: &str) -> bool {
+        fn record_has_handle(model: &Model, ty: &str, seen: &mut std::collections::HashSet<String>) -> bool {
+            if ty == EVENT_TYPE || model.components.contains_key(ty) || model.members.contains_key(ty) {
+                return true;
+            }
+            if let Some(element) = ty.strip_prefix("[]") { return record_has_handle(model, element, seen); }
+            if model.value_types.contains(ty) { return false; }
+            if !seen.insert(ty.to_owned()) { return false; }
+            if let Some(fields) = model.records.get(ty) {
+                return fields.values().flatten().any(|field_ty| record_has_handle(model, field_ty, seen));
+            }
+            !matches!(ty, "bool" | "string" | "int" | "uint" | "sint" | "time" | "float" | "real")
+        }
+        record_has_handle(&self.model, ty, &mut std::collections::HashSet::new())
     }
     fn ref_slot(&self, e: &Expr) -> Option<(bool, bool)> {
         let ExprKind::Field { target, name } = &*e.kind else {
@@ -491,17 +528,26 @@ impl Walk<'_> {
         member.is_some_and(|m| m.is_queue)
     }
     fn const_error(&mut self, span: Span, action: &str) {
+        let qualifier = if self.receiver_readonly { "a readonly receiver" } else { "a `const ref`" };
         self.errors.push(PrivacyError {
             source: self.source,
             span,
-            message: format!("cannot {action} through a `const ref`; bind a mutable `ref` or use a read-only expression"),
+            message: format!("cannot {action} through {qualifier}; use a read-only expression"),
         });
     }
     fn check_const_call(&mut self, callee: &Expr) {
-        if let ExprKind::Field { target, name } = &*callee.kind {
-            if self.const_view(target) && !self.readonly_builtin_query(target, &name.name) {
-                self.const_error(name.span, "call a method or emit an event");
+        match &*callee.kind {
+            ExprKind::Field { target, name } if self.const_view(target) => {
+                let allowed = self.readonly_builtin_query(target, &name.name)
+                    || self.ty(target).and_then(|ty| self.model.member(&ty, &name.name)).is_some_and(|m| m.method && m.readonly);
+                if !allowed { self.const_error(name.span, "call a method or emit an event"); }
             }
+            ExprKind::Ident(name) if self.receiver_readonly && self.ident_member(&name.name).is_some_and(|(_, m)| m.method) => {
+                if !self.ident_member(&name.name).is_some_and(|(_, m)| m.readonly) {
+                    self.const_error(name.span, "call a method or emit an event");
+                }
+            }
+            _ => {}
         }
     }
     fn template(&mut self, name: &str, args: &[CallArg]) {
@@ -611,7 +657,7 @@ impl Walk<'_> {
                         CallArg::Expr(value) | CallArg::Named { value, .. } => value,
                     };
                     if self.const_view(value)
-                        && self.ty(value).is_some_and(|ty| self.is_component_type(&ty))
+                        && self.ty(value).is_some_and(|ty| self.is_component_type(&ty) || self.receiver_readonly && self.has_mutable_capability(&ty))
                     {
                         self.const_error(value.span, "pass or copy a component value");
                     }
@@ -798,7 +844,7 @@ impl Walk<'_> {
         self.check_binding(&l.name.name, l.name.span);
         if let Some(v) = &l.value {
             let dest_type = named(l.ty.as_ref()).or_else(|| self.ty(v));
-            if dest_type.as_ref().is_some_and(|ty| self.is_component_type(ty))
+            if dest_type.as_ref().is_some_and(|ty| self.is_component_type(ty) || self.receiver_readonly && self.has_mutable_capability(ty))
                 && dest_type == self.ty(v)
                 && (self.const_view(v) || self.copies_const_component(v))
             {
@@ -911,7 +957,7 @@ impl Walk<'_> {
             StmtKind::Return(e) => {
                 if let Some(e) = e {
                     if self.const_view(e)
-                        && self.ty(e).is_some_and(|ty| self.is_component_type(&ty))
+                        && self.ty(e).is_some_and(|ty| self.is_component_type(&ty) || self.receiver_readonly && self.has_mutable_capability(&ty))
                     {
                         self.const_error(e.span, "return a component value");
                     }
@@ -1003,6 +1049,9 @@ impl Walk<'_> {
             StmtKind::Randomize {
                 target, with_body, ..
             } => {
+                if self.const_view(target) {
+                    self.const_error(target.span, "randomize through a const receiver");
+                }
                 self.expr(target);
                 for e in with_body {
                     self.expr(e);
@@ -1054,6 +1103,15 @@ impl Walk<'_> {
                     }
                 }
                 ComponentItem::Hookable(m) => {
+                    let prior_readonly = self.receiver_readonly;
+                    self.receiver_readonly = m.is_readonly;
+                    if m.is_readonly {
+                        for param in &m.params {
+                            if named(param.ty.as_ref()).is_some_and(|ty| self.has_mutable_capability(&ty)) {
+                                self.const_error(param.name.span, "accept a mutable-capability parameter");
+                            }
+                        }
+                    }
                     self.bind_scope(
                         m.params
                             .iter()
@@ -1068,6 +1126,7 @@ impl Walk<'_> {
                     }
                     self.block(&m.body);
                     self.scopes.pop();
+                    self.receiver_readonly = prior_readonly;
                 }
                 ComponentItem::OnHandler(h) => self.handler(h),
                 ComponentItem::TargetTlmThread(t) => {
@@ -1348,12 +1407,17 @@ pub(crate) fn diagnostics_normalized(files: &[SourceFile]) -> Vec<PrivacyError> 
             };
             items.iter().any(|member| match member {
                 ComponentItem::Field(field) => field.visibility == MemberVisibility::Private,
-                ComponentItem::Hookable(method) => method.visibility == MemberVisibility::Private,
+                ComponentItem::Hookable(method) => {
+                    method.visibility == MemberVisibility::Private || method.is_readonly
+                }
                 _ => false,
             })
         })
     };
-    if !model.has_private && !model.has_const_refs && !private_extension() {
+    let readonly_extension = model.extensions.iter().any(|(extension, _)| {
+        matches!(&extension.body, ExtendBody::Component(items) if items.iter().any(|item| matches!(item, ComponentItem::Hookable(method) if method.is_readonly)))
+    });
+    if !model.has_private && !model.has_const_refs && !model.has_readonly_methods && !readonly_extension && !private_extension() {
         return errors;
     }
     let mut file_applies: HashMap<SourceId, Vec<ApplyDecl>> = HashMap::new();
@@ -1400,6 +1464,7 @@ pub(crate) fn diagnostics_normalized(files: &[SourceFile]) -> Vec<PrivacyError> 
                 model: scoped.as_deref().unwrap_or(&model),
                 owner: None,
                 implicit: None,
+                receiver_readonly: false,
                 scopes: vec![HashMap::new()],
                 source: file.item_source(i),
                 literal_span: None,
@@ -1427,7 +1492,7 @@ pub(crate) fn diagnostics_normalized(files: &[SourceFile]) -> Vec<PrivacyError> 
             let mut scoped = model.clone();
             let mut seen = std::collections::HashSet::new();
             for apply in applies { scoped.activate(apply, &mut seen); }
-            let mut walk = Walk { model: &scoped, owner: None, implicit: None,
+            let mut walk = Walk { model: &scoped, owner: None, implicit: None, receiver_readonly: false,
                 scopes: vec![HashMap::new()], source: file.item_source(i), literal_span: None,
                 errors: &mut errors, expanding: Vec::new() };
             walk.declaration(item, true);
@@ -1457,6 +1522,7 @@ pub(crate) fn diagnostics_normalized(files: &[SourceFile]) -> Vec<PrivacyError> 
                         model: &scoped,
                         owner: None,
                         implicit: implicit.clone(),
+                        receiver_readonly: false,
                         scopes: vec![scope.clone()],
                         source: file.item_source(0),
                         literal_span: None,
@@ -1490,6 +1556,7 @@ pub(crate) fn diagnostics_normalized(files: &[SourceFile]) -> Vec<PrivacyError> 
                         model: &scoped,
                         owner: None,
                         implicit: None,
+                        receiver_readonly: false,
                         scopes: vec![captures.clone()],
                         source: *source,
                         literal_span: None,
@@ -1508,6 +1575,7 @@ pub(crate) fn diagnostics_normalized(files: &[SourceFile]) -> Vec<PrivacyError> 
                         model: &scoped,
                         owner: None,
                         implicit: None,
+                        receiver_readonly: false,
                         scopes: vec![captures.clone()],
                         source: *source,
                         literal_span: None,
@@ -1533,6 +1601,7 @@ pub(crate) fn diagnostics_normalized(files: &[SourceFile]) -> Vec<PrivacyError> 
                         model: &scoped,
                         owner: None,
                         implicit: implicit.clone(),
+                        receiver_readonly: false,
                         scopes: vec![scope.clone()],
                         source: definition.item_source(i),
                         literal_span: None,
@@ -1565,7 +1634,7 @@ pub(crate) fn check_aspect_extensions(
     for (extension, source, _) in extensions {
         if extension.target.segments.len() != 1 { continue; }
         if !model.members.contains_key(&extension.target.segments[0].name) { continue; }
-        let mut walk = Walk { model: &model, owner: None, implicit: None,
+        let mut walk = Walk { model: &model, owner: None, implicit: None, receiver_readonly: false,
             scopes: vec![HashMap::new()], source: *source, literal_span: None,
             errors: &mut errors, expanding: Vec::new() };
         walk.declaration(&Item::Extend(extension.clone()), true);

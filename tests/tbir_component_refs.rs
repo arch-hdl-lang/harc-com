@@ -78,6 +78,7 @@ fn const_ref_reads_and_const_to_const_binding_work() {
     assert!(cpp.contains("const Holder* view = nullptr"), "{cpp}");
     assert!(cpp.contains("harc_ref<const Board>"), "{cpp}");
     assert!(cpp.contains("harc_ref<const Holder>"), "{cpp}");
+    assert!(cpp.contains("const Board& self"), "readonly receiver signature missing: {cpp}");
 }
 
 #[test]
@@ -357,6 +358,7 @@ fn handles_simulate_and_fail_closed() {
         ("alias", SOURCE.to_owned(), None),
         ("split", SOURCE.to_owned(), None),
         ("const_ref", include_str!("fixtures/const_ref_test.harc").to_owned(), None),
+        ("const_ref_split", include_str!("fixtures/const_ref_test.harc").to_owned(), None),
         (
             "unbound",
             SOURCE.replace("env.checker.sb = ref sb", "// intentionally unbound"),
@@ -377,7 +379,7 @@ fn handles_simulate_and_fail_closed() {
         std::fs::write(&source, src).expect("write source");
         let output = Command::new(env!("CARGO_BIN_EXE_harc"))
             .args(["sim", "--codegen", "tbir"])
-            .args(if name == "split" {
+            .args(if name == "split" || name == "const_ref_split" {
                 vec!["--cpp-split", "tests", "--cpp-split-layout", "common"]
             } else {
                 vec![]

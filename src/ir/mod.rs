@@ -1673,6 +1673,8 @@ pub struct ComponentMethodSchema {
     /// false for `function` (no hooks). Mirrors v1's
     /// `HookableMethod::is_hookable`.
     pub hookable: bool,
+    /// Receiver-readonly source contract for `readonly function` methods.
+    pub readonly: bool,
     /// Covergroup auto-samplers that subscribe to this component method's
     /// pre/post hook boundary (`covergroup G @(sb.observe(t) post)`).
     pub cov_hook_subs: Vec<(CovgroupId, crate::ast::HookSide)>,
