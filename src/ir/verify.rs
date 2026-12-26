@@ -6108,6 +6108,7 @@ impl Checker<'_> {
                             if ty.signed {
                                 IrType::SInt(Some(ty.width))
                             } else if *expected == IrType::Bool && ty.width == 1 {
+                                // The integral resolver represents a Bool sink as BV1.
                                 IrType::Bool
                             } else {
                                 IrType::UInt(Some(ty.width))

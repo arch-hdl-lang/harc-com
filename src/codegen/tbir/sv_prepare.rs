@@ -103,9 +103,6 @@ pub fn prepare(program: &TbProgram, opts: &EmitOpts) -> Result<TbProgram, EmitEr
     if program.records.iter().any(|record| !crate::constraints::sv::scalar_record(record)) {
         return Err(unsupported("record fields must be scalar, width 1..=128, without attributes"));
     }
-    if program.constraint_sites.iter().any(|site| site.sv_constraints.is_none()) {
-        return Err(unsupported("randomize site is missing resolved SV constraints"));
-    }
     let mut result = program.clone();
     for function in &mut result.functions {
         for source in &mut function.assignment_sources {
@@ -155,6 +152,13 @@ pub fn prepare(program: &TbProgram, opts: &EmitOpts) -> Result<TbProgram, EmitEr
         function.sv_assignments = Some(Vec::new());
         function.sv_conditions = Some(Vec::new());
         function.sv_writes = Some(Vec::new());
+    }
+    for row in report.constraints {
+        let typed = row.result.map_err(|(_, error)| unsupported(&format!("randomize c{}: {error}", row.site.0)))?;
+        let site = &mut result.constraint_sites[row.site.index()];
+        if site.sv_constraints.replace(typed).is_some() {
+            return Err(unsupported("SV randomize site has ambiguous ownership"));
+        }
     }
     for row in report.assignments {
         let expression = row.result.map_err(|error| {
@@ -256,7 +260,14 @@ pub fn prepare(program: &TbProgram, opts: &EmitOpts) -> Result<TbProgram, EmitEr
                 }
             }
             match &block.terminator {
-                Terminator::Return | Terminator::Jump(_) | Terminator::Branch(..) | Terminator::Randomize { .. } => {}
+                Terminator::Return | Terminator::Jump(_) | Terminator::Branch(..) => {}
+                Terminator::Randomize { constraints, .. } => {
+                    if result.constraint_sites.get(constraints.index())
+                        .is_none_or(|site| site.sv_constraints.is_none())
+                    {
+                        return Err(unsupported("randomize site is missing resolved SV constraints"));
+                    }
+                }
                 Terminator::WaitCycles(Expr::Literal { .. }, _, _) => {}
                 _ => return Err(unsupported(
                     "control flow supports only source-resolved branches, fixed cycle waits, scalar randomize, returns and jumps",
