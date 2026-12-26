@@ -2030,7 +2030,7 @@ fn list_elem_random_expr(elem: &TypeExpr) -> Option<String> {
     }
 }
 
-fn build_randomize_emitter(file: &SourceFile, _opts: &EmitOpts) -> TbirRandomizeEmitter {
+fn build_randomize_emitter(file: &SourceFile, sv: bool) -> TbirRandomizeEmitter {
     let file = &normalize_vec_record_elem_fields(file);
     // The tbir backend already desugars impl-for before lowering, so the
     // `file` handed here is classic-form; desugar again is idempotent and
@@ -2038,24 +2038,27 @@ fn build_randomize_emitter(file: &SourceFile, _opts: &EmitOpts) -> TbirRandomize
     let file = desugar_impl_for_test_in_file(file);
     let file = &file;
 
-    let typed_solver_problem_table =
-        crate::solver::problem_table::build_typed_solver_problem_table(file);
     let mut runtime_randomize_problem_ids = std::collections::HashMap::new();
-    for entry in &typed_solver_problem_table.entries {
-        let crate::solver::problem_table::TypedSolverProblemSource::RandomizeSite {
-            source_id,
-            span,
-            ..
-        } = entry.source
-        else {
-            continue;
-        };
-        if let crate::solver::problem_table::TypedSolverProblemBuild::Z3 { typed, .. } =
-            &entry.build
-        {
-            runtime_randomize_problem_ids
-                .insert(SourceSite::new(source_id, span), typed.problem_id.0);
+    if !sv {
+        let typed_solver_problem_table =
+            crate::solver::problem_table::build_typed_solver_problem_table(file);
+        for entry in &typed_solver_problem_table.entries {
+            let crate::solver::problem_table::TypedSolverProblemSource::RandomizeSite {
+                source_id,
+                span,
+                ..
+            } = entry.source
+            else {
+                continue;
+            };
+            if let crate::solver::problem_table::TypedSolverProblemBuild::Z3 { typed, .. } =
+                &entry.build
+            {
+                runtime_randomize_problem_ids
+                    .insert(SourceSite::new(source_id, span), typed.problem_id.0);
+            }
         }
+
     }
 
     // Record-field metadata: same collection the main emission path runs
@@ -2068,8 +2071,11 @@ fn build_randomize_emitter(file: &SourceFile, _opts: &EmitOpts) -> TbirRandomize
     let mut enums: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut enum_variants: std::collections::HashMap<String, i64> =
         std::collections::HashMap::new();
-    let const_elab = crate::constraints::elaborate_constraints(file);
-    let consts: std::collections::HashMap<_, _> = const_elab.consts.into_iter().collect();
+    let consts: std::collections::HashMap<_, _> = if sv {
+        std::collections::HashMap::new()
+    } else {
+        crate::constraints::elaborate_constraints(file).consts.into_iter().collect()
+    };
     let mut relations: std::collections::HashMap<String, RelationDecl> =
         std::collections::HashMap::new();
     let const_widths: std::collections::HashMap<String, u32> = consts
@@ -2153,7 +2159,7 @@ fn build_randomize_emitter(file: &SourceFile, _opts: &EmitOpts) -> TbirRandomize
         guarded_transactions,
         runtime_randomize_problem_ids,
         source_identities: stable_source_identities(file),
-        randomize_site_owners: component_randomize_site_owners(file),
+        randomize_site_owners: if sv { Default::default() } else { component_randomize_site_owners(file) },
         current_source_id: SourceId::default(),
         randomize_target_sentinel: Some(TBIR_RANDOMIZE_TARGET_SENTINEL),
         randomize_context_sentinel: Some(TBIR_RANDOMIZE_CONTEXT_SENTINEL),
@@ -2178,8 +2184,12 @@ fn build_randomize_emitter(file: &SourceFile, _opts: &EmitOpts) -> TbirRandomize
 }
 
 impl TbirRandomizeEmitter {
-    pub(crate) fn new(file: &SourceFile, opts: &EmitOpts) -> Self {
-        build_randomize_emitter(file, opts)
+    pub(crate) fn new(file: &SourceFile, _opts: &EmitOpts) -> Self {
+        build_randomize_emitter(file, false)
+    }
+
+    pub(crate) fn new_sv(file: &SourceFile) -> Self {
+        build_randomize_emitter(file, true)
     }
 
     pub(crate) fn emit_site(
@@ -2458,6 +2468,12 @@ impl TbirRandomizeEmitter {
         let ty = site.record.clone();
         let target = &site.target;
         let combined = &site.constraints;
+        if site.sv_constraints.is_some() && self.txn_fields.get(&ty).is_some_and(|fields| {
+            fields.iter().any(|field| field.when_guard.is_some())
+        }) {
+            self.errors.push("SV randomize does not support conditional fields".into());
+            return;
+        }
         self.report_runtime_dependent_randomize_field_attrs(&ty);
         let has_solver_policy_fields = self.txn_fields.get(&ty).is_some_and(|fields| {
             fields
@@ -2465,7 +2481,7 @@ impl TbirRandomizeEmitter {
                 .any(|field| field.when_guard.is_some() || field_attr_unique(field) || !auto_coverage_values(field).is_empty())
         });
         if combined.is_empty() && !has_solver_policy_fields {
-            if !self.emit_runtime_unconstrained_randomize_call(&ty, target, depth) {
+            if site.sv_constraints.is_some() || !self.emit_runtime_unconstrained_randomize_call(&ty, target, depth) {
                 self.pad(depth);
                 write!(self.out, "randomize_{ty}(&").ok();
                 self.emit_randomize_target(target);
@@ -2473,7 +2489,9 @@ impl TbirRandomizeEmitter {
             }
             self.emit_randomize_trace_event(&ty, target, depth);
         } else {
-            self.emit_constraint_solver_block(&ty, target, combined, site.blocking, depth);
+            self.emit_constraint_solver_block(
+                &ty, target, combined, site.blocking, depth, site.sv_constraints.as_ref(),
+            );
         }
     }
 
@@ -3729,15 +3747,21 @@ impl TbirRandomizeEmitter {
         with_body: &[Expr],
         blocking: bool,
         depth: usize,
+        sv: Option<&crate::constraints::sv::SvConstraints>,
     ) {
         let runtime_context = self.randomize_context_ref().to_string();
         // Expand relation calls into their bodies up-front so the
         // rest of the function sees a flat list of constraints. Both
         // the user's `with` body AND the transaction's keeps reach
         // this function via the merge in StmtKind::Randomize.
-        let with_body_owned: Vec<Expr> = self.expand_relation_calls(with_body);
-        let with_body: &[Expr] = &with_body_owned;
-        let fields = match self.txn_fields.get(ty).cloned() {
+        let expanded;
+        let with_body = if sv.is_some() {
+            with_body
+        } else {
+            expanded = self.expand_relation_calls(with_body);
+            &expanded
+        };
+        let mut fields = match self.txn_fields.get(ty).cloned() {
             Some(f) => f,
             None => {
                 self.errors
@@ -3745,19 +3769,74 @@ impl TbirRandomizeEmitter {
                 return;
             }
         };
+        if let Some(sv) = sv {
+            // Use the lowered schema for field declarations and model transfer.
+            // Raw HDL/HARC syntax in the legacy flattener may contain named widths.
+            for field in &mut fields {
+                let Some((_, ty)) = sv.fields.iter().find(|(name, _)| name == &field.name) else {
+                    self.errors.push("SV constraint field schema disagrees with solver fields".into());
+                    return;
+                };
+                let (width, signed) = match ty {
+                    crate::ir::IrType::Bool => (1, false),
+                    crate::ir::IrType::UInt(Some(width)) => (*width, false),
+                    crate::ir::IrType::SInt(Some(width)) => (*width, true),
+                    _ => {
+                        self.errors.push("SV constraint field is not a sized scalar".into());
+                        return;
+                    }
+                };
+                field.width = width;
+                field.signed = signed;
+            }
+            if fields.len() != sv.fields.len() {
+                self.errors.push("SV constraint field schema disagrees with solver fields".into());
+                return;
+            }
+        }
         // Tracking for the constraint translator: field names plus their
         // signedness/domain metadata. Z3 vars remain 64-bit in this migration
         // step, but operator selection and domain constraints now honor the
         // source field type.
         let field_info: std::collections::HashMap<String, TxnFieldInfo> =
             fields.iter().map(|f| (f.name.clone(), f.clone())).collect();
+        let sv_predicates = if let Some(sv) = sv {
+            if fields.iter().any(|f| f.when_guard.is_some() || !f.attrs.is_empty()
+                || f.list.is_some() || f.enum_variants.is_some())
+            {
+                self.errors.push("SV randomize requires plain scalar fields without guards or attributes".into());
+                return;
+            }
+            if sv.clauses.len() != with_body.len() {
+                self.errors.push("SV constraint source and typed clause counts disagree".into());
+                return;
+            }
+            let field = |id: crate::ir::LocalId, width: u32| {
+                let (name, _) = sv.fields.get(id.index())?;
+                let info = field_info.get(name)?;
+                (info.width == width).then(|| format!("_z_{}.extract({}, 0)", c_ident(name), width - 1))
+            };
+            let rendered = sv.clauses.iter()
+                .map(|clause| crate::solver::sv_z3::predicate(clause, &field))
+                .collect::<Result<Vec<_>, _>>();
+            match rendered {
+                Ok(rendered) => Some(rendered),
+                Err(error) => {
+                    self.errors.push(format!("SV randomize constraint: {error}"));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let target_root = randomize_target_ident(target);
         let mut dist_directives: std::collections::HashMap<String, Vec<DistEntry>> =
             std::collections::HashMap::new();
         let mut solve_order_directives: Vec<Vec<String>> = Vec::new();
         let mut hard_constraints: Vec<&Expr> = Vec::new();
         let mut soft_constraints: Vec<(&Expr, u32)> = Vec::new();
-        for c in with_body {
+        let legacy_constraints = if sv.is_some() { &[] } else { with_body };
+        for c in legacy_constraints {
             match &*c.kind {
                 ExprKind::SoftConstraint(sc) => {
                     if matches!(
@@ -3970,7 +4049,7 @@ impl TbirRandomizeEmitter {
         )
         .ok();
 
-        let runtime_problem_id = self.runtime_randomize_problem_id(target);
+        let runtime_problem_id = if sv.is_some() { None } else { self.runtime_randomize_problem_id(target) };
         let (site_number, cache_tag) = self.randomize_site_identity(target, runtime_problem_id);
         let global_seed = self.randomize_global_seed_ref();
         if let Some(problem_id) = runtime_problem_id {
@@ -4472,6 +4551,12 @@ impl TbirRandomizeEmitter {
             .ok();
         }
         self.out.push_str(&dynamic_pins);
+        if let Some(predicates) = sv_predicates {
+            for predicate in predicates {
+                self.pad(depth + 1);
+                writeln!(self.out, "_s.add({predicate});").ok();
+            }
+        }
         for c in &dynamic_base {
             if let ExprKind::ForEachConstraint { var, iter, body } = &*c.kind {
                 self.emit_foreach_constraint_clauses(

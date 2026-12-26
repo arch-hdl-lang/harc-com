@@ -123,7 +123,7 @@ fn intrinsic(
 ) -> Result<IntegralType, SizingError> {
     Ok(match e {
         Expr::Literal { ty, .. } => IntegralType::from_ir(ty.clone())?,
-        Expr::Local(_) | Expr::Port(_) => {
+        Expr::Local(_) | Expr::Port(_) | Expr::RecordField { .. } => {
             IntegralType::from_ir(leaf(e).ok_or(SizingError("missing integral leaf type"))?)?
         }
         Expr::Unary(UnOp::BitNotHost, _) => {
@@ -213,7 +213,7 @@ fn build(
         })
         .unwrap_or(natural);
     let node = match e {
-        Expr::Literal { .. } | Expr::Local(_) | Expr::Port(_) => {
+        Expr::Literal { .. } | Expr::Local(_) | Expr::Port(_) | Expr::RecordField { .. } => {
             // Common unsigned typing precedes extension in mixed operations.
             let raw = TypedExpr {
                 ty: natural,
@@ -324,6 +324,78 @@ pub fn resolve(
         result
     })
 }
+/// Evaluate a resolved scalar constant as its unsigned bit pattern. Each node
+/// is normalized at its own effective width, including shift counts.
+pub(crate) fn constant_bits(expr: &TypedExpr) -> Option<u128> {
+    fn mask(width: u32) -> Option<u128> {
+        match width {
+            1..=127 => Some((1u128 << width) - 1),
+            128 => Some(u128::MAX),
+            _ => None,
+        }
+    }
+    let width_mask = mask(expr.ty.width)?;
+    let value = match &expr.kind {
+        TypedExprKind::Leaf(Expr::Literal { value, .. }) => u128::from(*value),
+        TypedExprKind::Convert(op, inner) => {
+            let value = constant_bits(inner)?;
+            if *op == Conversion::SignExtend && value & (1 << (inner.ty.width - 1)) != 0 {
+                value | !mask(inner.ty.width)?
+            } else {
+                value
+            }
+        }
+        TypedExprKind::Unary(op, inner) => {
+            let bits = constant_bits(inner)?;
+            match op {
+                UnOp::Neg => bits.wrapping_neg(),
+                UnOp::Not => u128::from(bits == 0),
+                UnOp::BitNot => !bits,
+                UnOp::BitNotHost => return None,
+            }
+        }
+        TypedExprKind::Binary(op, lhs, rhs) => {
+            let a = constant_bits(lhs)?;
+            if *op == BinOp::And && a == 0 {
+                return Some(0);
+            }
+            if *op == BinOp::Or && a != 0 {
+                return Some(1);
+            }
+            let b = constant_bits(rhs)?;
+            let sign_bias = if lhs.ty.signed && rhs.ty.signed {
+                1 << (lhs.ty.width - 1)
+            } else {
+                0
+            };
+            match op {
+                BinOp::Add => a.wrapping_add(b),
+                BinOp::Sub => a.wrapping_sub(b),
+                BinOp::Mul => a.wrapping_mul(b),
+                BinOp::BitOr => a | b,
+                BinOp::BitAnd => a & b,
+                BinOp::BitXor => a ^ b,
+                BinOp::Shl if b < u128::from(lhs.ty.width) => a << b,
+                BinOp::Shr if b < u128::from(lhs.ty.width) => a >> b,
+                BinOp::Shl | BinOp::Shr => 0,
+                BinOp::Eq => u128::from(a == b),
+                BinOp::Ne => u128::from(a != b),
+                BinOp::Lt => u128::from((a ^ sign_bias) < (b ^ sign_bias)),
+                BinOp::Le => u128::from((a ^ sign_bias) <= (b ^ sign_bias)),
+                BinOp::Gt => u128::from((a ^ sign_bias) > (b ^ sign_bias)),
+                BinOp::Ge => u128::from((a ^ sign_bias) >= (b ^ sign_bias)),
+                BinOp::And | BinOp::Or => u128::from(b != 0),
+                _ => return None,
+            }
+        }
+        TypedExprKind::Ternary(c, a, b) => {
+            constant_bits(if constant_bits(c)? != 0 { a } else { b })?
+        }
+        _ => return None,
+    };
+    Some(value & width_mask)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,0 +1,48 @@
+const ONE : uint<8> = 1
+const SHIFT : uint<64> = ONE << 40
+const ONES : uint<64> = ~8'h0f
+const INFERRED = 1 << 40
+const TRUNCATED : uint<8> = 16'h1234
+const SIGNED_LOGICAL : sint<8> = 64
+const BIT_TRUNCATION : bool = 2
+const WIDE : uint<128> = ONE << 100
+
+transaction SizedSample
+    src : uint<8>
+    neg : sint<8>
+    mask : uint<64>
+    count : uint<128>
+    result : uint<64>
+    keep src == 8'h0f
+    keep neg == -128
+    keep mask == ~src
+end transaction SizedSample
+
+testbench SizedConstantsTb
+    dut : Top
+end testbench SizedConstantsTb
+
+impl SizedConstantsTest for SizedConstantsTb
+    run
+        let shift : uint<64> = SHIFT
+        assert shift == 64'h0000010000000000 else fail("typed constant shift")
+        assert !BIT_TRUNCATION else fail("one-bit constant truncation")
+        assert INFERRED == 0 else fail("inferred constant width")
+        assert TRUNCATED == 8'h34 else fail("constant truncation")
+        assert WIDE == 128'h10000000000000000000000000 else fail("wide constant")
+        let r : SizedSample
+        randomize(r) with
+            r.count == 128'h10000000000000000
+            (r.src << r.count) == 8'h00
+            (r.neg >> 1) == SIGNED_LOGICAL
+            r.neg > 8'h40
+            r.result == (ONE << 40)
+            r.mask == ONES
+        end randomize
+        assert r.src == 15 else fail("keep source")
+        assert r.neg < 0 else fail("signed solver field")
+        assert r.result == SHIFT else fail("solver contextual shift")
+        assert r.mask == ONES else fail("solver contextual complement")
+        log(info, "SV_CONSTANTS_CONSTRAINTS_PASS shift=${shift:x}")
+    end run
+end impl SizedConstantsTest

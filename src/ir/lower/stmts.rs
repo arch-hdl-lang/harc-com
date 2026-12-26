@@ -5672,24 +5672,47 @@ impl FuncBuilder<'_> {
             .get(&record)
             .cloned()
             .unwrap_or_default();
-        let record_scope = ConstraintScope {
-            record_id,
-            target_name: "",
-            bound: Vec::new(),
-            locals: false,
+        let sv_constraints = if self.ctx.sv_semantics {
+            let schema = &self.ctx.records[record_id.index()];
+            if !crate::constraints::sv::scalar_record(schema) {
+                return Err(LowerError::Invalid(
+                    "SV randomize requires scalar fields of width 1..=128 without field attributes".into(),
+                ));
+            }
+            let resolved = crate::constraints::sv::lower(schema, &keeps, with_body, &id.name, &|name| {
+                super::sv_constants::as_expr(self.ctx.consts.get(name)?)
+            }).map_err(|(span, error)| {
+                self.record_error_span(span);
+                LowerError::Invalid(format!("SV randomize constraint: {error}"))
+            })?;
+            for clause in &resolved.clauses {
+                // Check representability even for inspection-only entry points.
+                crate::solver::sv_z3::predicate(clause, &|_, _| Some("field".into()))
+                    .map_err(|e| LowerError::Invalid(format!("SV randomize constraint: {e}")))?;
+            }
+            Some(resolved)
+        } else {
+            let record_scope = ConstraintScope {
+                record_id,
+                target_name: "",
+                bound: Vec::new(),
+                locals: false,
+            };
+            for clause in &keeps {
+                self.constraint_sign_walk(clause, &record_scope)?;
+            }
+            let with_scope = ConstraintScope {
+                record_id,
+                target_name: &id.name,
+                bound: Vec::new(),
+                locals: true,
+            };
+            for clause in with_body {
+                self.constraint_sign_walk(clause, &with_scope)?;
+            }
+
+            None
         };
-        for clause in &keeps {
-            self.constraint_sign_walk(clause, &record_scope)?;
-        }
-        let with_scope = ConstraintScope {
-            record_id,
-            target_name: &id.name,
-            bound: Vec::new(),
-            locals: true,
-        };
-        for clause in with_body {
-            self.constraint_sign_walk(clause, &with_scope)?;
-        }
 
         // Problem-id handle (constraint-IR layer), keyed by target span
         // exactly like v1's `runtime_randomize_problem_id`.
@@ -5729,6 +5752,7 @@ impl FuncBuilder<'_> {
             .collect();
 
         let constraints_ref = self.push_constraint_site(crate::ir::ConstraintSite {
+            sv_constraints,
             record,
             target: target.clone(),
             source_id: self.current_source_id,
