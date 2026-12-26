@@ -26,6 +26,8 @@ impl PrivacyError {
     }
 }
 
+const EVENT_TYPE: &str = "<event>";
+
 fn named(ty: Option<&TypeExpr>) -> Option<String> {
     match ty? {
         TypeExpr::Named { name, .. } => name.segments.last().map(|i| i.name.clone()),
@@ -40,6 +42,7 @@ fn named(ty: Option<&TypeExpr>) -> Option<String> {
                 None
             }
         }),
+        TypeExpr::Builtin { name: BuiltinTy::Event, .. } => Some(EVENT_TYPE.to_owned()),
         _ => None,
     }
 }
@@ -52,7 +55,6 @@ struct Member {
     is_ref: bool,
     is_const_ref: bool,
     is_queue: bool,
-    is_event: bool,
 }
 #[derive(Clone, Default)]
 struct Model {
@@ -84,7 +86,6 @@ impl Model {
                         is_ref: f.is_ref,
                         is_const_ref: f.is_ref && f.is_const,
                         is_queue: matches!(&f.ty, TypeExpr::Builtin { name: BuiltinTy::Queue, .. }),
-                        is_event: matches!(&f.ty, TypeExpr::Builtin { name: BuiltinTy::Event, .. }),
                     },
                 ),
                 ComponentItem::Hookable(m) => (
@@ -97,7 +98,6 @@ impl Model {
                         is_ref: false,
                         is_const_ref: false,
                         is_queue: false,
-                        is_event: false,
                     },
                 ),
                 _ => continue,
@@ -845,12 +845,13 @@ impl Walk<'_> {
             _ => &h.event,
         };
         let subscription =
-            h.hook.is_some() || (!h.periodic && self.member_expr(trigger).is_some_and(|m| m.is_event));
-        if subscription {
-            self.check_hook_target(&h.event);
-        } else if let ExprKind::Call { callee, .. } = &*h.event.kind {
-            self.check_const_call(callee);
+            h.hook.is_some() || (!h.periodic && self.ty(trigger).as_deref() == Some(EVENT_TYPE));
+        if !subscription {
+            self.expr(&h.event);
+            self.block(&h.body);
+            return;
         }
+        self.check_hook_target(&h.event);
         // Subscription payload names are bindings, not reads of enclosing
         // fields.
         let mut params = HashMap::new();

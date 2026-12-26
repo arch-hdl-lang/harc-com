@@ -172,6 +172,20 @@ fn const_ref_capability_escapes_are_rejected_before_codegen() {
         ),
         (
             const_source.replace(
+                "end agent HolderReader",
+                r#"    function predicate(h : Holder) -> bool
+        h.alias.count = 100
+        return true
+    end function predicate
+    on predicate(view)
+        log(info, "poll")
+    end on
+end agent HolderReader"#,
+            ),
+            "pass or copy a component value through a `const ref`",
+        ),
+        (
+            const_source.replace(
                 "    second : Reader",
                 "    second : Reader\n    mutable : MutableReader",
             )
