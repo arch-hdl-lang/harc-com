@@ -230,6 +230,36 @@ fn expected_lower_error_reason(
             "SV-mode fixture uses context-sized scalar constraints and constants; the SV simulation test exercises its live solver path",
         );
     }
+    if file == "sv_integer_constraint_captures_test.harc" {
+        let TypedSolverProblemSource::RandomizeSite {
+            transaction,
+            target,
+            blocking,
+            has_with_body: true,
+            ..
+        } = source
+        else {
+            return None;
+        };
+        if transaction != "CaptureResult" || target != "r" {
+            return None;
+        }
+        let expected = if *blocking {
+            matches!(errors, [LowerError::UnresolvedIdent { name, .. }] if name == "sampled")
+        } else {
+            matches!(errors, [
+                LowerError::UnresolvedIdent { name: inferred, .. },
+                LowerError::UnsupportedV1 { feature: "field method", .. },
+                LowerError::UnresolvedIdent { name: bias, .. },
+                LowerError::UnresolvedIdent { name: wide, .. },
+                LowerError::UnresolvedIdent { name: huge, .. },
+            ] if inferred == "inferred" && bias == "bias"
+                && wide == "_harc_sv_capture_values" && huge == "huge")
+        };
+        return expected.then_some(
+            "SV-mode fixture captures locals and record fields with the live solver; the legacy typed sweep cannot resolve these capture operands",
+        );
+    }
     if file == "axi_agent.harc" {
         match source {
             TypedSolverProblemSource::TransactionTemplate { transaction, .. }

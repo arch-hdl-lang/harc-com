@@ -109,9 +109,13 @@ pub(crate) fn lower(
     for (index, ast) in site.constraints.iter().enumerate() {
         let at_call_site = index >= source.keep_count;
         let named = |expr: &AstExpr| match expr.kind.as_ref() {
-            ExprKind::Ident(name) => field(&name.name)
-                .or_else(|| constant(&name.name))
-                .or_else(|| at_call_site.then(|| scalar_capture(&name.name)).flatten()),
+            ExprKind::Ident(name) => field(&name.name).or_else(|| {
+                if at_call_site && binding(&name.name).is_some() {
+                    scalar_capture(&name.name)
+                } else {
+                    constant(&name.name)
+                }
+            }),
             ExprKind::Field { target: base, name } => {
                 if at_call_site {
                     if matches!(base.kind.as_ref(), ExprKind::Ident(base) if base.name == target.name)
@@ -130,7 +134,11 @@ pub(crate) fn lower(
                         ));
                     }
                 }
-                integer_source::port_key(expr).and_then(|key| constant(&key))
+                let key = integer_source::port_key(expr)?;
+                if at_call_site && binding(key.split('.').next()?).is_some() {
+                    return None;
+                }
+                constant(&key)
             }
             _ => None,
         };
