@@ -258,5 +258,25 @@
   "const_logical": {
     "width": 8,
     "hex": "40"
+  },
+  "arithmetic_widen": {
+    "width": 64,
+    "hex": "ffffffffffffffc0"
+  },
+  "arithmetic_wide": {
+    "width": 128,
+    "hex": "ffffffffffffffff8000000000000000"
+  },
+  "arithmetic_unsigned_context": {
+    "width": 1,
+    "hex": "1"
+  },
+  "arithmetic_overshift": {
+    "width": 8,
+    "hex": "ff"
+  },
+  "arithmetic_negative_count": {
+    "width": 8,
+    "hex": "ff"
   }
 }

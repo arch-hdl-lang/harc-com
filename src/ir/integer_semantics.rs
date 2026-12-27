@@ -144,7 +144,7 @@ fn intrinsic(
             let b = intrinsic(b, leaf)?;
             if comparison(*op) || logical(*op) {
                 BOOL
-            } else if matches!(op, BinOp::Shl | BinOp::Shr) {
+            } else if matches!(op, BinOp::Shl | BinOp::Shr | BinOp::Ashr) {
                 a
             } else {
                 common(a, b)
@@ -252,7 +252,7 @@ fn build(
             }
         }
         Expr::Binary(op, a, b) => {
-            let rhs = if matches!(op, BinOp::Shl | BinOp::Shr) {
+            let rhs = if matches!(op, BinOp::Shl | BinOp::Shr | BinOp::Ashr) {
                 let b = build(b, leaf, None)?;
                 let t = IntegralType {
                     signed: false,
@@ -335,6 +335,7 @@ pub(crate) fn constant_bits(expr: &TypedExpr) -> Option<u128> {
         }
     }
     let width_mask = mask(expr.ty.width)?;
+    let sign_bias_for = |ty: IntegralType| 1u128 << (ty.width - 1);
     let value = match &expr.kind {
         TypedExprKind::Leaf(Expr::Literal { value, .. }) => u128::from(*value),
         TypedExprKind::Convert(op, inner) => {
@@ -376,8 +377,16 @@ pub(crate) fn constant_bits(expr: &TypedExpr) -> Option<u128> {
                 BinOp::BitAnd => a & b,
                 BinOp::BitXor => a ^ b,
                 BinOp::Shl if b < u128::from(lhs.ty.width) => a << b,
-                BinOp::Shr if b < u128::from(lhs.ty.width) => a >> b,
-                BinOp::Shl | BinOp::Shr => 0,
+                BinOp::Shr | BinOp::Ashr if b < u128::from(lhs.ty.width) => {
+                    let shifted = a >> b;
+                    if *op == BinOp::Ashr && lhs.ty.signed && a & sign_bias_for(lhs.ty) != 0 {
+                        shifted | (width_mask ^ mask(lhs.ty.width - b as u32)?)
+                    } else {
+                        shifted
+                    }
+                }
+                BinOp::Ashr if lhs.ty.signed && a & sign_bias_for(lhs.ty) != 0 => width_mask,
+                BinOp::Shl | BinOp::Shr | BinOp::Ashr => 0,
                 BinOp::Eq => u128::from(a == b),
                 BinOp::Ne => u128::from(a != b),
                 BinOp::Lt => u128::from((a ^ sign_bias) < (b ^ sign_bias)),

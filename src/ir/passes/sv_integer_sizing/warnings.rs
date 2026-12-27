@@ -35,11 +35,16 @@ pub(super) fn inspect(
     };
     match (source.kind.as_ref(), &node.kind) {
         (ExprKind::Binary { lhs, rhs, .. }, TypedExprKind::Binary(op, a, b)) => {
-            if matches!(op, BinOp::Shl | BinOp::Shr) {
+            if matches!(op, BinOp::Shl | BinOp::Shr | BinOp::Ashr) {
                 let width = node.ty.width;
                 if let Some(count) = constant_bits(b).filter(|&count| count >= u128::from(width)) {
+                    let result = if *op == BinOp::Ashr && a.ty.signed {
+                        "the result is filled with the sign bit"
+                    } else {
+                        "the result is zero"
+                    };
                     warn(rhs, "SV-OVERSHIFT", format!(
-                        "shift count {count} reaches or exceeds the effective {width}-bit width; the result is zero"
+                        "shift count {count} reaches or exceeds the effective {width}-bit width; {result}"
                     ));
                 }
                 if matches!(unparenthesized(lhs).kind.as_ref(), ExprKind::Int(text) if !text.contains('\''))
@@ -108,11 +113,13 @@ fn inspect_width_boundary(
     if matches!(
         unparenthesized(input).kind.as_ref(),
         ExprKind::Binary {
-            op: crate::ast::BinaryOp::Shl | crate::ast::BinaryOp::Shr,
+            op: crate::ast::BinaryOp::Shl | crate::ast::BinaryOp::Shr | crate::ast::BinaryOp::Ashr,
             ..
         }
-    ) && matches!(op.kind, TypedExprKind::Binary(BinOp::Shl | BinOp::Shr, ..))
-        && width > op.ty.width
+    ) && matches!(
+        op.kind,
+        TypedExprKind::Binary(BinOp::Shl | BinOp::Shr | BinOp::Ashr, ..)
+    ) && width > op.ty.width
     {
         warnings.push(SizingWarning {
             source_id,

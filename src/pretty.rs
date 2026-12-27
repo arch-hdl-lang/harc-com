@@ -1943,6 +1943,7 @@ pub(crate) fn binary_op_str(op: BinaryOp) -> &'static str {
         BitXor => "^",
         Shl => "<<",
         Shr => ">>",
+        Ashr => ">>>",
         PipeImplies => "|->",
         PipeImpliesNext => "|=>",
         Throughout => "throughout",

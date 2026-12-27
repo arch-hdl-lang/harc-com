@@ -1084,6 +1084,17 @@ impl<'a> Checker<'a> {
                     self.covergroup_bin_diagnostics(group, self.source, &[], &HashMap::new());
                 self.errors.extend(errors);
             }
+            Item::Relation(relation) if !self.sv_local_stores => {
+                let clauses = match &relation.body {
+                    RelationBody::Alias(expr) => std::slice::from_ref(expr),
+                    RelationBody::Block(clauses) => clauses.as_slice(),
+                };
+                for clause in clauses {
+                    if let Some(span) = relation_arithmetic_shift(clause) {
+                        self.error("E_SCALAR", "`>>>` requires --integer-semantics sv".into(), span, None);
+                    }
+                }
+            }
             Item::Const(_) => {} // Exact source folding already checked this initializer.
             Item::Package(p) => {
                 let saved_constants = self.enter_constants(&p.name.name);
@@ -1713,6 +1724,18 @@ impl<'a> Checker<'a> {
                     // after this name/shape walk.
                     return Ty::Unknown;
                 }
+                if *op == BinaryOp::Ashr {
+                    if !self.sv_local_stores {
+                        self.error("E_SCALAR", "`>>>` requires --integer-semantics sv".into(), e.span, None);
+                        return Ty::Error;
+                    }
+                    // The source resolver handles literal widths, context,
+                    // and full-width counts without legacy constant folding.
+                    return match a {
+                        Ty::Scalar(..) | Ty::Error => a,
+                        _ => Ty::Unknown,
+                    };
+                }
                 match numeric::binary(*op, a, b) {
                     Ok(t) => t,
                     Err(message) => {
@@ -1901,6 +1924,57 @@ impl<'a> Checker<'a> {
         }
     }
 }
+// Relation declarations are type-checked through their calls, but the legacy
+// mode gate also applies to the syntax in an unused relation.
+fn relation_arithmetic_shift(expr: &Expr) -> Option<Span> {
+    let find = relation_arithmetic_shift;
+    match expr.kind.as_ref() {
+        ExprKind::Binary {
+            op: BinaryOp::Ashr, ..
+        } => Some(expr.span),
+        ExprKind::Binary { lhs, rhs, .. } => find(lhs).or_else(|| find(rhs)),
+        ExprKind::Paren(inner)
+        | ExprKind::Unary { expr: inner, .. }
+        | ExprKind::Cast { expr: inner, .. }
+        | ExprKind::Field { target: inner, .. } => find(inner),
+        ExprKind::Index { target, index } => find(target).or_else(|| find(index)),
+        ExprKind::BitSlice { target, hi, lo } => {
+            find(target).or_else(|| find(hi)).or_else(|| find(lo))
+        }
+        ExprKind::Call { callee, args } => {
+            find(callee).or_else(|| args.iter().find_map(|a| find(arg_expr(a))))
+        }
+        ExprKind::Ternary {
+            cond,
+            then_branch,
+            else_branch,
+        } => find(cond)
+            .or_else(|| find(then_branch))
+            .or_else(|| find(else_branch)),
+        ExprKind::Membership { expr, set } => find(expr).or_else(|| find(set)),
+        ExprKind::SetLit(items) => items.iter().find_map(find),
+        ExprKind::RangeLit { lo, hi, .. } => lo
+            .as_ref()
+            .and_then(find)
+            .or_else(|| hi.as_ref().and_then(find)),
+        ExprKind::SoftConstraint(soft) => {
+            find(&soft.expr).or_else(|| soft.weight.as_ref().and_then(find))
+        }
+        ExprKind::ForEachConstraint { iter, body, .. } => {
+            find(iter).or_else(|| body.iter().find_map(find))
+        }
+        ExprKind::DistDirective { target, entries } => find(target).or_else(|| {
+            entries
+                .iter()
+                .find_map(|e| find(&e.value).or_else(|| find(&e.weight)))
+        }),
+        ExprKind::SolveOrder { args } | ExprKind::SystemCall { args, .. } => {
+            args.iter().find_map(find)
+        }
+        _ => None,
+    }
+}
+
 fn arg_expr(a: &CallArg) -> &Expr {
     match a {
         CallArg::Expr(e) | CallArg::Named { value: e, .. } => e,

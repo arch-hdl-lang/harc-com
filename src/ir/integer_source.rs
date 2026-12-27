@@ -298,6 +298,7 @@ pub(crate) fn lower_with_bindings(
                 BinaryOp::BitXor => BinOp::BitXor,
                 BinaryOp::Shl => BinOp::Shl,
                 BinaryOp::Shr => BinOp::Shr,
+                BinaryOp::Ashr => BinOp::Ashr,
                 _ => {
                     return Err(SizingError(
                         "source operator not supported by SV sizing preview",

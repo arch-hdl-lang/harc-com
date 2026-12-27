@@ -1503,6 +1503,7 @@ fn constraint_op_spelling(op: BinaryOp) -> &'static str {
         BitXor => "^",
         Shl => "<<",
         Shr => ">>",
+        Ashr => ">>>",
         Eq => "==",
         Ne => "!=",
         Lt => "<",
@@ -1542,6 +1543,7 @@ fn c_binary_op(op: BinaryOp) -> &'static str {
         BitXor => "^",
         Shl => "<<",
         Shr => ">>",
+        Ashr => ">>>",
         // Temporal / membership operators have no direct C++ equivalent — they
         // shouldn't appear in v0 cpp_tb input. Emit a placeholder rather than
         // fail hard so the whole emit doesn't abort on one stray operator.
@@ -7129,6 +7131,10 @@ impl TbirRandomizeEmitter {
             }
             ExprKind::Binary { op, lhs, rhs } => {
                 use BinaryOp::*;
+                if *op == BinaryOp::Ashr {
+                    self.errors.push("`>>>` requires --integer-semantics sv".into());
+                    return;
+                }
                 // Defensive: BinaryOp::In/Inside isn't produced by the
                 // current parser (Membership is used instead) but the
                 // op variants exist, so keep the handler in case

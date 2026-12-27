@@ -3966,6 +3966,7 @@ pub enum BinOp {
     BitXor,
     Shl,
     Shr,
+    Ashr,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

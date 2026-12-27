@@ -61,18 +61,26 @@ pub(crate) fn render(
             let mut a = render(lhs, field)?;
             let mut b = render(rhs, field)?;
             match op {
-                BinOp::Shl | BinOp::Shr => {
-                    // Z3 requires equal operand widths. Zero extending both
-                    // operands preserves the original unsigned count, including
-                    // high bits that would alias a smaller count if truncated.
+                BinOp::Shl | BinOp::Shr | BinOp::Ashr => {
+                    // Equalize Z3 widths without dropping count bits. Extend a
+                    // signed arithmetic operand with its sign so extending to
+                    // the count width preserves both normal and overshift fill.
+                    let arithmetic = *op == BinOp::Ashr && lhs.ty.signed;
                     let common = lhs.ty.width.max(rhs.ty.width);
                     if lhs.ty.width < common {
-                        a = format!("z3::zext({a}, {})", common - lhs.ty.width);
+                        let extension = if arithmetic { "sext" } else { "zext" };
+                        a = format!("z3::{extension}({a}, {})", common - lhs.ty.width);
                     }
                     if rhs.ty.width < common {
                         b = format!("z3::zext({b}, {})", common - rhs.ty.width);
                     }
-                    let name = if *op == BinOp::Shl { "shl" } else { "lshr" };
+                    let name = if *op == BinOp::Shl {
+                        "shl"
+                    } else if arithmetic {
+                        "ashr"
+                    } else {
+                        "lshr"
+                    };
                     let value = format!("z3::{name}({a}, {b})");
                     if common > width {
                         format!("{value}.extract({}, 0)", width - 1)
