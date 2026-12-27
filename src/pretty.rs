@@ -611,6 +611,9 @@ fn print_component_item(out: &mut String, it: &ComponentItem, depth: usize) {
                 MemberVisibility::Private => write!(out, "private ").ok(),
                 MemberVisibility::Public => None,
             };
+            if f.is_readonly {
+                write!(out, "readonly ").ok();
+            }
             write!(out, "{} : ", f.name.name).ok();
             if let Some(d) = f.direction {
                 let s = match d {

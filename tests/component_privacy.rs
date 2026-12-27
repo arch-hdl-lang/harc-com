@@ -135,6 +135,215 @@ end test Example
 }
 
 #[test]
+fn readonly_fields_are_live_public_views_and_component_type_owners_may_write() {
+    let source = r#"
+transaction Sample
+    value : uint<8>
+end transaction Sample
+agent Child
+    value : uint<8> default 0
+    function mutate()
+        value = value + 1
+    end function mutate
+end agent Child
+agent Store
+    readonly count : uint<8> default 3
+    readonly sample : Sample
+    readonly samples : queue<Sample>
+    readonly child : Child
+    readonly children : queue<Child>
+    function update(other : Store)
+        count = count + 1
+        other.count = count
+        sample.value = 8
+        samples.push(sample)
+        child.value = 7
+    end function update
+end agent Store
+test Example
+    let store : Store
+    let copy_store : Store
+    run
+        let observed : uint<8> = store.count
+        let copied_sample : Sample = store.sample
+        let copied_samples : queue<Sample> = store.samples
+        let copied_sample_element : Sample = store.samples[0]
+        let copied_store : Store = store
+        copy_store = copied_store
+    end run
+end test Example
+"#;
+    let files = [parse("readonly.harc", source)];
+    component_privacy::validate(&files).expect("owner and ordinary value copies remain usable");
+    let extension = r#"
+extend Store
+    function update_other(other : Store)
+        other.count = 9
+    end function update_other
+end extend Store
+"#;
+    component_privacy::validate(&[files[0].clone(), parse("extension.harc", extension)])
+        .expect("the active associated extension shares Store authority");
+    let printed = harc::pretty::print(&files[0]);
+    assert!(printed.contains("readonly count : uint<8>"), "{printed}");
+    component_privacy::validate(&[parse("roundtrip.harc", &printed)]).unwrap();
+
+    for body in [
+        "store.count = 1",
+        "store.sample.value = 1",
+        "store.samples.push(store.sample)",
+        "store.samples[0].value = 1",
+        "store.child.mutate()",
+        "let escaped : Child = store.child",
+        "let bound : Child = bind store.child",
+        "let escaped : queue<Child> = store.children",
+        "let escaped : Child = store.children[0]",
+        "let holder : Store = store\n        holder.child.value = 1",
+    ] {
+        let use_source = format!(
+            "test Example\n    let store : Store\n    run\n        {body}\n    end run\nend test Example"
+        );
+        let bad = [parse("readonly.harc", source), parse("use.harc", &use_source)];
+        let err = component_privacy::validate(&bad).expect_err(body);
+        assert!(err.message.contains("readonly field"), "{body}: {err:?}");
+    }
+    let bad = parse(
+        "bad.harc",
+        &format!(
+            "{source}\ntest Example\n    let store : Store\n    run\n        store.sample.value = 1\n    end run\nend test Example"
+        ),
+    );
+    assert!(harc::ir::lower::lower_program(&bad).is_err());
+    let merged = harc::codegen::merge::merge_for_sim(vec![bad.clone()], None).unwrap_err();
+    assert!(merged.to_string().contains("readonly field"), "{merged}");
+    let legacy = harc::codegen::cpp_tb::emit(&bad).unwrap_err();
+    assert!(legacy.to_string().contains("readonly field"), "{legacy}");
+}
+
+#[test]
+fn testbench_bound_body_does_not_acquire_readonly_field_authority() {
+    let source = r#"
+testbench Bench
+    readonly count : uint<8> default 0
+end testbench Bench
+impl Example for Bench
+    run
+        count = 1
+    end run
+end impl Example
+"#;
+    let err = component_privacy::validate(&[parse("bench.harc", source)]).unwrap_err();
+    assert!(err.message.contains("readonly field"), "{err:?}");
+}
+
+#[test]
+fn testbench_bound_body_cannot_drive_readonly_dut() {
+    let source = r#"
+testbench Bench
+    readonly dut : Top
+end testbench Bench
+impl Example for Bench
+    run
+        dut.en = 1
+    end run
+end impl Example
+"#;
+    let err = component_privacy::validate(&[parse("bench.harc", source)]).unwrap_err();
+    assert!(err.message.contains("readonly field"), "{err:?}");
+}
+
+#[test]
+fn readonly_dut_cannot_supply_mutable_bus_binding() {
+    for declaration in [
+        "    let axil : BusAxiLite = bind dut\n    run",
+        "    run\n        let axil : BusAxiLite = bind dut",
+    ] {
+        let source = format!(r#"
+use BusAxiLite
+testbench Bench
+    readonly dut : AxiLiteRegs
+end testbench Bench
+impl Example for Bench
+{declaration}
+        axil.aw.valid = 1
+    end run
+end impl Example
+"#);
+        let error = component_privacy::validate(&[parse("bench.harc", &source)]).unwrap_err();
+        assert!(error.message.contains("bind a mutable capability"), "{error:?}");
+    }
+}
+
+#[test]
+fn scoped_extension_may_introduce_readonly_fields() {
+    let source = r#"
+agent Store
+    other : uint<8>
+end agent Store
+package Extra
+    extend Store
+        readonly count : uint<8> default 1
+        function update()
+            count = 2
+        end function update
+    end extend Store
+end package Extra
+env WithExtra
+    apply Extra
+    store : Store
+end env WithExtra
+test Example
+    let dut : Top
+    let env : WithExtra
+    run
+        env.store.update()
+        assert env.store.count == 2
+    end run
+end test Example
+"#;
+    let file = parse("scoped.harc", source);
+    let merged = harc::codegen::merge::merge_for_sim(vec![file], None).unwrap();
+    harc::ir::lower::lower_program(&merged).unwrap();
+
+    let bad = source.replace("env.store.update()", "env.store.count = 2");
+    let file = parse("scoped.harc", &bad);
+    let errors = harc::semantic::check(std::slice::from_ref(&file));
+    assert!(errors.iter().any(|e| e.message.contains("readonly field")), "{errors:?}");
+    let merged = harc::codegen::merge::merge_for_sim(vec![file], None).unwrap();
+    let error = harc::ir::lower::lower_program(&merged).unwrap_err();
+    assert!(error.to_string().contains("readonly field"), "{error}");
+}
+
+#[test]
+fn readonly_is_contextual_and_external_ref_rebinding_is_rejected() {
+    let source = r#"
+agent Target
+    readonly : uint<8> default 1
+    readonly state : uint<8> default 2
+    private readonly hidden : uint<8> default 3
+    value : uint<8> default 2
+end agent Target
+agent Holder
+    readonly target : const ref Target
+end agent Holder
+test Example
+    let h : Holder
+    let t : Target
+    run
+        h.target = ref t
+    end run
+end test Example
+"#;
+    let files = [parse("contextual.harc", source)];
+    let printed = harc::pretty::print(&files[0]);
+    assert!(printed.contains("readonly : uint<8>"), "{printed}");
+    assert!(printed.contains("readonly state : uint<8>"), "{printed}");
+    assert!(printed.contains("private readonly hidden : uint<8>"), "{printed}");
+    let err = component_privacy::validate(&files).unwrap_err();
+    assert!(err.message.contains("readonly field"), "{err:?}");
+}
+
+#[test]
 fn cli_and_library_entry_points_reject_before_codegen() {
     let text = format!("{TYPES}\n{}", test_source("        v.value = 1"));
     let file = parse("bad.harc", &text);
@@ -175,7 +384,12 @@ fn private_state_is_observable_through_public_api_on_both_backends() {
     }
     // v1 does not support component refs; the runtime case exercises
     // visibility with owned fields on both backends.
-    let runtime_types = TYPES.split("agent Host").next().unwrap();
+    let runtime_types = TYPES
+        .split("agent Host")
+        .next()
+        .unwrap()
+        .replace("    private value", "    readonly observed : uint<8> default 7\n    private value")
+        .replace("        value = v", "        value = v\n        observed = v");
     let source = format!(
         r#"
 domain SysDomain
@@ -191,7 +405,9 @@ test PrivacyTest
         dut.en = 0
         wait 1 cycle
         dut.rst = 0
+        assert vault.observed == 7 else fail("wrong readonly default")
         vault.set(42)
+        assert vault.observed == 42 else fail("readonly field did not reflect owner write")
         assert vault.read_value() == 42 else fail("wrong private state")
         log(info, "PRIVACY RUNTIME PASSED")
     end run
