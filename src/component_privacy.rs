@@ -53,12 +53,25 @@ fn named(ty: Option<&TypeExpr>) -> Option<String> {
             }
         }),
         TypeExpr::Builtin { name: BuiltinTy::Event, .. } => Some(EVENT_TYPE.to_owned()),
+        TypeExpr::Builtin { name: BuiltinTy::Queue, args, .. } => Some(
+            args.iter()
+                .find_map(|arg| match arg {
+                    TypeArg::Type(ty) => named(Some(ty)),
+                    TypeArg::Expr(expr) => match &*expr.kind {
+                        ExprKind::Ident(name) => Some(name.name.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .map_or_else(|| "queue".to_owned(), |element| format!("queue<{element}>")),
+        ),
         _ => None,
     }
 }
 #[derive(Clone)]
 struct Member {
     private: bool,
+    field_readonly: bool,
     ty: Option<String>,
     params: Vec<Param>,
     method: bool,
@@ -77,6 +90,7 @@ struct Model {
     records: HashMap<String, HashMap<String, Option<String>>>,
     value_types: std::collections::HashSet<String>,
     has_private: bool,
+    has_readonly_fields: bool,
     has_const_refs: bool,
     has_readonly_methods: bool,
     templates: HashMap<String, (Vec<Param>, Expr, SourceId)>,
@@ -93,6 +107,7 @@ impl Model {
                     &f.name.name,
                     Member {
                         private: f.visibility == MemberVisibility::Private,
+                        field_readonly: f.is_readonly,
                         ty: named(Some(&f.ty)),
                         params: vec![],
                         method: false,
@@ -106,6 +121,7 @@ impl Model {
                     &m.name.name,
                     Member {
                         private: m.visibility == MemberVisibility::Private,
+                        field_readonly: false,
                         ty: named(m.return_ty.as_ref()),
                         params: m.params.clone(),
                         method: true,
@@ -118,6 +134,7 @@ impl Model {
                 _ => continue,
             };
             self.has_private |= member.private;
+            self.has_readonly_fields |= member.field_readonly;
             self.has_const_refs |= member.is_const_ref;
             self.has_readonly_methods |= member.readonly;
             // A duplicate declaration must never make a private member public.
@@ -420,7 +437,10 @@ impl Walk<'_> {
             },
             ExprKind::Paren(x) | ExprKind::Ref(x) => self.ty(x),
             ExprKind::Index { target, .. } => {
-                self.ty(target)?.strip_prefix("[]").map(str::to_owned)
+                let ty = self.ty(target)?;
+                ty.strip_prefix("[]")
+                    .map(str::to_owned)
+                    .or_else(|| ty.strip_prefix("queue<")?.strip_suffix('>').map(str::to_owned))
             }
             ExprKind::StructLit { ty, .. } => named(Some(ty)),
             ExprKind::Ternary {
@@ -443,14 +463,17 @@ impl Walk<'_> {
                 if matches!(i.name.as_str(), "self" | "_tb" | "dut" | "bus") {
                     return self.receiver_readonly;
                 }
-                self.ident_member(&i.name).is_some_and(|(_, m)| m.is_const_ref || self.receiver_readonly)
+                self.ident_member(&i.name).is_some_and(|(owner, m)| {
+                    m.is_const_ref || (m.field_readonly && !self.can_write_owner(owner)) || self.receiver_readonly
+                })
             }
             ExprKind::ImplicitSelf => self.receiver_readonly,
             ExprKind::Field { target, name } => {
-                let direct = self
-                    .ty(target)
-                    .and_then(|ty| self.model.member(&ty, &name.name))
-                    .is_some_and(|m| m.is_const_ref);
+                let direct = self.ty(target).and_then(|ty| {
+                    self.model.member(&ty, &name.name).map(|m| {
+                        m.is_const_ref || m.field_readonly && !self.can_write_owner(&ty)
+                    })
+                }).unwrap_or(false);
                 direct || self.receiver_readonly && self.is_self_path(target) || self.const_view(target)
             }
             ExprKind::Index { target, .. } | ExprKind::BitSlice { target, .. } => {
@@ -460,6 +483,28 @@ impl Walk<'_> {
                 self.const_view(then_branch) || self.const_view(else_branch)
             }
             ExprKind::Paren(x) | ExprKind::Ref(x) => self.const_view(x),
+            _ => false,
+        }
+    }
+    fn has_readonly_field_path(&self, e: &Expr) -> bool {
+        match &*e.kind {
+            ExprKind::Ident(i) => self.ident_member(&i.name).is_some_and(|(owner, member)| {
+                member.field_readonly && !self.can_write_owner(owner)
+            }),
+            ExprKind::Field { target, name } => {
+                self.has_readonly_field_path(target)
+                    || self.ty(target).and_then(|ty| self.model.member(&ty, &name.name))
+                        .is_some_and(|member| member.field_readonly && !self.can_write_owner(
+                            &self.ty(target).expect("member type was resolved"),
+                        ))
+            }
+            ExprKind::Index { target, .. } | ExprKind::BitSlice { target, .. } => {
+                self.has_readonly_field_path(target)
+            }
+            ExprKind::Ternary { then_branch, else_branch, .. } => {
+                self.has_readonly_field_path(then_branch) || self.has_readonly_field_path(else_branch)
+            }
+            ExprKind::Paren(inner) | ExprKind::Ref(inner) => self.has_readonly_field_path(inner),
             _ => false,
         }
     }
@@ -473,6 +518,13 @@ impl Walk<'_> {
             ExprKind::Paren(inner) => self.is_self_path(inner),
             _ => false,
         }
+    }
+    fn can_write_owner(&self, owner: &str) -> bool {
+        self.owner.as_deref().is_some_and(|requester| {
+            requester == owner
+                || crate::component_namespace::source_component_name(requester)
+                    == crate::component_namespace::source_component_name(owner)
+        })
     }
     fn copies_const_component(&self, e: &Expr) -> bool {
         match &*e.kind {
@@ -500,8 +552,11 @@ impl Walk<'_> {
                 return true;
             }
             if let Some(element) = ty.strip_prefix("[]") { return record_has_handle(model, element, seen); }
+            if let Some(element) = ty.strip_prefix("queue<").and_then(|ty| ty.strip_suffix('>')) {
+                return record_has_handle(model, element, seen);
+            }
             // Supported dynamic lists contain scalars or records by value.
-            if ty == DYNAMIC_LIST_TYPE || model.value_types.contains(ty) { return false; }
+            if ty == "queue" || ty == DYNAMIC_LIST_TYPE || model.value_types.contains(ty) { return false; }
             if !seen.insert(ty.to_owned()) { return false; }
             if let Some(fields) = model.records.get(ty) {
                 return fields.values().flatten().any(|field_ty| record_has_handle(model, field_ty, seen));
@@ -546,7 +601,11 @@ impl Walk<'_> {
         member.is_some_and(|m| m.is_queue)
     }
     fn const_error(&mut self, span: Span, action: &str) {
-        let qualifier = if self.receiver_readonly { "a readonly receiver" } else { "a `const ref`" };
+        let qualifier = if self.receiver_readonly {
+            "a readonly receiver"
+        } else {
+            "a `const ref` or readonly field"
+        };
         self.errors.push(PrivacyError {
             source: self.source,
             span,
@@ -675,7 +734,7 @@ impl Walk<'_> {
                         CallArg::Expr(value) | CallArg::Named { value, .. } => value,
                     };
                     if self.const_view(value)
-                        && self.ty(value).is_some_and(|ty| self.is_component_type(&ty) || self.receiver_readonly && self.has_mutable_capability(&ty))
+                        && self.ty(value).is_some_and(|ty| self.is_component_type(&ty) || self.has_mutable_capability(&ty))
                     {
                         self.const_error(value.span, "pass or copy a component value");
                     }
@@ -865,7 +924,7 @@ impl Walk<'_> {
         self.check_binding(&l.name.name, l.name.span);
         if let Some(v) = &l.value {
             let dest_type = named(l.ty.as_ref()).or_else(|| self.ty(v));
-            if dest_type.as_ref().is_some_and(|ty| self.is_component_type(ty) || self.receiver_readonly && self.has_mutable_capability(ty))
+            if dest_type.as_ref().is_some_and(|ty| self.is_component_type(ty) || self.has_mutable_capability(ty))
                 && dest_type == self.ty(v)
                 && (self.const_view(v) || self.copies_const_component(v))
             {
@@ -955,7 +1014,8 @@ impl Walk<'_> {
             StmtKind::Let(l) => self.let_stmt(l),
             StmtKind::Assign { target, value } | StmtKind::Send { target, value } => {
                 let slot = self.ref_slot(target);
-                let is_const_binding = slot.is_some_and(|(is_const, owner_const)| is_const && !owner_const);
+                let is_const_binding = slot.is_some_and(|(is_const, owner_const)| is_const && !owner_const)
+                    && !self.has_readonly_field_path(target);
                 let mutable_reborrow = slot.is_some_and(|(is_const, _)| !is_const)
                     && matches!(&*value.kind, ExprKind::Ref(inner) if self.const_view(inner));
                 let value_type = self.ty(value);
@@ -984,7 +1044,7 @@ impl Walk<'_> {
             StmtKind::Return(e) => {
                 if let Some(e) = e {
                     if self.const_view(e)
-                        && self.ty(e).is_some_and(|ty| self.is_component_type(&ty) || self.receiver_readonly && self.has_mutable_capability(&ty))
+                        && self.ty(e).is_some_and(|ty| self.is_component_type(&ty) || self.has_mutable_capability(&ty))
                     {
                         self.const_error(e.span, "return a component value");
                     }
@@ -1193,6 +1253,12 @@ impl Walk<'_> {
                 }
                 ComponentItem::Connect(c) => {
                     for e in &c.edges {
+                        if self.const_view(&e.from) {
+                            self.const_error(e.from.span, "connect from");
+                        }
+                        if self.const_view(&e.to) {
+                            self.const_error(e.to.span, "connect to");
+                        }
                         self.expr(&e.from);
                         self.expr(&e.to);
                     }
@@ -1458,7 +1524,7 @@ pub(crate) fn diagnostics_normalized(files: &[SourceFile]) -> Vec<PrivacyError> 
     let readonly_extension = model.extensions.iter().any(|(extension, _)| {
         matches!(&extension.body, ExtendBody::Component(items) if items.iter().any(|item| matches!(item, ComponentItem::Hookable(method) if method.is_readonly)))
     });
-    if !model.has_private && !model.has_const_refs && !model.has_readonly_methods && !readonly_extension && !private_extension() {
+    if !model.has_private && !model.has_const_refs && !model.has_readonly_methods && !readonly_extension && !private_extension() && !model.has_readonly_fields {
         return errors;
     }
     let mut file_applies: HashMap<SourceId, Vec<ApplyDecl>> = HashMap::new();

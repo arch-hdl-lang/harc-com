@@ -209,6 +209,10 @@ impl Parser {
         self.peek2().map(|t| &t.kind)
     }
 
+    fn peek3_kind(&self) -> Option<&TokenKind> {
+        self.peek3().map(|t| &t.kind)
+    }
+
     /// The token after `peek()`, skipping doc tokens.
     fn peek2(&self) -> Option<&Token> {
         let mut i = self.pos;
@@ -222,6 +226,21 @@ impl Parser {
                 return Some(t);
             }
             seen += 1;
+            i += 1;
+        }
+        None
+    }
+
+    fn peek3(&self) -> Option<&Token> {
+        let mut i = self.pos;
+        let mut seen = 0;
+        while let Some(t) = self.tokens.get(i) {
+            if matches!(t.kind, TokenKind::DocOuter(_) | TokenKind::DocInner(_)) {
+                i += 1;
+                continue;
+            }
+            seen += 1;
+            if seen == 3 { return Some(t); }
             i += 1;
         }
         None
@@ -1058,7 +1077,14 @@ impl Parser {
             }
             Some(TokenKind::Apply) => Ok(ComponentItem::Apply(self.parse_apply()?)),
             Some(TokenKind::Watchdog) => Ok(ComponentItem::Watchdog(self.parse_watchdog()?)),
-            _ => Ok(ComponentItem::Field(self.parse_component_field(doc)?)),
+            Some(TokenKind::Ident(word)) if word == "readonly"
+                && matches!(self.peek2_kind(), Some(TokenKind::Ident(_)))
+                && self.peek3_kind() == Some(&TokenKind::Colon) =>
+            {
+                self.advance();
+                Ok(ComponentItem::Field(self.parse_component_field(doc, true)?))
+            }
+            _ => Ok(ComponentItem::Field(self.parse_component_field(doc, false)?)),
         }?;
         match &mut item {
             ComponentItem::Field(f) => f.visibility = visibility,
@@ -1089,6 +1115,7 @@ impl Parser {
         }
         Ok(ComponentField {
             visibility: MemberVisibility::Public,
+            is_readonly: false,
             name: l.name,
             direction: None,
             ty: l.ty.expect("checked above"),
@@ -1283,6 +1310,7 @@ impl Parser {
     fn parse_component_field(
         &mut self,
         doc: Option<String>,
+        is_readonly: bool,
     ) -> Result<ComponentField, CompileError> {
         let start = self.peek_span();
         let name = self.expect_field_name()?;
@@ -1382,6 +1410,7 @@ impl Parser {
             .unwrap_or(ty.span());
         Ok(ComponentField {
             visibility: MemberVisibility::Public,
+            is_readonly,
             name,
             direction,
             ty,

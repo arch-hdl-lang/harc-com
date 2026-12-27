@@ -1183,6 +1183,7 @@ fn classify_field_extensions(rw: &mut Rewrite<'_>, items: &mut [Item]) {
                     };
                     ComponentItem::Field(ComponentField {
                         visibility: MemberVisibility::Public,
+                        is_readonly: false,
                         name: f.name,
                         direction: None,
                         ty: f.ty,
