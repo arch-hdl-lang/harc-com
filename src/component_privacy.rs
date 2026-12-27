@@ -928,7 +928,9 @@ impl Walk<'_> {
         self.check_binding(&l.name.name, l.name.span);
         if let Some(v) = &l.value {
             let dest_type = named(l.ty.as_ref()).or_else(|| self.ty(v));
-            if dest_type.as_ref().is_some_and(|ty| self.is_component_type(ty) || self.has_mutable_capability(ty))
+            if l.bind && self.const_view(v) {
+                self.const_error(v.span, "bind a mutable capability");
+            } else if dest_type.as_ref().is_some_and(|ty| self.is_component_type(ty) || self.has_mutable_capability(ty))
                 && dest_type == self.ty(v)
                 && (self.const_view(v) || self.copies_const_component(v))
             {

@@ -253,6 +253,28 @@ end impl Example
 }
 
 #[test]
+fn readonly_dut_cannot_supply_mutable_bus_binding() {
+    for declaration in [
+        "    let axil : BusAxiLite = bind dut\n    run",
+        "    run\n        let axil : BusAxiLite = bind dut",
+    ] {
+        let source = format!(r#"
+use BusAxiLite
+testbench Bench
+    readonly dut : AxiLiteRegs
+end testbench Bench
+impl Example for Bench
+{declaration}
+        axil.aw.valid = 1
+    end run
+end impl Example
+"#);
+        let error = component_privacy::validate(&[parse("bench.harc", &source)]).unwrap_err();
+        assert!(error.message.contains("bind a mutable capability"), "{error:?}");
+    }
+}
+
+#[test]
 fn scoped_extension_may_introduce_readonly_fields() {
     let source = r#"
 agent Store
@@ -298,6 +320,7 @@ fn readonly_is_contextual_and_external_ref_rebinding_is_rejected() {
 agent Target
     readonly : uint<8> default 1
     readonly state : uint<8> default 2
+    private readonly hidden : uint<8> default 3
     value : uint<8> default 2
 end agent Target
 agent Holder
@@ -315,6 +338,7 @@ end test Example
     let printed = harc::pretty::print(&files[0]);
     assert!(printed.contains("readonly : uint<8>"), "{printed}");
     assert!(printed.contains("readonly state : uint<8>"), "{printed}");
+    assert!(printed.contains("private readonly hidden : uint<8>"), "{printed}");
     let err = component_privacy::validate(&files).unwrap_err();
     assert!(err.message.contains("readonly field"), "{err:?}");
 }
