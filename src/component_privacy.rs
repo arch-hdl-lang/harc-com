@@ -460,8 +460,11 @@ impl Walk<'_> {
         match &*e.kind {
             ExprKind::Ident(i) => {
                 if self.local(&i.name).is_some() { return false; }
-                if matches!(i.name.as_str(), "self" | "_tb" | "dut" | "bus") {
+                if matches!(i.name.as_str(), "self" | "_tb") {
                     return self.receiver_readonly;
+                }
+                if self.receiver_readonly && matches!(i.name.as_str(), "dut" | "bus") {
+                    return true;
                 }
                 self.ident_member(&i.name).is_some_and(|(owner, m)| {
                     m.is_const_ref || (m.field_readonly && !self.can_write_owner(owner)) || self.receiver_readonly
@@ -493,10 +496,11 @@ impl Walk<'_> {
             }),
             ExprKind::Field { target, name } => {
                 self.has_readonly_field_path(target)
-                    || self.ty(target).and_then(|ty| self.model.member(&ty, &name.name))
-                        .is_some_and(|member| member.field_readonly && !self.can_write_owner(
-                            &self.ty(target).expect("member type was resolved"),
-                        ))
+                    || self.ty(target).is_some_and(|ty| {
+                        !self.can_write_owner(&ty)
+                            && self.model.member(&ty, &name.name)
+                                .is_some_and(|member| member.field_readonly)
+                    })
             }
             ExprKind::Index { target, .. } | ExprKind::BitSlice { target, .. } => {
                 self.has_readonly_field_path(target)
@@ -1502,29 +1506,33 @@ pub fn diagnostics(files: &[SourceFile]) -> Vec<PrivacyError> {
 pub(crate) fn diagnostics_normalized(files: &[SourceFile]) -> Vec<PrivacyError> {
     let mut errors = Vec::new();
     let model = Model::build(files);
-    // Unapplied extensions are absent from the base member table. A private
-    // member introduced by an aspect still requires privacy checking.
-    let private_extension = || {
+    // Unapplied extensions are absent from the base member table.
+    fn restricted_members(extension: &ExtendDecl) -> bool {
+        let ExtendBody::Component(items) = &extension.body else {
+            return false;
+        };
+        items.iter().any(|member| match member {
+            ComponentItem::Field(field) => {
+                field.visibility == MemberVisibility::Private || field.is_readonly
+            }
+            ComponentItem::Hookable(method) => {
+                method.visibility == MemberVisibility::Private || method.is_readonly
+            }
+            _ => false,
+        })
+    }
+    let restricted_package_extension = || {
         model.packages.values().flatten().any(|(item, _)| {
-            let Item::Extend(ExtendDecl {
-                body: ExtendBody::Component(items),
-                ..
-            }) = item else {
-                return false;
-            };
-            items.iter().any(|member| match member {
-                ComponentItem::Field(field) => field.visibility == MemberVisibility::Private,
-                ComponentItem::Hookable(method) => {
-                    method.visibility == MemberVisibility::Private || method.is_readonly
-                }
-                _ => false,
-            })
+            matches!(item, Item::Extend(extension) if restricted_members(extension))
         })
     };
-    let readonly_extension = model.extensions.iter().any(|(extension, _)| {
-        matches!(&extension.body, ExtendBody::Component(items) if items.iter().any(|item| matches!(item, ComponentItem::Hookable(method) if method.is_readonly)))
-    });
-    if !model.has_private && !model.has_const_refs && !model.has_readonly_methods && !readonly_extension && !private_extension() && !model.has_readonly_fields {
+    if !model.has_private
+        && !model.has_const_refs
+        && !model.has_readonly_methods
+        && !model.has_readonly_fields
+        && !model.extensions.iter().any(|(extension, _)| restricted_members(extension))
+        && !restricted_package_extension()
+    {
         return errors;
     }
     let mut file_applies: HashMap<SourceId, Vec<ApplyDecl>> = HashMap::new();

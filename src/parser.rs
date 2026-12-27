@@ -213,6 +213,14 @@ impl Parser {
         self.peek3().map(|t| &t.kind)
     }
 
+    fn starts_readonly_field(&self) -> bool {
+        self.check_ident("readonly")
+            && self.peek2_kind().is_some_and(|kind| {
+                matches!(kind, TokenKind::Ident(_)) || soft_keyword_to_ident(kind).is_some()
+            })
+            && self.peek3_kind() == Some(&TokenKind::Colon)
+    }
+
     /// The token after `peek()`, skipping doc tokens.
     fn peek2(&self) -> Option<&Token> {
         let mut i = self.pos;
@@ -1077,10 +1085,7 @@ impl Parser {
             }
             Some(TokenKind::Apply) => Ok(ComponentItem::Apply(self.parse_apply()?)),
             Some(TokenKind::Watchdog) => Ok(ComponentItem::Watchdog(self.parse_watchdog()?)),
-            Some(TokenKind::Ident(word)) if word == "readonly"
-                && matches!(self.peek2_kind(), Some(TokenKind::Ident(_)))
-                && self.peek3_kind() == Some(&TokenKind::Colon) =>
-            {
+            _ if self.starts_readonly_field() => {
                 self.advance();
                 Ok(ComponentItem::Field(self.parse_component_field(doc, true)?))
             }
@@ -1996,7 +2001,7 @@ impl Parser {
                 }
                 ExtendBody::Component(items)
             }
-            _ if self.check_ident("private")
+            _ if self.check_ident("private") || self.starts_readonly_field()
                 || (self.check_ident("readonly")
                     && matches!(self.peek2_kind(), Some(TokenKind::Function))) =>
             {

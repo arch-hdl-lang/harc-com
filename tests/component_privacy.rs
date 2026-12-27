@@ -237,10 +237,67 @@ end impl Example
 }
 
 #[test]
+fn testbench_bound_body_cannot_drive_readonly_dut() {
+    let source = r#"
+testbench Bench
+    readonly dut : Top
+end testbench Bench
+impl Example for Bench
+    run
+        dut.en = 1
+    end run
+end impl Example
+"#;
+    let err = component_privacy::validate(&[parse("bench.harc", source)]).unwrap_err();
+    assert!(err.message.contains("readonly field"), "{err:?}");
+}
+
+#[test]
+fn scoped_extension_may_introduce_readonly_fields() {
+    let source = r#"
+agent Store
+    other : uint<8>
+end agent Store
+package Extra
+    extend Store
+        readonly count : uint<8> default 1
+        function update()
+            count = 2
+        end function update
+    end extend Store
+end package Extra
+env WithExtra
+    apply Extra
+    store : Store
+end env WithExtra
+test Example
+    let dut : Top
+    let env : WithExtra
+    run
+        env.store.update()
+        assert env.store.count == 2
+    end run
+end test Example
+"#;
+    let file = parse("scoped.harc", source);
+    let merged = harc::codegen::merge::merge_for_sim(vec![file], None).unwrap();
+    harc::ir::lower::lower_program(&merged).unwrap();
+
+    let bad = source.replace("env.store.update()", "env.store.count = 2");
+    let file = parse("scoped.harc", &bad);
+    let errors = harc::semantic::check(std::slice::from_ref(&file));
+    assert!(errors.iter().any(|e| e.message.contains("readonly field")), "{errors:?}");
+    let merged = harc::codegen::merge::merge_for_sim(vec![file], None).unwrap();
+    let error = harc::ir::lower::lower_program(&merged).unwrap_err();
+    assert!(error.to_string().contains("readonly field"), "{error}");
+}
+
+#[test]
 fn readonly_is_contextual_and_external_ref_rebinding_is_rejected() {
     let source = r#"
 agent Target
     readonly : uint<8> default 1
+    readonly state : uint<8> default 2
     value : uint<8> default 2
 end agent Target
 agent Holder
@@ -257,6 +314,7 @@ end test Example
     let files = [parse("contextual.harc", source)];
     let printed = harc::pretty::print(&files[0]);
     assert!(printed.contains("readonly : uint<8>"), "{printed}");
+    assert!(printed.contains("readonly state : uint<8>"), "{printed}");
     let err = component_privacy::validate(&files).unwrap_err();
     assert!(err.message.contains("readonly field"), "{err:?}");
 }
@@ -302,7 +360,12 @@ fn private_state_is_observable_through_public_api_on_both_backends() {
     }
     // v1 does not support component refs; the runtime case exercises
     // visibility with owned fields on both backends.
-    let runtime_types = TYPES.split("agent Host").next().unwrap();
+    let runtime_types = TYPES
+        .split("agent Host")
+        .next()
+        .unwrap()
+        .replace("    private value", "    readonly observed : uint<8> default 7\n    private value")
+        .replace("        value = v", "        value = v\n        observed = v");
     let source = format!(
         r#"
 domain SysDomain
@@ -318,7 +381,9 @@ test PrivacyTest
         dut.en = 0
         wait 1 cycle
         dut.rst = 0
+        assert vault.observed == 7 else fail("wrong readonly default")
         vault.set(42)
+        assert vault.observed == 42 else fail("readonly field did not reflect owner write")
         assert vault.read_value() == 42 else fail("wrong private state")
         log(info, "PRIVACY RUNTIME PASSED")
     end run
