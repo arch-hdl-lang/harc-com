@@ -299,7 +299,7 @@ join` statement (initiator-side `let x = fork bus.method(...)` +
 slice), a `fork` inside a transactor responder body (fork-forwarding),
 out-of-order TLM RESPONDER lanes,
 bus bind-site generics (signal *remaps* now lower — see the bus-bind-remap
-slice), transaction `when` subtype blocks,
+slice), guarded structs and guarded transactions embedded in other records,
 non-scalar / wider-than-64-bit transaction fields and method
 params, ... —
 is rejected at lowering time with `LowerError::Unsupported` naming the

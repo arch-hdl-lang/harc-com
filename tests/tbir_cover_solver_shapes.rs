@@ -159,6 +159,59 @@ fn cover_hook_param_narrowing_extension_is_rejected() {
     }
 }
 
+#[test]
+fn cover_hook_param_truncation_rejects_equal_and_wider_widths() {
+    for width in [8, 16, 129] {
+        let src = hook_cov_src(
+            "u: uint<8>",
+            "u",
+            &format!(
+                "    cp : cover u.trunc<{width}>()
+        bins
+            low = {{1}}
+        end bins"
+            ),
+            "        sink.accept(1)",
+        );
+        let merged = merged_src(&src);
+        let prog = lower::lower_program(&merged).expect("lowers before hook widths are bound");
+        let err = tbir::emit(&prog, &merged, &cpp_tb::EmitOpts::default())
+            .err()
+            .unwrap_or_else(|| panic!("trunc<{width}>() must strictly narrow its receiver"));
+        let err = err.to_string();
+        assert!(
+            err.contains(&format!(
+                "`.trunc<{width}>()` on a 8-bit value: width must be strictly less"
+            )),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn cover_hook_param_truncation_and_unsigned_cast_keep_their_distinct_rules() {
+    let src = hook_cov_src(
+        "u: uint<8>",
+        "u",
+        "    cp_trunc : cover u.trunc<4>()
+        bins
+            low = {1}
+        end bins
+    cp_cast : cover u as uint<16>
+        bins
+            wide = {0xA1}
+        end bins",
+        "        sink.accept(0xA1)",
+    );
+    let cpp = emit_cpp_src(&src);
+    assert!(
+        cpp.contains("& 0xFULL"),
+        "narrowing trunc must keep four low bits"
+    );
+    assert!(cpp.contains("& 0xFFFFULL"), "the unsigned cast may widen");
+    assert_cpp_typechecks("hook_trunc_and_unsigned_cast", &cpp);
+}
+
 /// `~` complements within the operand width: unsigned masks, signed
 /// sign-fills from the top bit.
 #[test]

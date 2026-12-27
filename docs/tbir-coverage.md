@@ -1175,3 +1175,31 @@ no schema v4 needed.
    `extern_fn_ref_test` (extern fn), `dma_engine_test` (scoreboard),
    `keep_constraints_test` (randomize seam), `mshr_cocotb_test`
    (transactor), probes (own group above).
+
+## Explicit bin endpoints
+
+Explicit bracketed bin ranges use `[lo ..< hi]` to exclude the upper endpoint
+and `[lo ..= hi]` to include it. Both include the lower endpoint: `[0 ..< 5]`
+and `[0 ..= 4]` match 0 through 4. Bare `[lo .. hi]` keeps its existing
+inclusive behavior and does not receive the numeric-loop bare-range warning.
+
+An omitted bound is unbounded: `[..< hi]` matches values below `hi`,
+`[..= hi]` includes `hi`, and `[lo ..<]` / `[lo ..=]` match values at least
+`lo`. `[..<]` and `[..=]` match every sampled value. Equal endpoints are empty
+for `..<` and a singleton for `..=`; reversed endpoints match nothing.
+These are predicates, not enumerated sequences, and never subtract from an
+endpoint. Ranges may appear in nested bin sets, for example
+`{[0 ..< 5], {[8 ..= 9], 12}}`. Parenthesize low-precedence bound expressions.
+
+Bounds retain the existing coverage scalar typing rules, including strict
+constant fit to a declared coverpoint type. Signed ranges compare signed
+values; unsigned ranges preserve the full unsigned domain. Constants fold
+at compilation. Runtime bounds are reevaluated at each sample event, using
+the existing left-to-right, short-circuit membership evaluation (an upper
+bound need not be evaluated when the lower comparison fails). They are not
+frozen on the first sample. Existing purity and supported-expression checks
+still apply.
+
+TB-IR supports explicit ranges on its supported scalar and wide coverpoints.
+The legacy v1 emitter supports scalar targets/bounds through 64 bits; wider
+explicit targets or bounds require `--codegen tbir`. Constraint sums also support explicit endpoints.

@@ -160,10 +160,9 @@ pub(super) struct TestHookRenderBindings<'a> {
     pub randomize_snippets: &'a [String],
     pub outofline_lifecycle: Option<&'a HashMap<FunctionId, LifecycleEmit>>,
     pub durable_capture: bool,
-    /// Scheduler and owning slot vector used by suspending statement-cycle
+    /// Scheduler used by suspending statement-cycle
     /// hooks. Other hook kinds remain synchronous.
     pub async_scheduler: &'a str,
-    pub async_slots: &'a str,
 }
 
 /// Per-local emitted C++ names. Lowering already deduplicated names
@@ -6151,7 +6150,7 @@ pub(super) fn emit_component_method(
     emit_component_fn_lambda(
         out,
         prog,
-        &comp.name,
+        &component_receiver_type(comp, m),
         "self",
         m.function,
         &lambda,
@@ -6632,7 +6631,7 @@ pub(super) fn emit_common_component_method_declaration(
     let ret_ty = callable_return_cty(prog, function)?;
     let params = callable_param_list(
         prog,
-        &comp.name,
+        &component_receiver_type(comp, method),
         "self",
         function,
         &names,
@@ -6644,6 +6643,17 @@ pub(super) fn emit_common_component_method_declaration(
     )?;
     writeln!(out, "{ret_ty} {}_{}({params});", comp.name, method.name).ok();
     Ok(())
+}
+
+fn component_receiver_type(
+    comp: &crate::ir::ComponentSchema,
+    method: &crate::ir::ComponentMethodSchema,
+) -> String {
+    if method.readonly {
+        format!("const {}", comp.name)
+    } else {
+        comp.name.clone()
+    }
 }
 
 pub(super) fn emit_common_component_method_function(
@@ -6662,7 +6672,7 @@ pub(super) fn emit_common_component_method_function(
     emit_component_fn_lambda(
         out,
         prog,
-        &comp.name,
+        &component_receiver_type(comp, method),
         "self",
         method.function,
         &format!("{}_{}", comp.name, method.name),
@@ -9129,18 +9139,16 @@ pub(super) fn emit_test_hook(
     writeln!(out, "{pad}}};").ok(); // lambda
     if async_cycle {
         let scheduler = render.async_scheduler;
-        let slots = render.async_slots;
         if render.durable_capture {
             writeln!(out, "{pad}{storage} = [&{body_name}, _harc_async_context = &ctx]() -> void {{").ok();
-            writeln!(out, "{pad1}auto& _harc_slot = *(_harc_async_context->actor_slots.emplace_back(std::make_unique<harc_rt::ThreadSlot>()));").ok();
-            writeln!(out, "{pad1}_harc_async_context->scheduler.slots.push_back(&_harc_slot);").ok();
+            writeln!(out, "{pad1}auto& _harc_slot = _harc_async_context->scheduler.new_callback();").ok();
         } else {
             writeln!(out, "{pad}{storage} = [&]() -> void {{").ok();
-            writeln!(out, "{pad1}auto& _harc_slot = *({slots}.emplace_back(std::make_unique<harc_rt::ThreadSlot>()));").ok();
-            writeln!(out, "{pad1}{scheduler}.slots.push_back(&_harc_slot);").ok();
+            writeln!(out, "{pad1}auto& _harc_slot = {scheduler}.new_callback();").ok();
         }
         writeln!(out, "{pad1}_harc_slot.thread = {body_name}(&_harc_slot);").ok();
-        writeln!(out, "{pad1}_harc_slot.thread.resume();").ok();
+        let scheduler = if render.durable_capture { "_harc_async_context->scheduler" } else { scheduler };
+        writeln!(out, "{pad1}{scheduler}.start_callback(_harc_slot);").ok();
         writeln!(out, "{pad}}};").ok();
     }
     Ok(())

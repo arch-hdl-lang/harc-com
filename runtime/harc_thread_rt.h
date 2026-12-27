@@ -32,6 +32,9 @@
 #pragma once
 
 #include <coroutine>
+#include <memory>
+#include <unordered_set>
+#include <algorithm>
 #include <functional>
 #include <cstdint>
 #include <cstdio>
@@ -1570,6 +1573,7 @@ enum class WaitKind : uint8_t { Ready, WaitUntil, WaitUntilTimeout, WaitCycles, 
 // the fields when a coroutine suspends.
 struct ThreadSlot {
     HarcThread thread;
+    bool callback_owned = false;
     WaitKind   kind = WaitKind::Ready;
     uint32_t   cycles_remaining = 0;
     std::function<bool()> pred;  // for WaitUntil + WaitUntilTimeout
@@ -1673,12 +1677,50 @@ struct WaitUntilTimeoutAwaiter {
 // the surrounding test class / main scope.
 struct ThreadScheduler {
     std::vector<ThreadSlot*> slots;
+    // Only callback instances are owned here; run/actor slots remain external.
+    std::vector<std::unique_ptr<ThreadSlot>> callback_slots;
+    std::vector<std::unordered_set<ThreadSlot*>*> active_passes;
+    size_t dispatch_depth = 0;
+
+    void reap_callbacks() {
+        if (dispatch_depth) return;
+        std::erase_if(slots, [](const auto* slot) {
+            return slot->callback_owned && slot->thread.done();
+        });
+        std::erase_if(callback_slots, [](const auto& slot) { return slot->thread.done(); });
+    }
+    struct DispatchGuard {
+        ThreadScheduler& scheduler;
+        explicit DispatchGuard(ThreadScheduler& s) : scheduler(s) { ++s.dispatch_depth; }
+        ~DispatchGuard() { if (--scheduler.dispatch_depth == 0) scheduler.reap_callbacks(); }
+    };
+    ThreadSlot& new_callback() {
+        auto& slot = *callback_slots.emplace_back(std::make_unique<ThreadSlot>());
+        slot.callback_owned = true;
+        slots.push_back(&slot);
+        return slot;
+    }
+    void start_callback(ThreadSlot& slot) {
+        DispatchGuard guard(*this);
+        // Launching runs up to the first wait. Every enclosing dispatch must
+        // respect that wait, including when a launch happens in a nested tick.
+        for (auto* pass : active_passes) pass->insert(&slot);
+        slot.thread.resume();
+        if (slot.thread.done()) slot.kind = WaitKind::Done;
+    }
+    struct PassGuard {
+        ThreadScheduler& scheduler;
+        explicit PassGuard(ThreadScheduler& s, std::unordered_set<ThreadSlot*>& resumed)
+            : scheduler(s) { scheduler.active_passes.push_back(&resumed); }
+        ~PassGuard() { scheduler.active_passes.pop_back(); }
+    };
 
     // Run all initially-Ready slots until they hit their first wait.
     // Called once after coroutines are constructed and before the
     // first posedge — so test setup statements (driving rst, default
     // signal values) run before the DUT samples anything.
     void bootstrap() try {
+        DispatchGuard dispatch(*this);
         // A capsule may construct actor coroutines while bootstrapping its
         // run coroutine. Indexing re-reads `slots.size()` and remains valid
         // if that setup appends actor slots; a range iterator would be
@@ -1710,10 +1752,14 @@ struct ThreadScheduler {
 
     void tick_except(ThreadSlot* excluded) try {
         cancellation_point();
-        std::vector<bool> resumed(slots.size(), false);
+        DispatchGuard dispatch(*this);
+        std::unordered_set<ThreadSlot*> resumed;
+        PassGuard pass(*this, resumed);
 
         // Pass 1: advance counters / preds based on prior-tick state.
-        for (auto* s : slots) {
+        const auto initial_size = slots.size();
+        for (size_t i = 0; i < initial_size; ++i) {
+            auto* s = slots[i];
             if (s == excluded) continue;
             if (s->kind == WaitKind::WaitCycles) {
                 if (s->cycles_remaining > 0) --s->cycles_remaining;
@@ -1752,8 +1798,8 @@ struct ThreadScheduler {
             changed = false;
             for (size_t i = 0; i < slots.size(); ++i) {
                 if (slots[i] == excluded) continue;
-                if (slots[i]->kind == WaitKind::Ready && !resumed[i]) {
-                    resumed[i] = true;
+                if (slots[i]->kind == WaitKind::Ready && !resumed.contains(slots[i])) {
+                    resumed.insert(slots[i]);
                     slots[i]->thread.resume();
                     if (slots[i]->thread.done()) slots[i]->kind = WaitKind::Done;
                     changed = true;
@@ -1761,13 +1807,13 @@ struct ThreadScheduler {
             }
             for (size_t i = 0; i < slots.size(); ++i) {
                 if (slots[i] == excluded) continue;
-                if (!resumed[i] && slots[i]->kind == WaitKind::WaitUntil) {
+                if (!resumed.contains(slots[i]) && slots[i]->kind == WaitKind::WaitUntil) {
                     if (slots[i]->pred && slots[i]->pred()) {
                         slots[i]->kind = WaitKind::Ready;
                         changed = true;
                     }
                 }
-                if (!resumed[i] && slots[i]->kind == WaitKind::WaitUntilTimeout) {
+                if (!resumed.contains(slots[i]) && slots[i]->kind == WaitKind::WaitUntilTimeout) {
                     // Same priority rule as Pass 1: pred-true wins
                     // over a coincident timeout.
                     if (slots[i]->pred && slots[i]->pred()) {
@@ -1793,6 +1839,7 @@ inline void harc_destroy_scheduler_threads(ThreadScheduler& scheduler) {
         slot->thread.destroy();
     }
     scheduler.slots.clear();
+    scheduler.callback_slots.clear();
 }
 
 // Convenience constructors. Pass the slot the caller is parked in so

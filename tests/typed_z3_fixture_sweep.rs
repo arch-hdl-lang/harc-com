@@ -8,7 +8,7 @@
 use std::fs;
 use std::path::Path;
 
-use harc::constraints::typed::CType;
+use harc::constraints::typed::{CType, Sign};
 use harc::constraints::typed_lower::LowerError;
 use harc::parser::parse_source;
 use harc::solver::problem_table::{
@@ -193,6 +193,89 @@ fn expected_lower_error_reason(
     errors: &[LowerError],
 ) -> Option<&'static str> {
     let file = path.file_name().and_then(|s| s.to_str())?;
+    if file == "sv_integer_constants_constraints_test.harc" {
+        let [LowerError::SignednessMismatch {
+            op: "==",
+            lhs_sign: Sign::Signed,
+            rhs_sign: Sign::Unsigned,
+            ..
+        }, LowerError::WidthMismatch {
+            op: "==",
+            lhs_width: 64,
+            rhs_width: 8,
+            ..
+        }, site_errors @ ..] = errors
+        else {
+            return None;
+        };
+        let expected_site = match source {
+            TypedSolverProblemSource::TransactionTemplate { transaction, .. } => {
+                transaction == "SizedSample" && site_errors.is_empty()
+            }
+            TypedSolverProblemSource::RandomizeSite {
+                transaction,
+                target,
+                ..
+            } => {
+                transaction == "SizedSample"
+                    && target == "r"
+                    && matches!(site_errors, [
+                        LowerError::BadShiftAmount { found: CType::BV { width: 8, sign: Sign::Signed }, .. },
+                        LowerError::WidthMismatch { op: "==", lhs_width: 64, rhs_width: 8, .. },
+                        LowerError::UnresolvedIdent { name, .. },
+                    ] if name == "ONES")
+            }
+        };
+        return expected_site.then_some(
+            "SV-mode fixture uses context-sized scalar constraints and constants; the SV simulation test exercises its live solver path",
+        );
+    }
+    if file == "sv_integer_constraint_captures_test.harc" {
+        let TypedSolverProblemSource::RandomizeSite {
+            transaction,
+            target,
+            blocking,
+            has_with_body: true,
+            ..
+        } = source
+        else {
+            return None;
+        };
+        if transaction != "CaptureResult" || target != "r" {
+            return None;
+        }
+        let expected = if *blocking {
+            matches!(errors, [LowerError::UnresolvedIdent { name, .. }] if name == "sampled")
+        } else {
+            matches!(errors, [
+                LowerError::UnresolvedIdent { name: inferred, .. },
+                LowerError::UnsupportedV1 { feature: "field method", .. },
+                LowerError::UnresolvedIdent { name: bias, .. },
+                LowerError::UnresolvedIdent { name: wide, .. },
+                LowerError::UnresolvedIdent { name: huge, .. },
+            ] if inferred == "inferred" && bias == "bias"
+                && wide == "_harc_sv_capture_values" && huge == "huge")
+        };
+        return expected.then_some(
+            "SV-mode fixture captures locals and record fields with the live solver; the legacy typed sweep cannot resolve these capture operands",
+        );
+    }
+    if file == "sv_integer_relation_constraints_test.harc" {
+        let expected_site = matches!(source, TypedSolverProblemSource::RandomizeSite {
+            transaction, target, blocking: false, has_with_body: true, ..
+        } if transaction == "RelationSample" && target == "sample");
+        let expected_errors = matches!(errors, [
+            LowerError::UnresolvedIdent { name: one, .. },
+            LowerError::UnresolvedIdent { name: amount, .. },
+            LowerError::UnresolvedIdent { name: neg, .. },
+            LowerError::FieldNotFound { path, .. },
+            LowerError::UnresolvedIdent { name: narrow, .. },
+        ] if one == "one" && amount == "inferred" && neg == "neg"
+            && path == "source.value" && narrow == "inferred");
+        return (expected_site && expected_errors).then_some(
+            "SV-mode fixture passes typed captures to relations; the live SV solver test exercises these arguments",
+        );
+    }
     if file == "axi_agent.harc" {
         match source {
             TypedSolverProblemSource::TransactionTemplate { transaction, .. }

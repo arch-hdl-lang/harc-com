@@ -32,6 +32,7 @@ fn capture_preview_uses_sv_types_and_reports_unresolved_dut_samples() {
     let ir = String::from_utf8(dump.stdout).unwrap();
     for expected in [
         "inferred:UInt(Some(32))",
+        "NEEDLE:UInt(Some(8))",
         "input.bias:SInt(Some(8))",
         "_harc_sv_capture_values:UInt(Some(128))",
         "Truncate:u16(Shl:u32(",

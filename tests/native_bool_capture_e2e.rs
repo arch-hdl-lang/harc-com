@@ -1,7 +1,7 @@
 //! Native regression coverage for captured Boolean randomize constraints.
 //!
-//! These cases intentionally run through the default TB-IR/native simulator
-//! and Verilator. A bare captured Boolean must become a Z3 predicate; a false
+//! These cases explicitly run through both TB-IR and deprecated v1 codegen
+//! with Verilator. A bare captured Boolean must become a Z3 predicate; a false
 //! capture must report UNSAT rather than reaching Z3's host-side sort assert.
 
 use std::path::{Path, PathBuf};
@@ -13,7 +13,7 @@ fn harc_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_harc"))
 }
 
-fn run_case(root: &Path, name: &str, body: &str) -> Output {
+fn run_case(root: &Path, codegen: &str, name: &str, body: &str) -> Output {
     let case = root.join(name);
     std::fs::create_dir_all(&case).expect("create case directory");
     let source = case.join(format!("{name}.harc"));
@@ -27,7 +27,7 @@ fn run_case(root: &Path, name: &str, body: &str) -> Output {
         .arg(&source)
         .args(["--top", "Top", "--outdir"])
         .arg(case.join("out"))
-        .args(["--jobs", "2"])
+        .args(["--jobs", "2", "--codegen", codegen, "--seed", "1"])
         .env("HARC_REQUIRE_VERILATOR", "1")
         .env("HARC_NO_LEARN", "1")
         .env("ARCH_NO_LEARN", "1")
@@ -72,10 +72,11 @@ end test CaptureBoolean
     )
 }
 
-#[test]
-fn native_captured_boolean_constraints_are_versioned_and_runtime_checked() {
-    let root =
-        std::env::temp_dir().join(format!("harc_native_bool_capture_{}", std::process::id()));
+fn check_captured_boolean_constraints(codegen: &str) {
+    let root = std::env::temp_dir().join(format!(
+        "harc_native_bool_capture_{codegen}_{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).expect("create native Boolean capture root");
 
@@ -110,7 +111,7 @@ fn native_captured_boolean_constraints_are_versioned_and_runtime_checked() {
         ),
     ];
     for (name, source) in positive_cases {
-        let output = run_case(&root, name, &source);
+        let output = run_case(&root, codegen, name, &source);
         let text = output_text(&output);
         assert!(output.status.success(), "{name} failed:\n{text}");
         assert!(
@@ -124,7 +125,7 @@ fn native_captured_boolean_constraints_are_versioned_and_runtime_checked() {
         "c.flag",
         "assert false else fail(\"unreachable after UNSAT\")",
     );
-    let output = run_case(&root, "false_bare_unsat", &false_case);
+    let output = run_case(&root, codegen, "false_bare_unsat", &false_case);
     let text = output_text(&output);
     assert!(
         !output.status.success(),
@@ -143,5 +144,76 @@ fn native_captured_boolean_constraints_are_versioned_and_runtime_checked() {
         "host abort leaked:\n{text}"
     );
 
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn tbir_captured_boolean_constraints_are_runtime_checked() {
+    check_captured_boolean_constraints("tbir");
+}
+
+#[test]
+fn v1_captured_boolean_constraints_are_runtime_checked() {
+    check_captured_boolean_constraints("v1");
+}
+
+#[test]
+fn tbir_captured_boolean_constraints_in_component_extensions_compile_and_run() {
+    let root = std::env::temp_dir().join(format!(
+        "harc_component_bool_capture_{}",
+        std::process::id()
+    ));
+    let declarations = r#"transaction Capture
+    flag : bool
+end transaction Capture
+transaction Request
+    value : uint<8>
+end transaction Request
+package Model
+    agent Checker
+        private value : uint<8> default 0
+        function read() -> uint<8>
+            return value
+        end function read
+    end agent Checker
+end package Model
+"#;
+    let extension = r#"extend Model.Checker
+    hookable generate()
+        let capture : Capture
+        capture.flag = true
+        let request : Request
+        blocking randomize(request) with
+            capture.flag
+            request.value == 3
+        end randomize
+        value = request.value
+    end generate
+end extend Model.Checker
+"#;
+    for (name, extension, apply) in [
+        ("direct", extension.to_owned(), ""),
+        (
+            "applied",
+            format!("package WithCapture\n{extension}end package WithCapture\n"),
+            "    apply WithCapture\n",
+        ),
+    ] {
+        let source = format!(
+            r#"{declarations}{extension}test CaptureBoolean
+{apply}    let dut : Top
+    let checker : Model.Checker
+    run
+        checker.generate()
+        assert checker.read() == 3 else fail("component value")
+    end run
+end test CaptureBoolean
+"#,
+        );
+        let output = run_case(&root, "tbir", name, &source);
+        let text = output_text(&output);
+        assert!(output.status.success(), "{name} failed:\n{text}");
+        assert!(text.contains("ALL TESTS PASSED"), "{name} failed:\n{text}");
+    }
     let _ = std::fs::remove_dir_all(root);
 }

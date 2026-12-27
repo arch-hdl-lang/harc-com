@@ -6,6 +6,7 @@ end transaction CapturedInput
 
 transaction CaptureResult
     expected : uint<8>
+    shadowed : uint<8>
     shifted : uint<16>
     logical : sint<8>
     wide : uint<128>
@@ -33,6 +34,7 @@ impl RuntimeCaptureTest for CaptureTb
             let bias : sint<8> = -128
             wait 1 cycle
             randomize(r) with
+                r.shadowed == NEEDLE
                 r.shifted == (inferred << 8).trunc<16>()
                 r.logical == (bias >> 1)
                 r.wide == _harc_sv_capture_values
@@ -43,6 +45,7 @@ impl RuntimeCaptureTest for CaptureTb
             end randomize
             assert r.observed == 2 else fail("signed narrow capture bit pattern")
             assert r.expected == 7 else fail("keep uses the file-scope constant")
+            assert r.shadowed == 99 else fail("with captures the shadowing local")
             assert r.logical == 64 else fail("captured signed logical shift and shadowing")
             assert r.wide == _harc_sv_capture_values else fail("capture lost high bits")
             if step == 1
