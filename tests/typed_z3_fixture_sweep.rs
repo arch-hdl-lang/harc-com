@@ -276,6 +276,46 @@ fn expected_lower_error_reason(
             "SV-mode fixture passes typed captures to relations; the live SV solver test exercises these arguments",
         );
     }
+    if file == "sv_integer_arithmetic_shift_test.harc" {
+        let [LowerError::SignednessMismatch {
+            op: "==",
+            lhs_sign: Sign::Signed,
+            rhs_sign: Sign::Unsigned,
+            ..
+        }, site_errors @ ..] = errors
+        else {
+            return None;
+        };
+        let expected = match source {
+            TypedSolverProblemSource::TransactionTemplate { transaction, .. } => {
+                transaction == "ArithmeticShiftSample" && site_errors.is_empty()
+            }
+            TypedSolverProblemSource::RandomizeSite {
+                transaction,
+                target,
+                blocking: false,
+                has_with_body: true,
+                ..
+            } => {
+                transaction == "ArithmeticShiftSample"
+                    && target == "r"
+                    && site_errors.len() == 4
+                    && site_errors.iter().all(|error| {
+                        matches!(
+                            error,
+                            LowerError::UnsupportedV1 {
+                                feature: "binary operator not supported in v1 constraints",
+                                ..
+                            }
+                        )
+                    })
+            }
+            _ => false,
+        };
+        return expected.then_some(
+            "SV-mode fixture uses arithmetic right shift and contextual signedness; the live SV solver test exercises these constraints",
+        );
+    }
     if file == "axi_agent.harc" {
         match source {
             TypedSolverProblemSource::TransactionTemplate { transaction, .. }

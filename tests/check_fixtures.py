@@ -26,6 +26,7 @@ REJECTIONS = {
     "axilite_event_test.harc": "E_NAME: unknown identifier `sb`",  # omitted scoreboard member
     "axilite_sb_test.harc": "E_NAME: unknown identifier `sb`",  # omitted scoreboard member
     # This fixture is exercised successfully by the opt-in SV simulation tests.
+    "sv_integer_arithmetic_shift_test.harc": "E_SCALAR: `>>>` requires --integer-semantics sv",
     "sv_integer_constants_constraints_test.harc": "E_SCALAR: value -16 does not fit uint<64>",
     "sv_integer_constraint_captures_test.harc": "E_SCALAR: wrong-direction .trunc<16>() on a 9-bit value",
     "sv_integer_control_test.harc": "E_SCALAR: narrowing a 9-bit value to 8 bits requires an explicit cast or width method",
