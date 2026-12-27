@@ -6320,6 +6320,16 @@ fn all_fixtures_emit_cleanly() {
             Err(_) => parsed.clone(),
         };
         let result = cpp_tb::emit(&to_emit);
+        // The opt-in SV runtime test exercises this fixture. Legacy v1 must
+        // reject the arithmetic shift instead of emitting a different shift.
+        if name == "sv_integer_arithmetic_shift_test.harc" {
+            match result {
+                Err(e) if e.0.contains("`>>>` requires --integer-semantics sv") => {}
+                Err(e) => failures.push(format!("[emit] {name}: unexpected rejection: {}", e.0)),
+                Ok(_) => failures.push(format!("[emit] {name}: v1 unexpectedly accepted >>>")),
+            }
+            continue;
+        }
         // These fixtures exercise explicit handles in TB-IR. The retiring
         // v1 backend must reject them rather than silently emit value copies.
         if matches!(
