@@ -625,6 +625,8 @@ pub enum MemberVisibility {
 #[derive(Debug, Clone)]
 pub struct ComponentField {
     pub visibility: MemberVisibility,
+    /// Publicly readable field whose mutation is reserved to its declaring component type.
+    pub is_readonly: bool,
     pub name: Ident,
     pub direction: Option<Direction>, // `in` / `out` for ports on driver/monitor
     pub ty: TypeExpr,
