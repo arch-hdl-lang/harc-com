@@ -29,7 +29,7 @@ pub(crate) fn as_expr(value: &ConstVal) -> Option<Expr> {
     Some(integer_source::bit_literal(bits, ty, width))
 }
 
-fn destination(ty: &TypeExpr) -> Option<IrType> {
+pub(crate) fn destination(ty: &TypeExpr) -> Option<IrType> {
     let TypeExpr::Builtin { name, args, .. } = ty else {
         return None;
     };

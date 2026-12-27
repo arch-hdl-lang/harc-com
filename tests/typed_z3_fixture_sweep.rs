@@ -260,6 +260,22 @@ fn expected_lower_error_reason(
             "SV-mode fixture captures locals and record fields with the live solver; the legacy typed sweep cannot resolve these capture operands",
         );
     }
+    if file == "sv_integer_relation_constraints_test.harc" {
+        let expected_site = matches!(source, TypedSolverProblemSource::RandomizeSite {
+            transaction, target, blocking: false, has_with_body: true, ..
+        } if transaction == "RelationSample" && target == "sample");
+        let expected_errors = matches!(errors, [
+            LowerError::UnresolvedIdent { name: one, .. },
+            LowerError::UnresolvedIdent { name: amount, .. },
+            LowerError::UnresolvedIdent { name: neg, .. },
+            LowerError::FieldNotFound { path, .. },
+            LowerError::UnresolvedIdent { name: narrow, .. },
+        ] if one == "one" && amount == "inferred" && neg == "neg"
+            && path == "source.value" && narrow == "inferred");
+        return (expected_site && expected_errors).then_some(
+            "SV-mode fixture passes typed captures to relations; the live SV solver test exercises these arguments",
+        );
+    }
     if file == "axi_agent.harc" {
         match source {
             TypedSolverProblemSource::TransactionTemplate { transaction, .. }

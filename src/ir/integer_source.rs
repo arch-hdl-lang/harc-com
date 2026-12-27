@@ -162,15 +162,26 @@ pub(crate) fn lower_with_names(
     leaf: &impl Fn(&Expr) -> Option<IrType>,
     named: &impl Fn(&AstExpr) -> Option<Expr>,
 ) -> Result<Expr, SizingError> {
+    lower_with_bindings(expr, local, port, leaf, &|expr| Ok(named(expr)))
+}
+
+/// Like the named-leaf adapter, with a fallible hook for scoped call expansion.
+pub(crate) fn lower_with_bindings(
+    expr: &AstExpr,
+    local: &impl Fn(&str) -> Option<LocalId>,
+    port: &impl Fn(&str) -> Option<PortRef>,
+    leaf: &impl Fn(&Expr) -> Option<IrType>,
+    binding: &dyn Fn(&AstExpr) -> Result<Option<Expr>, SizingError>,
+) -> Result<Expr, SizingError> {
     if let ExprKind::Ident(name) = expr.kind.as_ref() {
         if let Some(id) = local(&name.name) {
             return Ok(Expr::Local(id));
         }
     }
-    if let Some(value) = named(expr) {
+    if let Some(value) = binding(expr)? {
         return Ok(value);
     }
-    let lower_child = |e| lower_with_names(e, local, port, leaf, named);
+    let lower_child = |e| lower_with_bindings(e, local, port, leaf, binding);
     let child = |e| lower_child(e).map(Box::new);
     let conversion = |inner: Expr, kind, width| -> Result<Expr, SizingError> {
         let source = crate::ir::integer_semantics::resolve(&inner, leaf, None)?;
