@@ -114,6 +114,61 @@ end test Inspect
 }
 
 #[test]
+fn readonly_transactor_and_testbench_methods_lower_and_emit() {
+    let source = r#"
+transactor Reader
+    value : uint<8> default 4
+    readonly function read() -> uint<8>
+        return value
+    end function read
+end transactor Reader
+agent Observer
+    reader : const ref Reader
+end agent Observer
+testbench Bench
+    dut : Top
+    sample : uint<8> default 9
+    readonly function read_inner() -> uint<8>
+        return sample
+    end function read_inner
+    readonly function read_sample() -> uint<8>
+        return _tb.read_inner()
+    end function read_sample
+end testbench Bench
+test RefRead
+    let dut : Top
+    let reader : Reader
+    let observer : Observer
+    run
+        observer.reader = ref reader
+        assert observer.reader.read() == 4
+    end run
+end test RefRead
+impl Example for Bench
+    run
+        assert read_sample() == 9
+    end run
+end impl Example
+"#;
+    let file = merged(source);
+    let program = lower::lower_program(&file).expect("lower readonly receivers");
+    verify::verify_program(&program).expect("verify readonly receivers");
+    let cpp = tbir::emit(&program, &file, &cpp_tb::EmitOpts::default())
+        .expect("emit readonly receivers");
+    assert!(cpp.contains("const Reader& self"), "{cpp}");
+    assert!(cpp.contains("Bench_read_sample = [&](const Bench& _tb)"), "{cpp}");
+
+    let mutable_sibling = source.replace(
+        "readonly function read_inner",
+        "function read_inner",
+    );
+    let parsed = parse_source(&mutable_sibling).expect("parse mutable sibling");
+    let error = merge::merge_for_sim(vec![parsed], None)
+        .expect_err("explicit testbench receiver cannot call a mutable sibling");
+    assert!(error.contains("readonly receiver"), "{error}");
+}
+
+#[test]
 fn const_ref_allows_read_only_handler_triggers() {
     let source = include_str!("fixtures/const_ref_test.harc")
         .replace("    count : uint<32>", "    count : uint<32>\n    flag : bool")

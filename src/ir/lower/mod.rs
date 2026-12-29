@@ -4310,6 +4310,7 @@ fn lower_program_impl(
                         module_param_types,
                         ret_ty,
                         hookable: method.is_hookable,
+                        readonly: method.is_readonly,
                     });
                 }
             }

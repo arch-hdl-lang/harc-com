@@ -609,6 +609,7 @@ pub(crate) fn lower_transactor(
             ret_ty,
             has_ret: f.ret.is_some(),
             hookable: h.is_hookable,
+            readonly: h.is_readonly,
             active_only,
             cov_hook_subs: Vec::new(),
         });
@@ -1692,6 +1693,7 @@ fn lower_bound_initiator_transactor(
             ret_ty,
             has_ret: f.ret.is_some(),
             hookable: h.is_hookable,
+            readonly: h.is_readonly,
             active_only,
             cov_hook_subs: Vec::new(),
         });

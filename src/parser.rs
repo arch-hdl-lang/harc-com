@@ -1073,13 +1073,6 @@ impl Parser {
             Some(TokenKind::Ident(word)) if word == "readonly"
                 && matches!(self.peek2_kind(), Some(TokenKind::Function)) =>
             {
-                if matches!(component_kind, ComponentKind::Transactor | ComponentKind::Testbench) {
-                    return Err(CompileError::unsupported_syntax(
-                        "`readonly function` receiver contracts are not supported in transactors or testbenches",
-                        "use `readonly function` in an agent, env, scoreboard, or sequencer",
-                        self.peek_span(),
-                    ));
-                }
                 self.advance();
                 Ok(ComponentItem::Hookable(self.parse_component_function(true)?))
             }
