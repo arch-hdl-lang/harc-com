@@ -48,6 +48,10 @@ transactor AxilHelper bound to BusAxiLite
             read_count = read_count +% 1
             return r.data
         end read
+
+        readonly function cached_read() -> uint<32>
+            return last_read
+        end function cached_read
     end when
 end transactor AxilHelper
 
@@ -98,6 +102,8 @@ impl TransactorBoundInitiatorStateTest for TransactorBoundInitiatorStateTb
         // bumped `read_count` — observable at test scope.
         assert helper.last_read == 3735879680
             else fail("last_read=${helper.last_read}, expected 0xDEAD1000")
+        assert helper.cached_read() == 3735879680
+            else fail("readonly cached_read returned ${helper.cached_read()}")
         assert helper.read_count == 1
             else fail("read_count=${helper.read_count}, expected 1")
 

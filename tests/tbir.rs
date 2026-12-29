@@ -30327,6 +30327,9 @@ fn regblock_access_corpus_lowers_with_initiator_bfm() {
         .find(|x| x.name == "AxilHelper")
         .expect("AxilHelper transactor lowered");
     assert_eq!(helper.bound_bus.as_deref(), Some("BusAxiLite"));
+    assert!(helper
+        .method("cached_read")
+        .is_some_and(|method| method.readonly && method.active_only));
     assert!(helper.method("write").is_some() && helper.method("read").is_some());
 }
 
@@ -30362,6 +30365,15 @@ fn bound_initiator_transactor_with_state_lowers() {
         names,
         vec!["last_read", "read_count"],
         "state fields on schema"
+    );
+    let merged = merged_with_stdlib_bus(
+        &fixture("transactor_bound_initiator_state_test.harc"),
+        "BusAxiLite.arch",
+    );
+    let cpp = tbir::emit(&prog, &merged, &cpp_tb::EmitOpts::default()).expect("emits");
+    assert!(
+        cpp.contains("AxilHelper_cached_read = [&](const struct _AxilHelper_state& self_state)"),
+        "{cpp}"
     );
 
     // The stateful bound-initiator instance is recorded for per-instance

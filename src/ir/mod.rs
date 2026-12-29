@@ -689,6 +689,8 @@ pub struct TransactorMethodSchema {
     /// a hookable method may be targeted by `on ... pre/post` handlers or
     /// hook-triggered covergroups.
     pub hookable: bool,
+    /// Receiver-readonly source contract (`readonly function`).
+    pub readonly: bool,
     /// True when this method is declared inside the transactor's `when
     /// active` block (as opposed to the always-on body). A method that is
     /// active-only is NOT callable on a `passive` instance — the call site
@@ -1979,6 +1981,8 @@ pub struct TestbenchMethodSchema {
     pub module_param_types: Vec<Option<String>>,
     pub ret_ty: Option<IrType>,
     pub hookable: bool,
+    /// Receiver-readonly source contract (`readonly function`).
+    pub readonly: bool,
 }
 
 /// One testbench-scoped `on <N> cycles ... end on` periodic handler

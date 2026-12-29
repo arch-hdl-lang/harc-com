@@ -1199,20 +1199,6 @@ impl Walk<'_> {
                     let prior_readonly = self.receiver_readonly;
                     self.receiver_readonly = m.is_readonly;
                     if m.is_readonly {
-                        let unsupported_receiver = self
-                            .receiver()
-                            .and_then(|name| self.model.components.get(name))
-                            .is_some_and(|(item, _)| {
-                                matches!(item, Item::Transactor(_))
-                                    || matches!(item, Item::Env(c) if c.kind == ComponentKind::Testbench)
-                            });
-                        if unsupported_receiver {
-                            self.errors.push(PrivacyError {
-                                source: self.source,
-                                span: m.name.span,
-                                message: "`readonly function` receiver contracts are not supported in transactors or testbenches".to_owned(),
-                            });
-                        }
                         for param in &m.params {
                             if named(param.ty.as_ref()).is_some_and(|ty| self.has_mutable_capability(&ty)) {
                                 self.const_error(param.name.span, "accept a mutable-capability parameter");

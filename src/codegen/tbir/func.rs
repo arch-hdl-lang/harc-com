@@ -5801,7 +5801,8 @@ pub(super) fn declare_method_slot(
     // leading param, so one shared body serves any number of instances.
     if uses_state_receiver(schema) {
         param_tys.push(format!(
-            "{}&",
+            "{}{}&",
+            if m.readonly { "const " } else { "" },
             super::runtime::unbound_state_struct_ref(prog, transactor)
         ));
     }
@@ -5898,7 +5899,8 @@ pub(super) fn emit_method(
     let mut param_list: Vec<String> = Vec::new();
     if has_state {
         param_list.push(format!(
-            "{}& self_state",
+            "{}{}& self_state",
+            if m.readonly { "const " } else { "" },
             super::runtime::unbound_state_struct_ref(prog, transactor)
         ));
     }
@@ -6552,6 +6554,11 @@ pub(super) fn emit_common_transactor_method_declaration(
     let receiver_type = uses_state_receiver(schema)
         .then(|| super::runtime::unbound_state_struct_ref(prog, transactor))
         .unwrap_or_default();
+    let receiver_type = if method.readonly && !receiver_type.is_empty() {
+        format!("const {receiver_type}")
+    } else {
+        receiver_type
+    };
     let receiver_name = (!receiver_type.is_empty())
         .then_some("self_state")
         .unwrap_or("");
@@ -6588,6 +6595,11 @@ pub(super) fn emit_common_transactor_method_function(
     let receiver_type = uses_state_receiver(schema)
         .then(|| super::runtime::unbound_state_struct_ref(prog, transactor))
         .unwrap_or_default();
+    let receiver_type = if method.readonly && !receiver_type.is_empty() {
+        format!("const {receiver_type}")
+    } else {
+        receiver_type
+    };
     let receiver_name = (!receiver_type.is_empty())
         .then_some("self_state")
         .unwrap_or("");
