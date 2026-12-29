@@ -57,7 +57,7 @@ fn sim(dir: &Path, name: &str, src: &str) -> Output {
         .args(["sim", "--sv"])
         .arg(repo_root().join("tests/dut/top_counter.sv"))
         .arg(&source)
-        .args(["--top", "Top", "--jobs", "2", "--outdir"])
+        .args(["--top", "Top", "--codegen", "tbir", "--jobs", "2", "--outdir"])
         .arg(dir.join(format!("out_{name}")))
         .env("HARC_NO_LEARN", "1")
         .output()
@@ -192,6 +192,14 @@ test Values
         let umax : uint<64> = 0xFFFFFFFFFFFFFFFF
         let neg16 : sint<16> = 0 - 1
         log(info, "PRINT umax=${umax} top=${top} hex=${umax:x} neg16=${neg16} neg16x=${neg16:x} neg16pad=${neg16:08x} neg16o=${neg16:o}")
+        // #1018: a sint<65> sum has 66 bits, including its carry.
+        let hi : sint<65> = 0xffffffffffffffff
+        let one65 : sint<65> = 1
+        let stored_sum = hi + one65
+        let direct_sext : sint<129> = (hi + one65).sext<129>()
+        let stored_sext : sint<129> = stored_sum.sext<129>()
+        assert direct_sext == 0x10000000000000000 else fail("direct sext lost the signed sum's carry")
+        assert stored_sext == 0x10000000000000000 else fail("stored sext lost the signed sum's carry")
         log(info, "VALUES_OK")
     end run
 end test Values

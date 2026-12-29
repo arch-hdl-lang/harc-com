@@ -613,9 +613,20 @@ pub struct WatchdogDecl {
     pub span: Span,
 }
 
+/// Source level access to a component member. Unmodified members are public.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MemberVisibility {
+    #[default]
+    Public,
+    Private,
+}
+
 /// A field of a component — `name : Type` or `name : direction event<T>` etc.
 #[derive(Debug, Clone)]
 pub struct ComponentField {
+    pub visibility: MemberVisibility,
+    /// Publicly readable field whose mutation is reserved to its declaring component type.
+    pub is_readonly: bool,
     pub name: Ident,
     pub direction: Option<Direction>, // `in` / `out` for ports on driver/monitor
     pub ty: TypeExpr,
@@ -659,6 +670,7 @@ pub struct ConnectEdge {
 
 #[derive(Debug, Clone)]
 pub struct HookableMethod {
+    pub visibility: MemberVisibility,
     pub name: Ident,
     pub params: Vec<Param>,
     /// Optional `-> Type` clause. `None` for void methods.
@@ -675,6 +687,9 @@ pub struct HookableMethod {
     /// `[&]`-capturing lambda named `<Type>_<method>` resolved by
     /// `resolve_component_method_call` at any call site.
     pub is_hookable: bool,
+    /// Explicit receiver-readonly contract (`readonly function`). Hookable
+    /// methods are not readonly until hook dispatch has a sound const contract.
+    pub is_readonly: bool,
 }
 
 // ── Transactor (§8.1) ──────────────────────────────────────────────────────
@@ -1254,6 +1269,8 @@ pub enum ExprKind {
     },
     /// `[a..b]` range expression — used in `[range(a,b)]`, `bins`, etc.
     RangeLit {
+        /// Explicit upper endpoint for coverage bins and constraint sums. None denotes legacy `..`.
+        end: Option<RangeEnd>,
         lo: Option<Expr>,
         hi: Option<Expr>,
     },
@@ -1645,8 +1662,16 @@ pub struct Probe {
     pub span: Span,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RangeEnd {
+    Exclusive,
+    Inclusive,
+}
+
 #[derive(Debug, Clone)]
 pub struct ForStmt {
+    /// Explicit endpoint semantics; None retains legacy inclusive behavior.
+    pub range_end: Option<RangeEnd>,
     pub var: Ident,
     pub iter: Expr,
     pub body: Block,
@@ -2119,7 +2144,7 @@ pub(crate) fn expr_node_count(e: &Expr) -> u32 {
             ExprKind::Membership { expr, set } => n(expr).saturating_add(n(set)),
             ExprKind::Cast { expr, .. } => n(expr),
             ExprKind::SetLit(items) => items.iter().fold(0, |a, x| a.saturating_add(n(x))),
-            ExprKind::RangeLit { lo, hi } => lo
+            ExprKind::RangeLit { lo, hi, .. } => lo
                 .as_ref()
                 .map_or(0, n)
                 .saturating_add(hi.as_ref().map_or(0, n)),

@@ -120,7 +120,7 @@ impl Emitter {
                     self.validate_field_attr_static_expr(ty, field, attr, e);
                 }
             }
-            ExprKind::RangeLit { lo, hi } => {
+            ExprKind::RangeLit { lo, hi, .. } => {
                 for e in lo.iter().chain(hi.iter()) {
                     self.validate_field_attr_static_expr(ty, field, attr, e);
                 }
@@ -315,7 +315,7 @@ impl Emitter {
                     );
                 }
             }
-            ExprKind::RangeLit { lo, hi } => {
+            ExprKind::RangeLit { lo, hi, .. } => {
                 for e in lo.iter().chain(hi.iter()) {
                     self.validate_randomize_constraint_dependencies(
                         ty,

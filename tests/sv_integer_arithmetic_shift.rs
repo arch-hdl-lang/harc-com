@@ -81,6 +81,14 @@ fn sv_arithmetic_shift_inspection_and_legacy_gate() {
             && constant_error.contains("`>>>` requires --integer-semantics sv"),
         "{constant_error}"
     );
+    std::fs::write(&path, "relation Shift(x) = (x >>> 1) == 0\n").unwrap();
+    let legacy_relation = harc().arg("check").arg(&path).output().unwrap();
+    let relation_error = String::from_utf8_lossy(&legacy_relation.stderr);
+    assert!(
+        !legacy_relation.status.success()
+            && relation_error.contains("`>>>` requires --integer-semantics sv"),
+        "{relation_error}"
+    );
     std::fs::remove_file(path).unwrap();
     assert!(!legacy.status.success());
     let error = String::from_utf8_lossy(&legacy.stderr);
