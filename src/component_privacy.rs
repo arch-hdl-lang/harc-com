@@ -384,11 +384,23 @@ impl Walk<'_> {
                 if i.name == "self" {
                     return self.receiver().map(str::to_owned);
                 }
-                // Bound tests may explicitly spell the receiver introduced by
-                // testbench lowering. It resolves the type, not access rights;
-                // a real local of the same name already won above.
+                // Bound tests and testbench methods may explicitly spell the
+                // receiver introduced by testbench lowering. A real local of
+                // the same name already won above.
                 if i.name == "_tb" {
-                    return self.implicit.clone();
+                    return self
+                        .implicit
+                        .as_ref()
+                        .or_else(|| {
+                            self.owner.as_ref().filter(|owner| {
+                                matches!(
+                                    self.model.components.get(*owner),
+                                    Some((Item::Env(component), _))
+                                        if component.kind == ComponentKind::Testbench
+                                )
+                            })
+                        })
+                        .cloned();
                 }
                 if let Some((_, m)) = self.ident_member(&i.name) {
                     return if m.method { None } else { m.ty.clone() };

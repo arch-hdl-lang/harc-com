@@ -128,8 +128,11 @@ end agent Observer
 testbench Bench
     dut : Top
     sample : uint<8> default 9
-    readonly function read_sample() -> uint<8>
+    readonly function read_inner() -> uint<8>
         return sample
+    end function read_inner
+    readonly function read_sample() -> uint<8>
+        return _tb.read_inner()
     end function read_sample
 end testbench Bench
 test RefRead
@@ -154,6 +157,15 @@ end impl Example
         .expect("emit readonly receivers");
     assert!(cpp.contains("const Reader& self"), "{cpp}");
     assert!(cpp.contains("Bench_read_sample = [&](const Bench& _tb)"), "{cpp}");
+
+    let mutable_sibling = source.replace(
+        "readonly function read_inner",
+        "function read_inner",
+    );
+    let parsed = parse_source(&mutable_sibling).expect("parse mutable sibling");
+    let error = merge::merge_for_sim(vec![parsed], None)
+        .expect_err("explicit testbench receiver cannot call a mutable sibling");
+    assert!(error.contains("readonly receiver"), "{error}");
 }
 
 #[test]
