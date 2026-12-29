@@ -6152,7 +6152,7 @@ pub(super) fn emit_component_method(
     emit_component_fn_lambda(
         out,
         prog,
-        &component_receiver_type(comp, m),
+        &qualified_receiver_type(&comp.name, m.readonly),
         "self",
         m.function,
         &lambda,
@@ -6435,7 +6435,7 @@ pub(super) fn emit_testbench_method(
     emit_component_fn_lambda(
         out,
         prog,
-        &schema.name,
+        &qualified_receiver_type(&schema.name, method.readonly),
         "_tb",
         function.id,
         &format!("{}_{}", schema.name, method.name),
@@ -6484,7 +6484,7 @@ pub(super) fn emit_common_testbench_method_declaration(
     let ret_ty = callable_return_cty(prog, function)?;
     let params = callable_param_list(
         prog,
-        &schema.name,
+        &qualified_receiver_type(&schema.name, method.readonly),
         "_tb",
         function,
         &names,
@@ -6515,7 +6515,7 @@ pub(super) fn emit_common_testbench_method_function(
     emit_component_fn_lambda(
         out,
         prog,
-        &schema.name,
+        &qualified_receiver_type(&schema.name, method.readonly),
         "_tb",
         function.id,
         &format!("{}_{}", schema.name, method.name),
@@ -6643,7 +6643,7 @@ pub(super) fn emit_common_component_method_declaration(
     let ret_ty = callable_return_cty(prog, function)?;
     let params = callable_param_list(
         prog,
-        &component_receiver_type(comp, method),
+        &qualified_receiver_type(&comp.name, method.readonly),
         "self",
         function,
         &names,
@@ -6657,14 +6657,11 @@ pub(super) fn emit_common_component_method_declaration(
     Ok(())
 }
 
-fn component_receiver_type(
-    comp: &crate::ir::ComponentSchema,
-    method: &crate::ir::ComponentMethodSchema,
-) -> String {
-    if method.readonly {
-        format!("const {}", comp.name)
+fn qualified_receiver_type(name: &str, readonly: bool) -> std::borrow::Cow<'_, str> {
+    if readonly {
+        format!("const {name}").into()
     } else {
-        comp.name.clone()
+        name.into()
     }
 }
 
@@ -6684,7 +6681,7 @@ pub(super) fn emit_common_component_method_function(
     emit_component_fn_lambda(
         out,
         prog,
-        &component_receiver_type(comp, method),
+        &qualified_receiver_type(&comp.name, method.readonly),
         "self",
         method.function,
         &format!("{}_{}", comp.name, method.name),

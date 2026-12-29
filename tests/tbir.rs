@@ -30327,9 +30327,6 @@ fn regblock_access_corpus_lowers_with_initiator_bfm() {
         .find(|x| x.name == "AxilHelper")
         .expect("AxilHelper transactor lowered");
     assert_eq!(helper.bound_bus.as_deref(), Some("BusAxiLite"));
-    assert!(helper
-        .method("cached_read")
-        .is_some_and(|method| method.readonly && method.active_only));
     assert!(helper.method("write").is_some() && helper.method("read").is_some());
 }
 
@@ -30356,6 +30353,9 @@ fn bound_initiator_transactor_with_state_lowers() {
         .find(|x| x.name == "AxilHelper")
         .expect("AxilHelper transactor lowered");
     assert_eq!(helper.bound_bus.as_deref(), Some("BusAxiLite"));
+    assert!(helper
+        .method("cached_read")
+        .is_some_and(|method| method.readonly && method.active_only));
     let names: Vec<&str> = helper
         .state_fields
         .iter()

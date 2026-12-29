@@ -153,7 +153,7 @@ end impl Example
     let cpp = tbir::emit(&program, &file, &cpp_tb::EmitOpts::default())
         .expect("emit readonly receivers");
     assert!(cpp.contains("const Reader& self"), "{cpp}");
-    assert!(cpp.contains("Bench_read_sample"), "{cpp}");
+    assert!(cpp.contains("Bench_read_sample = [&](const Bench& _tb)"), "{cpp}");
 }
 
 #[test]
