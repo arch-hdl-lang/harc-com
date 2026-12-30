@@ -596,11 +596,68 @@ end extend Target
     assert!(pretty.contains("readonly function read"), "{pretty}");
     parse("pretty.harc", &pretty);
 
-    let unsupported = "transactor Target\n    value : uint<8>\nend transactor Target";
-    let files = [parse("transactor.harc", unsupported), files[1].clone()];
-    let err = component_privacy::validate(&files).unwrap_err();
-    assert!(
-        err.message.contains("not supported in transactors or testbenches"),
-        "{err:?}"
-    );
+    let transactor = r#"transactor Target
+    value : uint<8>
+    readonly function read() -> uint<8>
+        return value
+    end function read
+end transactor Target"#;
+    component_privacy::validate(&[parse("transactor.harc", transactor), files[1].clone()])
+        .expect("readonly receiver methods are supported on transactors");
+}
+
+#[test]
+fn readonly_receiver_contract_applies_to_transactors_and_testbenches() {
+    for (kind, declaration) in [
+        (
+            "transactor",
+            "transactor Driver\n    dut : Top\n    readonly function read()\n        dut.en = 1\n    end function read\nend transactor Driver",
+        ),
+        (
+            "testbench",
+            "testbench Bench\n    dut : Top\n    readonly function read()\n        dut.en = 1\n    end function read\nend testbench Bench",
+        ),
+    ] {
+        let err = component_privacy::validate(&[parse(kind, declaration)]).unwrap_err();
+        assert!(err.message.contains("readonly receiver"), "{kind}: {err:?}");
+    }
+
+    for declaration in [
+        r#"transactor Driver
+    readonly function bad(other : Leaf)
+    end function bad
+end transactor Driver"#,
+        r#"testbench Bench
+    readonly function bad(other : Leaf)
+    end function bad
+end testbench Bench"#,
+    ] {
+        let err = component_privacy::validate(&[parse("mutable-param", declaration)]).unwrap_err();
+        assert!(err.message.contains("mutable-capability parameter"), "{err:?}");
+    }
+
+    let transactor = r#"
+transactor Leaf
+    value : uint<8> default 3
+    readonly function read() -> uint<8>
+        return value
+    end function read
+    function mutate()
+        value = value + 1
+    end function mutate
+end transactor Leaf
+agent Reader
+    view : const ref Leaf
+end agent Reader
+test Example
+    let reader : Reader
+    run
+        assert reader.view.read() == 3
+        reader.view.mutate()
+    end run
+end test Example
+"#;
+    let err = component_privacy::validate(&[parse("transactor-call", transactor)])
+        .expect_err("unannotated calls through a const transactor view must fail");
+    assert!(err.message.contains("call a method"), "{err:?}");
 }
