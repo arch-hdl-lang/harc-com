@@ -1,0 +1,224 @@
+{
+  "revision": "2b00811cb95852f4463685c02595a7b5e0df15ce",
+  "trace": {
+    "uint64_unique_randomize_test": {
+      "7": {
+        "exact_match": true,
+        "randomize_events": 79,
+        "coverage_match": true,
+        "coverage_records": 85
+      },
+      "19": {
+        "exact_match": true,
+        "randomize_events": 79,
+        "coverage_match": true,
+        "coverage_records": 85
+      },
+      "73": {
+        "exact_match": true,
+        "randomize_events": 79,
+        "coverage_match": true,
+        "coverage_records": 85
+      }
+    }
+  },
+  "rounds": 45,
+  "wall_clock": {
+    "plain_process_ns": 85441875,
+    "profile_process_ns": 86627500,
+    "simulation_ns": 73339334
+  },
+  "paired_overhead_pct": 1.2267827014616373,
+  "sites": {
+    "TinyUniqueStim": {
+      "draws": 18,
+      "solver_ns": 8131166,
+      "helper_ns": 1163583,
+      "sat": {
+        "count": 17,
+        "total": 1139585,
+        "push": 11500,
+        "assert": 158083,
+        "check": 746998,
+        "pop": 56124,
+        "retain": 148250,
+        "process_pct": 1.304626132645683,
+        "simulation_pct": 1.571767212681142
+      },
+      "unsat": {
+        "count": 1,
+        "total": 9833,
+        "push": 417,
+        "assert": 6584,
+        "check": 1541,
+        "pop": 1167,
+        "retain": 0,
+        "process_pct": 0.012114842474414434,
+        "simulation_pct": 0.013590216933666344
+      },
+      "unknown": {
+        "count": 0,
+        "total": 0,
+        "push": 0,
+        "assert": 0,
+        "check": 0,
+        "pop": 0,
+        "retain": 0,
+        "process_pct": 0.0,
+        "simulation_pct": 0.0
+      }
+    },
+    "RecycleUniqueStim": {
+      "draws": 4,
+      "solver_ns": 831416,
+      "helper_ns": 155792,
+      "sat": {
+        "count": 3,
+        "total": 142041,
+        "push": 1251,
+        "assert": 25042,
+        "check": 86834,
+        "pop": 5250,
+        "retain": 23417,
+        "process_pct": 0.16999183039795787,
+        "simulation_pct": 0.20378162226832564
+      },
+      "unsat": {
+        "count": 1,
+        "total": 12125,
+        "push": 375,
+        "assert": 7875,
+        "check": 2958,
+        "pop": 1042,
+        "retain": 0,
+        "process_pct": 0.01445462884710752,
+        "simulation_pct": 0.017309070637891215
+      },
+      "unknown": {
+        "count": 0,
+        "total": 0,
+        "push": 0,
+        "assert": 0,
+        "check": 0,
+        "pop": 0,
+        "retain": 0,
+        "process_pct": 0.0,
+        "simulation_pct": 0.0
+      }
+    },
+    "MultiRecycleUniqueStim": {
+      "draws": 20,
+      "solver_ns": 12727210,
+      "helper_ns": 1763707,
+      "sat": {
+        "count": 15,
+        "total": 1035750,
+        "push": 10039,
+        "assert": 102207,
+        "check": 727084,
+        "pop": 55789,
+        "retain": 129456,
+        "process_pct": 1.167521325342028,
+        "simulation_pct": 1.36969776069486
+      },
+      "unsat": {
+        "count": 25,
+        "total": 699959,
+        "push": 265415,
+        "assert": 152250,
+        "check": 232874,
+        "pop": 41916,
+        "retain": 0,
+        "process_pct": 0.7887416148547971,
+        "simulation_pct": 0.9115688273947493
+      },
+      "unknown": {
+        "count": 0,
+        "total": 0,
+        "push": 0,
+        "assert": 0,
+        "check": 0,
+        "pop": 0,
+        "retain": 0,
+        "process_pct": 0.0,
+        "simulation_pct": 0.0
+      }
+    },
+    "Uint64UniqueStim": {
+      "draws": 33,
+      "solver_ns": 34617418,
+      "helper_ns": 9390289,
+      "sat": {
+        "count": 66,
+        "total": 9355494,
+        "push": 1789710,
+        "assert": 758377,
+        "check": 5722543,
+        "pop": 354541,
+        "retain": 706416,
+        "process_pct": 11.129923966082526,
+        "simulation_pct": 12.705619045898088
+      },
+      "unsat": {
+        "count": 0,
+        "total": 0,
+        "push": 0,
+        "assert": 0,
+        "check": 0,
+        "pop": 0,
+        "retain": 0,
+        "process_pct": 0.0,
+        "simulation_pct": 0.0
+      },
+      "unknown": {
+        "count": 0,
+        "total": 0,
+        "push": 0,
+        "assert": 0,
+        "check": 0,
+        "pop": 0,
+        "retain": 0,
+        "process_pct": 0.0,
+        "simulation_pct": 0.0
+      }
+    }
+  },
+  "warm_total": {
+    "draws": 75,
+    "solver_ns": 56293166,
+    "helper_ns": 12492750,
+    "sat": {
+      "count": 101,
+      "total": 11801125,
+      "push": 1813952,
+      "assert": 1045328,
+      "check": 7354959,
+      "pop": 464665,
+      "retain": 1016501,
+      "process_pct": 14.19251092846053,
+      "simulation_pct": 16.125533142558787
+    },
+    "unsat": {
+      "count": 27,
+      "total": 720210,
+      "push": 266582,
+      "assert": 167874,
+      "check": 237124,
+      "pop": 45291,
+      "retain": 0,
+      "process_pct": 0.8157188934301153,
+      "simulation_pct": 0.9442191858259579
+    },
+    "unknown": {
+      "count": 0,
+      "total": 0,
+      "push": 0,
+      "assert": 0,
+      "check": 0,
+      "pop": 0,
+      "retain": 0,
+      "process_pct": 0.0,
+      "simulation_pct": 0.0
+    }
+  }
+}

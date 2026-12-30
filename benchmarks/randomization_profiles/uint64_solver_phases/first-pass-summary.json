@@ -1,0 +1,227 @@
+{
+  "wall_plain_ns": {
+    "median": 81497916,
+    "min": 58767833,
+    "max": 161588292
+  },
+  "wall_instrumented_ns": {
+    "median": 77965416,
+    "min": 55382209,
+    "max": 152475708
+  },
+  "simulation_ns": {
+    "median": 67021625,
+    "min": 49049917,
+    "max": 128392042
+  },
+  "instrumentation_overhead_pct": {
+    "median": -2.7657352175928684,
+    "min": -21.706967779566266,
+    "max": 30.436082636570916
+  },
+  "site": {
+    "draws": {
+      "median": 33,
+      "min": 33,
+      "max": 33
+    },
+    "solver_ns": {
+      "median": 31961248,
+      "min": 21495000,
+      "max": 52642794
+    },
+    "helper_ns": {
+      "median": 8573956,
+      "min": 5926959,
+      "max": 21390252
+    },
+    "exclusions": {
+      "median": 561,
+      "min": 561,
+      "max": 561
+    },
+    "preference_retries": {
+      "median": 0,
+      "min": 0,
+      "max": 0
+    },
+    "history_retries": {
+      "median": 0,
+      "min": 0,
+      "max": 0
+    }
+  },
+  "outside_preference_ns": {
+    "median": 23262592,
+    "min": 15568041,
+    "max": 38216583
+  },
+  "unattributed_ns": {
+    "median": 12388287,
+    "min": 8586751,
+    "max": 24988002
+  },
+  "phases": {
+    "history_scope": {
+      "count": {
+        "median": 33,
+        "min": 33,
+        "max": 33
+      },
+      "ns": {
+        "median": 1381167,
+        "min": 942294,
+        "max": 6329417
+      }
+    },
+    "history_assertions": {
+      "count": {
+        "median": 33,
+        "min": 33,
+        "max": 33
+      },
+      "ns": {
+        "median": 2923709,
+        "min": 2162876,
+        "max": 5877584
+      }
+    },
+    "final_first": {
+      "count": {
+        "median": 33,
+        "min": 33,
+        "max": 33
+      },
+      "ns": {
+        "median": 1889291,
+        "min": 1382082,
+        "max": 4946288
+      }
+    },
+    "final_repeat": {
+      "count": {
+        "median": 33,
+        "min": 33,
+        "max": 33
+      },
+      "ns": {
+        "median": 196588,
+        "min": 138540,
+        "max": 1750378
+      }
+    },
+    "preference_recovery": {
+      "count": {
+        "median": 0,
+        "min": 0,
+        "max": 0
+      },
+      "ns": {
+        "median": 0,
+        "min": 0,
+        "max": 0
+      }
+    },
+    "history_recovery": {
+      "count": {
+        "median": 0,
+        "min": 0,
+        "max": 0
+      },
+      "ns": {
+        "median": 0,
+        "min": 0,
+        "max": 0
+      }
+    },
+    "model_get": {
+      "count": {
+        "median": 33,
+        "min": 33,
+        "max": 33
+      },
+      "ns": {
+        "median": 3360666,
+        "min": 1971083,
+        "max": 8278794
+      }
+    },
+    "model_eval": {
+      "count": {
+        "median": 66,
+        "min": 66,
+        "max": 66
+      },
+      "ns": {
+        "median": 301504,
+        "min": 192376,
+        "max": 2057580
+      }
+    },
+    "model_extract": {
+      "count": {
+        "median": 66,
+        "min": 66,
+        "max": 66
+      },
+      "ns": {
+        "median": 253499,
+        "min": 182080,
+        "max": 797714
+      }
+    }
+  },
+  "groups": {
+    "history": {
+      "ns": {
+        "median": 4352621,
+        "min": 3105170,
+        "max": 9359459
+      },
+      "outside_pct": {
+        "median": 19.087600292694198,
+        "min": 15.597446382730393,
+        "max": 29.94783272349494
+      },
+      "simulation_pct": {
+        "median": 6.604681380123179,
+        "min": 4.93057527373006,
+        "max": 9.292777947594933
+      }
+    },
+    "final_and_recovery": {
+      "ns": {
+        "median": 2080878,
+        "min": 1520622,
+        "max": 5154288
+      },
+      "outside_pct": {
+        "median": 9.424866532819108,
+        "min": 5.134870378128783,
+        "max": 19.4781971452998
+      },
+      "simulation_pct": {
+        "median": 3.211644088131938,
+        "min": 1.7987516702943318,
+        "max": 6.89347029842645
+      }
+    },
+    "model": {
+      "ns": {
+        "median": 3974994,
+        "min": 2355498,
+        "max": 8737675
+      },
+      "outside_pct": {
+        "median": 16.64629764166706,
+        "min": 10.528699020527293,
+        "max": 30.479737045475655
+      },
+      "simulation_pct": {
+        "median": 5.925467641864465,
+        "min": 3.250006725494716,
+        "max": 10.717408778497026
+      }
+    }
+  }
+}
