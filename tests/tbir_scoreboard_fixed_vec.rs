@@ -35,17 +35,91 @@ impl Check for Tb
 end impl Check
 "#;
 
+// Edge shapes: a length-1 vector, elements wider than 64 bits, state that
+// must survive a simulated cycle, and state written in `run` that `check`
+// must still see.
+const EDGE_SOURCE: &str = r#"
+domain SysDomain
+  freq_mhz: 100
+end domain SysDomain
+
+scoreboard SingleLane
+    regs : Vec<uint<32>, 1>
+    tag : uint<16> default 0
+end scoreboard SingleLane
+
+scoreboard WideLanes
+    regs : Vec<uint<128>, 4>
+    tag : uint<32> default 0
+end scoreboard WideLanes
+
+testbench Tb
+    dut : Top
+    one : SingleLane
+    w : WideLanes
+    x : WideLanes
+end testbench Tb
+
+impl Check for Tb
+    clock clk = SysDomain
+
+    run
+        one.regs[0] = 0xdeadbeef
+        one.tag = 7
+        let bit : uint<128> = 1
+        for i in 0 ..= 3
+            w.regs[i] = ((bit << 100) + i).resize<128>()
+            x.regs[i] = ((bit << 64) + (i + 1)).resize<128>()
+        end for
+        w.tag = 9
+        wait 1 cycle
+        assert one.regs[0] == 0xdeadbeef else fail("len-1 lane")
+        assert one.tag == 7 else fail("len-1 scalar")
+        for i in 0 ..= 3
+            assert w.regs[i] == ((bit << 100) + i).resize<128>() else fail("w wide lane")
+            assert x.regs[i] == ((bit << 64) + (i + 1)).resize<128>() else fail("x wide lane")
+        end for
+        // Pin lanes to constants too, so a fault shared by the shift/add
+        // that both stored and compared the values above cannot cancel out.
+        assert w.regs[0] == 0x10000000000000000000000000 else fail("w lane 0 constant")
+        assert x.regs[3] == 0x10000000000000004 else fail("x lane 3 constant")
+        assert w.tag == 9 else fail("w scalar")
+        assert x.tag == 0 else fail("wide instance isolation")
+    end run
+
+    check
+        assert one.regs[0] == 0xdeadbeef else fail("len-1 lane after run")
+        let chk_bit : uint<128> = 1
+        assert w.regs[3] == ((chk_bit << 100) + 3).resize<128>() else fail("w lane after run")
+        assert x.regs[0] == ((chk_bit << 64) + 1).resize<128>() else fail("x lane after run")
+        assert w.tag == 9 else fail("w scalar after run")
+        assert x.tag == 0 else fail("x scalar after run")
+    end check
+end impl Check
+"#;
+
 #[test]
 fn data_only_scoreboard_fixed_vectors_lower_as_instance_state() {
-    let parsed = parse_source(SOURCE).unwrap();
-    let program =
-        harc::ir::lower::lower_program(&parsed).expect("fixed-vector scoreboard must lower");
-    harc::ir::verify::verify_program(&program).unwrap();
-    tbir::emit(&program, &parsed, &cpp_tb::EmitOpts::default()).unwrap();
+    for source in [SOURCE, EDGE_SOURCE] {
+        let parsed = parse_source(source).unwrap();
+        let program =
+            harc::ir::lower::lower_program(&parsed).expect("fixed-vector scoreboard must lower");
+        harc::ir::verify::verify_program(&program).unwrap();
+        tbir::emit(&program, &parsed, &cpp_tb::EmitOpts::default()).unwrap();
+    }
 }
 
 #[test]
 fn scoreboard_vectors_execute_in_both_tbir_layouts() {
+    simulate_in_both_layouts("basic", SOURCE);
+}
+
+#[test]
+fn scoreboard_vector_edge_shapes_execute_in_both_tbir_layouts() {
+    simulate_in_both_layouts("edge", EDGE_SOURCE);
+}
+
+fn simulate_in_both_layouts(name: &str, text: &str) {
     use std::process::Command;
     let present = Command::new("verilator")
         .arg("--version")
@@ -59,10 +133,10 @@ fn scoreboard_vectors_execute_in_both_tbir_layouts() {
         eprintln!("skipping: Verilator absent");
         return;
     }
-    let dir = std::env::temp_dir().join(format!("harc-sb-vec-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("harc-sb-vec-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let source = dir.join("scoreboard.harc");
-    std::fs::write(&source, SOURCE).unwrap();
+    std::fs::write(&source, text).unwrap();
     for layout in ["self-contained", "common"] {
         let result = Command::new(env!("CARGO_BIN_EXE_harc"))
             .env("HARC_NO_LEARN", "1")
@@ -89,7 +163,7 @@ fn scoreboard_vectors_execute_in_both_tbir_layouts() {
         );
         assert!(
             result.status.success() && log.contains("ALL TESTS PASSED"),
-            "{layout}: {log}"
+            "{name} {layout}: {log}"
         );
     }
     std::fs::remove_dir_all(dir).unwrap();
