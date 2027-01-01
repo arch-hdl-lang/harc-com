@@ -43,8 +43,8 @@ use crate::ir::scalar::{
     contextual_value_bits, scalar_value_evidence, signed_value_bits, ScalarValueEvidence,
 };
 use crate::ir::{
-    CallTarget, Expr, FunctionId, FunctionKind, IrType, RecordId, Stmt, TbFunction, Terminator,
-    TypedParam,
+    BinOp, CallTarget, Expr, FunctionId, FunctionKind, IrType, RecordId, Stmt, TbFunction,
+    Terminator, TypedParam,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -61,38 +61,66 @@ pub(crate) struct HelperRegistry<'a> {
 }
 
 impl<'a> HelperRegistry<'a> {
+    /// Registry for source constant evaluation. The evaluator checks scalar
+    /// signatures, single-return bodies, supported expressions, and call cycles;
+    /// this path deliberately imposes no backend lowering restrictions.
+    pub(crate) fn for_source_constants(functions: impl Iterator<Item = &'a FunctionDecl>) -> Self {
+        Self {
+            by_name: functions
+                .map(|decl| {
+                    let pure = matches!(decl.body.stmts.as_slice(), [stmt]
+                        if matches!(stmt.kind, StmtKind::Return(Some(_))));
+                    (decl.name.name.clone(), HelperEntry { decl, pure, function: None })
+                })
+                .collect(),
+        }
+    }
+
     /// Collect every file-level `function`, categorize pure vs impure,
     /// and reject recursion (direct or mutual).
     pub(crate) fn build(
         file: &'a SourceFile,
         diagnostics: &LowerDiagnosticRecorder,
     ) -> Result<Self, LowerError> {
+        Self::build_for_sources(std::slice::from_ref(file), diagnostics)
+    }
+
+    pub(crate) fn build_for_sources(
+        files: &'a [SourceFile],
+        diagnostics: &LowerDiagnosticRecorder,
+    ) -> Result<Self, LowerError> {
         let mut decls: Vec<&'a FunctionDecl> = Vec::new();
-        for (item_index, it) in file.items.iter().enumerate() {
-            if let Item::Function(f) = it {
-                if let Some((param, span)) = f.params.iter().find_map(|param| {
-                    nested_string_type_span(param.ty.as_ref()).map(|span| (param, span))
-                }) {
-                    diagnostics.record(file.item_source(item_index), span);
-                    return Err(not_implemented(
-                        &format!(
-                            "function `{}` parameter `{}` whose type contains `String`",
-                            f.name.name, param.name.name
-                        ),
-                        "String containers and aggregates are not supported; v1 erases a nested String leaf to `uint64_t` for queue, event, and fixed-vector callable parameters",
-                        V1Status::SilentlyMisLowers,
-                    ));
+        for (f, source) in files.iter().flat_map(|file| {
+            file.items.iter().enumerate().filter_map(|(index, item)| {
+                if let Item::Function(f) = item {
+                    Some((f, file.item_source(index)))
+                } else {
+                    None
                 }
-                if let Some(span) = nested_string_type_span(f.return_ty.as_ref()) {
-                    diagnostics.record(file.item_source(item_index), span);
-                    return Err(not_implemented(
-                        &format!("function `{}` return type containing `String`", f.name.name),
-                        "String containers and aggregates are not supported; v1 erases a nested String leaf to `uint64_t` for queue, event, and fixed-vector callable returns",
-                        V1Status::SilentlyMisLowers,
-                    ));
-                }
-                decls.push(f);
+            })
+        }) {
+            if let Some((param, span)) = f.params.iter().find_map(|param| {
+                nested_string_type_span(param.ty.as_ref()).map(|span| (param, span))
+            }) {
+                diagnostics.record(source, span);
+                return Err(not_implemented(
+                    &format!(
+                        "function `{}` parameter `{}` whose type contains `String`",
+                        f.name.name, param.name.name
+                    ),
+                    "String containers and aggregates are not supported; v1 erases a nested String leaf to `uint64_t` for queue, event, and fixed-vector callable parameters",
+                    V1Status::SilentlyMisLowers,
+                ));
             }
+            if let Some(span) = nested_string_type_span(f.return_ty.as_ref()) {
+                diagnostics.record(source, span);
+                return Err(not_implemented(
+                    &format!("function `{}` return type containing `String`", f.name.name),
+                    "String containers and aggregates are not supported; v1 erases a nested String leaf to `uint64_t` for queue, event, and fixed-vector callable returns",
+                    V1Status::SilentlyMisLowers,
+                ));
+            }
+            decls.push(f);
         }
         let names: HashSet<&str> = decls.iter().map(|d| d.name.name.as_str()).collect();
 
@@ -141,7 +169,7 @@ impl<'a> HelperRegistry<'a> {
         check_acyclic(&decls, &scans, &impure)?;
 
         let mut by_name = HashMap::new();
-        for d in decls {
+        for &d in &decls {
             let pure = !impure.contains(d.name.name.as_str());
             by_name.insert(
                 d.name.name.clone(),
@@ -153,13 +181,8 @@ impl<'a> HelperRegistry<'a> {
             );
         }
         let mut next_function = 0u32;
-        for item in &file.items {
-            let Item::Function(decl) = item else {
-                continue;
-            };
-            let Some(entry) = by_name.get_mut(&decl.name.name) else {
-                continue;
-            };
+        for decl in decls {
+            let entry = by_name.get_mut(&decl.name.name).expect("registered helper");
             if entry.pure && std::ptr::eq(entry.decl, decl) {
                 entry.function = Some(FunctionId(next_function));
                 next_function += 1;
@@ -434,7 +457,27 @@ impl FuncBuilder<'_> {
                     });
                     let lowered = self.lower_expr(value);
                     self.inline_frames.pop();
-                    return lowered;
+                    let lowered = lowered?;
+                    let return_ty = inlined_helper_signature_type(
+                        name,
+                        "return type",
+                        decl.return_ty.as_ref(),
+                        &self.ctx.record_ids,
+                    )?;
+                    if matches!(return_ty, IrType::Bool) {
+                        // Preserve the expression-only fast path so DUT reads
+                        // remain live, while applying the declared bool
+                        // conversion at the expression's evaluation site.
+                        return Ok(Expr::Binary(
+                            BinOp::Ne,
+                            Box::new(lowered),
+                            Box::new(Expr::Literal {
+                                value: 0,
+                                ty: IrType::Unknown,
+                            }),
+                        ));
+                    }
+                    return Ok(lowered);
                 }
         }
         if self.in_fmt_args {
@@ -669,6 +712,11 @@ impl FuncBuilder<'_> {
             IrType::SInt(Some(width)) => (*width, true),
             _ => return Ok(None),
         };
+        // An untyped literal value is judged only by strict fit.
+        if super::exprs::expr_is_untyped_literal(value) {
+            self.check_literal_store_fits(value, expected, what)?;
+            return Ok(Some(expected.clone()));
+        }
         let ScalarValueEvidence::Integer {
             width,
             signed,
@@ -716,6 +764,8 @@ impl FuncBuilder<'_> {
                 )));
             }
         }
+        self.check_literal_store_fits(value, expected, what)?;
+        self.check_arch_result_width(value, dest_width, what)?;
         Ok(Some(expected.clone()))
     }
 
@@ -738,10 +788,32 @@ impl FuncBuilder<'_> {
             .collect();
         let mut lowered = Vec::with_capacity(exprs.len());
         for (index, expr) in exprs.iter().enumerate() {
-            let mut value = if ports_allowed {
-                self.lower_expr(expr)?
+            // A component-typed parameter takes a whole component value. A
+            // component local lowers as an ordinary value below, but a
+            // test-scope component (`x`) or a sub-component path (`h0.c`,
+            // `h.c` inside a method) is not an expression value anywhere
+            // else, so it resolves here through the same resolver a
+            // `let v : T = <path>` copy uses. (It was reported as an
+            // unresolved name / a non-DUT field access.)
+            let component_arg = if matches!(expected[index], IrType::Component(_)) {
+                match self.component_copy_source(expr)? {
+                    Some((
+                        base @ (crate::ir::ComponentBase::Path(_)
+                        | crate::ir::ComponentBase::SelfField
+                        | crate::ir::ComponentBase::LocalPath { .. }),
+                        _,
+                    )) => {
+                        Some(Expr::ComponentValue { base })
+                    }
+                    _ => None,
+                }
             } else {
-                self.lower_expr_no_ports(expr)?
+                None
+            };
+            let mut value = match component_arg {
+                Some(value) => value,
+                None if ports_allowed => self.lower_expr(expr)?,
+                None => self.lower_expr_no_ports(expr)?,
             };
             let hint = match self.check_callable_argument(&value, &expected[index], &slots[index]) {
                 Ok(hint) => hint,
@@ -980,7 +1052,15 @@ impl FuncBuilder<'_> {
             let (dest, cont) = (frame.ret_dest, frame.ret_cont);
             if let Some(e) = value {
                 let expected = self.local_type(dest).clone();
-                if let Some(port) = self.as_port_ref(e)? {
+                if matches!(expected, IrType::Bool) {
+                    // Materialize a numeric port in its own carrier before
+                    // converting it; a Bool return slot cannot receive a
+                    // typed integer directly in verified IR.
+                    let ir = self.lower_expr_no_ports(e)?;
+                    self.check_slot_ir(&ir, &expected, "helper return")?;
+                    let ir = self.coerce_bool_return(ir, &expected);
+                    self.push(Stmt::Assign(dest, ir));
+                } else if let Some(port) = self.as_port_ref(e)? {
                     if matches!(
                         expected,
                         IrType::Record(_)
@@ -1022,7 +1102,10 @@ impl FuncBuilder<'_> {
                             )));
                         }
                     }
-                    if let Err(error) = self.check_slot_ir(&ir, &expected, "helper return") {
+                    if let Err(error) = self
+                        .check_slot_ir(&ir, &expected, "helper return")
+                        .and_then(|()| self.check_scalar_return(&ir, &expected))
+                    {
                         self.record_error_span(e.span);
                         return Err(error);
                     }
@@ -1069,16 +1152,66 @@ impl FuncBuilder<'_> {
                         ));
                     }
                 }
-                if let Err(error) = self.check_slot_ir(&ir, &expected, "helper return") {
+                if let Err(error) = self
+                    .check_slot_ir(&ir, &expected, "helper return")
+                    .and_then(|()| self.check_scalar_return(&ir, &expected))
+                {
                     self.record_error_span(e.span);
                     return Err(error);
                 }
+                let ir = self.coerce_bool_return(ir, &expected);
                 self.push(Stmt::Assign(ret, ir));
             }
             self.terminate(Terminator::Return);
             return Ok(true);
         }
         Ok(false)
+    }
+
+    /// A returned arithmetic result carries its ARCH-style result width
+    /// (owner decision D2): `return a + b` from a `-> uint<4>` helper on
+    /// `uint<4>` operands is a 5-bit value and is the ordinary narrowing
+    /// error. (An untyped `let total = a + b` now infers `uint<5>`, so
+    /// `return total` reached the verifier as an internal error before
+    /// this check named it.)
+    fn check_scalar_return(&self, value: &Expr, expected: &IrType) -> Result<(), LowerError> {
+        let (IrType::UInt(Some(dw)) | IrType::SInt(Some(dw))) = expected else {
+            return Ok(());
+        };
+        if super::exprs::expr_is_untyped_literal(value) {
+            return self.check_literal_store_fits(value, expected, "the return value");
+        }
+        if let Some(IrType::UInt(Some(aw)) | IrType::SInt(Some(aw))) = self.expr_type(value) {
+            if aw > *dw && !matches!(value, Expr::Binary(..) | Expr::Unary(..)) {
+                return Err(LowerError::Invalid(format!(
+                    "assignment of a {aw}-bit value to the return value, declared {dw} bits, \
+                     narrows. Widths must not shrink implicitly — use `.trunc<{dw}>()` to \
+                     narrow explicitly, or widen the declared return type."
+                )));
+            }
+        }
+        self.check_literal_store_fits(value, expected, "the return value")?;
+        self.check_arch_result_width(value, *dw, "the return value")
+    }
+
+    fn coerce_bool_return(&self, value: Expr, expected: &IrType) -> Expr {
+        if matches!(expected, IrType::Bool)
+            && matches!(
+                self.expr_type(&value),
+                Some(IrType::UInt(_) | IrType::SInt(_) | IrType::Unknown) | None
+            )
+        {
+            Expr::Binary(
+                BinOp::Ne,
+                Box::new(value),
+                Box::new(Expr::Literal {
+                    value: 0,
+                    ty: IrType::Unknown,
+                }),
+            )
+        } else {
+            value
+        }
     }
 
     fn push_return_default(&mut self, dest: crate::ir::LocalId, ty: &IrType) {
@@ -1616,6 +1749,7 @@ fn scan_expr(e: &AstExpr, s: &mut Scan) {
         ExprKind::RangeLit {
             lo: Some(lo),
             hi: Some(hi),
+            ..
         } => {
             scan_expr(lo, s);
             scan_expr(hi, s);

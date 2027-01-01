@@ -196,7 +196,7 @@ pub(crate) fn lower_covergroup(
 /// (`validate_cover_hook_trigger`); the receiver path is resolved later
 /// by the `covergroup_hooks` pass. Returns the field-access path
 /// leading to the method (e.g. `["drv"]` for `drv.send(t)`).
-fn lower_hook_call(group: &str, call: &AstExpr) -> Result<(Vec<String>, String), LowerError> {
+pub(crate) fn lower_hook_call(group: &str, call: &AstExpr) -> Result<(Vec<String>, String), LowerError> {
     let ExprKind::Call { callee, .. } = &*call.kind else {
         // PARSER-GUARDED, so unreachable: `validate_cover_hook_trigger`
         // refuses a non-call trigger first, with "covergroup hook
@@ -283,7 +283,7 @@ fn lower_hook_call(group: &str, call: &AstExpr) -> Result<(Vec<String>, String),
 /// args are bare identifiers, so this is a straightforward extraction;
 /// any non-ident is a parser/lowering invariant break, surfaced as a
 /// clear unsupported error rather than silently dropped.
-fn hook_call_arg_names(group: &str, call: &AstExpr) -> Result<Vec<String>, LowerError> {
+pub(crate) fn hook_call_arg_names(group: &str, call: &AstExpr) -> Result<Vec<String>, LowerError> {
     let ExprKind::Call { args, .. } = &*call.kind else {
         // PARSER-GUARDED, same as the sibling in `lower_hook_call`.
         return Err(LowerError::Invalid(format!(
@@ -448,7 +448,7 @@ fn cover_wrap_operand_width(expr: &AstExpr) -> Option<u32> {
 /// phrase through the nested `cover_const_u32` /
 /// `cover_infer_expr_width` / `cover_width_arg` helpers, which build
 /// their own "point `{point}`" messages.
-fn lower_point_target(
+pub(crate) fn lower_point_target(
     group: &str,
     point: &str,
     target: &AstExpr,
@@ -827,21 +827,21 @@ fn lower_point_target(
                     }
                 );
                 return Ok(Expr::WidthCast {
-                    // Like the general expression path, `as sint<W>` is
-                    // a signedness relabel rather than a value-changing
-                    // sign extension. `Sext` carries the signed marker;
-                    // `src_width = W` prevents the emitter from filling.
+                    // Like the general expression path, `as uint<W>` is
+                    // the low `W` bits of the operand (`Trunc`) and `as
+                    // sint<W>` additionally sign-extends from bit `W - 1`
+                    // (`Sext` from a `W`-bit source), in every direction.
+                    // A cast never lowers to `Resize`, so a `Resize` with no
+                    // source width still always means the `.resize<N>()`
+                    // METHOD (`late_signed_resize_source` in
+                    // `codegen/tbir/covergroup.rs`).
                     kind: if signed {
                         WidthCastKind::Sext
                     } else {
-                        WidthCastKind::Resize
+                        WidthCastKind::Trunc
                     },
                     width,
-                    src_width: if signed {
-                        Some(width)
-                    } else {
-                        cover_infer_expr_width(group, point, expr, consts, hook_params)?
-                    },
+                    src_width: if signed { Some(width) } else { None },
                     inner: Box::new(inner),
                 });
             }
@@ -1023,12 +1023,32 @@ fn lower_point_target(
                             consts,
                         )?;
                         let kind = match name.name.as_str() {
+                            "trunc" if src_width.is_none() => WidthCastKind::TruncMethod,
                             "trunc" => WidthCastKind::Trunc,
                             "zext" => WidthCastKind::Zext,
                             "sext" => WidthCastKind::Sext,
                             "resize" => WidthCastKind::Resize,
                             _ => unreachable!(),
                         };
+                        // `.resize<N>()` keeps a signed receiver's
+                        // signedness, as in procedural code
+                        // (`lower_width_method`): Sext when widening or at
+                        // equal width; when narrowing, truncate and then
+                        // reinterpret the low `N` bits as a `sint<N>`
+                        // value (sign-filled into the 64-bit carrier below
+                        // 64 bits). Only the METHOD does this — `as uint<N>`
+                        // / `as bits<N>` lower to an unsigned `Resize` (or
+                        // `Trunc`, source unknown) elsewhere and stay
+                        // unsigned. A receiver whose type only the emitter
+                        // knows (a hook parameter, its record field, a DUT
+                        // port) has no source width here; it stays a
+                        // `Resize { src_width: None }` and the emitter
+                        // applies this same shape once the type is bound.
+                        if let (WidthCastKind::Resize, Some(sw)) = (kind, src_width) {
+                            if cover_lowered_signed(&inner) {
+                                return Ok(signed_resize(inner, width, sw));
+                            }
+                        }
                         // (The direction check lives in
                         // `cover_width_arg` now, so it runs for every
                         // width rather than only the ones that get past
@@ -1045,6 +1065,89 @@ fn lower_point_target(
             }
             _ => return Err(unsupported_target(cur)),
         }
+    }
+}
+
+/// Whether a lowered coverpoint operand is a signed value, judged from the
+/// IR alone. The emitter's `cover_expr_signed` also consults hook-param
+/// and DUT-access types; an operand that only those make signed — a `sint`
+/// hook param or record field — has no statically known width here either,
+/// so its `.resize<N>()` is left as `Resize { src_width: None }` and the
+/// emitter (`late_signed_resize_source`) gives it the signed shape below.
+fn cover_lowered_signed(e: &Expr) -> bool {
+    use crate::ir::BinOp;
+    match e {
+        Expr::Literal { ty, .. } => matches!(ty, IrType::SInt(_)),
+        Expr::Port(port) => matches!(port.value_type, Some(IrType::SInt(_))),
+        Expr::Unary(UnOp::Not, _) => false,
+        Expr::Unary(_, inner) => cover_lowered_signed(inner),
+        Expr::Binary(op, lhs, rhs) => match op {
+            BinOp::Eq
+            | BinOp::Ne
+            | BinOp::Lt
+            | BinOp::Le
+            | BinOp::Gt
+            | BinOp::Ge
+            | BinOp::And
+            | BinOp::Or => false,
+            BinOp::Shl | BinOp::Shr => cover_lowered_signed(lhs),
+            _ => cover_lowered_signed(lhs) && cover_lowered_signed(rhs),
+        },
+        Expr::Ternary(_, then_expr, else_expr) => {
+            cover_lowered_signed(then_expr) && cover_lowered_signed(else_expr)
+        }
+        Expr::WidthCast { kind, .. } => matches!(kind, WidthCastKind::Sext),
+        Expr::Call(CallTarget::Helper { ret, .. } | CallTarget::ExternFn { ret, .. }, _) => {
+            matches!(ret, IrType::SInt(_))
+        }
+        _ => false,
+    }
+}
+
+/// Check a width method once the emitter knows the receiver width, such as
+/// for a hook parameter, a field of its record, or a DUT port. Ordinary
+/// unsigned casts and internal masks use `Trunc` and have no direction rule.
+pub(crate) fn late_width_method_direction_violation(
+    kind: WidthCastKind,
+    width: u32,
+    src_width: u32,
+) -> Option<String> {
+    let method = match kind {
+        WidthCastKind::TruncMethod => "trunc",
+        WidthCastKind::Zext => "zext",
+        WidthCastKind::Sext => "sext",
+        WidthCastKind::Trunc | WidthCastKind::Resize => return None,
+    };
+    super::exprs::width_method_violation(method, width, Some(src_width))
+}
+
+/// The signed-source `.resize<N>()` shape, identical to the procedural one.
+pub(crate) fn signed_resize(inner: Expr, width: u32, sw: u32) -> Expr {
+    let inner = if width < sw {
+        let low = Expr::WidthCast {
+            kind: WidthCastKind::Trunc,
+            width,
+            src_width: Some(sw),
+            inner: Box::new(inner),
+        };
+        if width < 64 {
+            Expr::WidthCast {
+                kind: WidthCastKind::Sext,
+                width: 64,
+                src_width: Some(width),
+                inner: Box::new(low),
+            }
+        } else {
+            low
+        }
+    } else {
+        inner
+    };
+    Expr::WidthCast {
+        kind: WidthCastKind::Sext,
+        width,
+        src_width: Some(sw.min(width)),
+        inner: Box::new(inner),
     }
 }
 
@@ -1468,7 +1571,7 @@ fn substitute_cover_helper_params(
             visit(then_branch);
             visit(else_branch);
         }
-        ExprKind::RangeLit { lo, hi } => {
+        ExprKind::RangeLit { lo, hi, .. } => {
             if let Some(lo) = lo {
                 visit(lo);
             }
@@ -1682,7 +1785,7 @@ fn cover_const_u64(
                 &format!(
                     "covergroup `{group}` point `{point}` {} {}",
                     role.name(),
-                    v.as_i64()
+                    v.exact
                 ),
                 "v1 emits the negative bound verbatim and compiles, so the point samples at \
                  a position nobody wrote",
@@ -1692,7 +1795,7 @@ fn cover_const_u64(
                 &format!(
                     "covergroup `{group}` point `{point}` {} {}",
                     role.name(),
-                    v.as_i64()
+                    v.exact
                 ),
                 "a width is never negative",
                 status,
@@ -1892,7 +1995,7 @@ fn reject_ambiguous_variant_use(
                 walk(then_branch, ambiguous_variants, hook_params, found);
                 walk(else_branch, ambiguous_variants, hook_params, found);
             }
-            ExprKind::RangeLit { lo, hi } => {
+            ExprKind::RangeLit { lo, hi, .. } => {
                 if let Some(e) = lo {
                     walk(e, ambiguous_variants, hook_params, found);
                 }
@@ -2083,13 +2186,18 @@ fn literal_width(e: &AstExpr) -> Option<u32> {
     }
 }
 
-/// The literal width of an `as uint<N>` / `sint<N>` / `bits<N>` cast,
+/// The literal width of an `as uint<N>` / `sint<N>` / `bits<N>` cast
+/// (or the capitalised `UInt<N>` / `SInt<N>` spellings),
 /// on the same literal-only rule as [`literal_width`]. A bare `as uint`
 /// with no argument is 64, matching `cover_cast_width`.
 fn cast_literal_width(ty: &crate::ast::TypeExpr) -> Option<u32> {
     let crate::ast::TypeExpr::Builtin {
         name:
-            crate::ast::BuiltinTy::UInt | crate::ast::BuiltinTy::SInt | crate::ast::BuiltinTy::Bits,
+            crate::ast::BuiltinTy::UInt
+            | crate::ast::BuiltinTy::SInt
+            | crate::ast::BuiltinTy::UIntCap
+            | crate::ast::BuiltinTy::SIntCap
+            | crate::ast::BuiltinTy::Bits,
         args,
         ..
     } = ty
@@ -2113,7 +2221,11 @@ fn cover_cast_width(
     let width = match ty {
         crate::ast::TypeExpr::Builtin {
             name:
-                crate::ast::BuiltinTy::UInt | crate::ast::BuiltinTy::SInt | crate::ast::BuiltinTy::Bits,
+                crate::ast::BuiltinTy::UInt
+                | crate::ast::BuiltinTy::SInt
+                | crate::ast::BuiltinTy::UIntCap
+                | crate::ast::BuiltinTy::SIntCap
+                | crate::ast::BuiltinTy::Bits,
             args,
             ..
         } => match args.first() {
@@ -2263,13 +2375,21 @@ pub(crate) fn lower_bin_values(
         ExprKind::Paren(inner) => {
             lower_bin_values(group, bin, inner, consts, hook_params, helpers, extern_fns)
         }
-        ExprKind::RangeLit { lo, hi } => {
+        ExprKind::RangeLit {
+            lo,
+            hi,
+            end: range_end,
+        } => {
             let end = |e: &AstExpr| {
                 lower_bin_bound(group, bin, e, consts, hook_params, helpers, extern_fns)
             };
             let lo = lo.as_ref().map(&end).transpose()?;
             let hi = hi.as_ref().map(end).transpose()?;
-            Ok(vec![CovBinValue::Range { lo, hi }])
+            Ok(vec![CovBinValue::Range {
+                lo,
+                hi,
+                upper_exclusive: *range_end == Some(crate::ast::RangeEnd::Exclusive),
+            }])
         }
         // Every other element is an exact value, and takes the SAME
         // path a range bound does. A literal or a file-scope const name
@@ -2321,7 +2441,37 @@ fn relabel_point_as_bin(e: LowerError, bin: &str) -> LowerError {
             v1,
         },
         LowerError::Invalid(m) => LowerError::Invalid(m.replace(&from, &to)),
+        LowerError::UnboundComponentRef(m) => LowerError::UnboundComponentRef(m.replace(&from, &to)),
     }
+}
+
+pub(crate) fn constant_bin_bound(bound: &CovBinBound) -> Option<crate::exact_int::ExactInt> {
+    use crate::exact_int::ExactInt;
+    match bound {
+        CovBinBound::Const(value) => Some(ExactInt::from_bits(*value, false)),
+        CovBinBound::ConstSigned(value) => Some(ExactInt::from_bits(*value as u64, true)),
+        CovBinBound::Runtime(_) => None,
+    }
+}
+
+/// Strict fit depends on the value of a constant bound, irrespective of
+/// how the source spelled it or what width it used to compute the value.
+pub(crate) fn bin_fit_error(
+    group: &str,
+    point: &str,
+    bin: &str,
+    value: &crate::exact_int::ExactInt,
+    width: u32,
+    signed: bool,
+) -> Option<String> {
+    (!value.fits(width, signed)).then(|| {
+        let ty = if signed { "sint" } else { "uint" };
+        format!(
+            "covergroup `{group}` point `{point}` bin `{bin}`: the bin value {value} does \
+             not fit the coverpoint's type `{ty}<{width}>`. A bin value is compared with the \
+             sample, so it must fit the coverpoint's type (strict fit)."
+        )
+    })
 }
 
 /// Lower ONE bin member or range end — the two are the same thing, and
@@ -2334,7 +2484,7 @@ fn relabel_point_as_bin(e: LowerError, bin: &str) -> LowerError {
 /// — the same sampler-subset expression lowerer used for point targets —
 /// to `CovBinBound::Runtime`, mirroring v1, which emits the raw
 /// expression per sample.
-fn lower_bin_bound(
+pub(crate) fn lower_bin_bound(
     group: &str,
     bin: &str,
     e: &AstExpr,
@@ -2355,7 +2505,11 @@ fn lower_bin_bound(
         // literal spelling lowers. A hook param anywhere inside keeps
         // its precedence, so the fold is skipped when one appears.
         _ if !mentions_hook_param(e, hook_params) => match fold_const(e, consts, "") {
-            Ok(v) => Ok(CovBinBound::Const(v.bits)),
+            Ok(v) => Ok(if v.signed && (v.bits as i64) < 0 {
+                CovBinBound::ConstSigned(v.bits as i64)
+            } else {
+                CovBinBound::Const(v.bits)
+            }),
             Err(_) => bin_bound_fallback(group, bin, e, consts, hook_params, helpers, extern_fns),
         },
         _ => {

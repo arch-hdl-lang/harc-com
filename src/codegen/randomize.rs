@@ -16,6 +16,16 @@ pub(crate) struct PerRunCell {
     pub init: Option<String>,
 }
 
+pub(crate) fn scalar_binding_sentinel(local: crate::ir::LocalId) -> String {
+    format!("\u{1e}harc-scalar-{}\u{1f}", local.0)
+}
+
+pub(crate) fn sv_capture_sentinel(index: usize) -> String {
+    format!("\u{1e}harc-sv-capture-{index}\u{1f}")
+}
+
+pub(crate) const SV_CAPTURE_ARRAY: &str = "\u{1e}harc-sv-capture-array\u{1f}";
+
 pub(crate) const TBIR_RANDOMIZE_TARGET_SENTINEL: &str = "\u{1e}harc-target\u{1f}";
 pub(crate) const TBIR_RANDOMIZE_CONTEXT_SENTINEL: &str = "\u{1e}harc-context\u{1f}";
 pub(crate) const TBIR_RANDOMIZE_STATE_SENTINEL: &str = "\u{1e}harc-state\u{1f}";
@@ -41,9 +51,16 @@ pub(crate) fn plan_tbir_randomize_emission(
     sites: &[crate::ir::ConstraintSite],
     depth: usize,
 ) -> Result<TbirRandomizeEmissionPlan, EmitError> {
-    let typed_table = crate::solver::problem_table::build_typed_solver_problem_table(file);
-    let mut runtime_table =
-        crate::solver::runtime::RuntimeProblemTable::from_typed_solver_table(&typed_table);
+    let sv = sites.iter().any(|site| site.sv_source.is_some());
+    let mut runtime_table = if sv {
+        // The typed clauses live on each site and are rendered directly into
+        // the live solver. A legacy descriptor would describe a different
+        // problem and must not be attached to the SV callback.
+        crate::solver::runtime::RuntimeProblemTable { problems: Vec::new() }
+    } else {
+        let typed_table = crate::solver::problem_table::build_typed_solver_problem_table(file);
+        crate::solver::runtime::RuntimeProblemTable::from_typed_solver_table(&typed_table)
+    };
     if sites.is_empty() {
         return Ok(TbirRandomizeEmissionPlan {
             runtime_table,
@@ -86,7 +103,11 @@ pub(crate) fn plan_tbir_randomize_emission(
     }
     let emission_source = transformed_source.as_deref().unwrap_or(file);
 
-    let mut emitter = TbirRandomizeEmitter::new(emission_source, opts);
+    let mut emitter = if sv {
+        TbirRandomizeEmitter::new_sv(emission_source)
+    } else {
+        TbirRandomizeEmitter::new(emission_source, opts)
+    };
     let mut snippets = Vec::with_capacity(sites.len());
     let mut site_states = Vec::with_capacity(sites.len());
     for (index, site) in sites.iter().enumerate() {
@@ -101,7 +122,13 @@ pub(crate) fn plan_tbir_randomize_emission(
                 )));
             }
         }
-        let (snippet, cells) = emitter.emit_site(site, depth)?;
+        let (snippet, cells) = if site.sv_source.is_some() && site.sv_constraints.is_none() {
+            // CFG lowering can discard an unreachable site. Preparation
+            // requires every referenced site to have resolved clauses.
+            (String::new(), Vec::new())
+        } else {
+            emitter.emit_site(site, depth)?
+        };
         snippets.push(snippet);
         site_states.push(TbirRandomizeSiteState {
             problem_id: site.problem_id,
@@ -109,7 +136,10 @@ pub(crate) fn plan_tbir_randomize_emission(
         });
     }
 
-    let mut all_cells = emitter.all_cells().to_vec();
+    let mut all_cells = site_states
+        .iter()
+        .flat_map(|state| state.cells.iter().cloned())
+        .collect::<Vec<_>>();
     all_cells.sort_by(|lhs, rhs| lhs.tag.cmp(&rhs.tag));
     all_cells
         .dedup_by(|lhs, rhs| lhs.tag == rhs.tag && lhs.ctype == rhs.ctype && lhs.init == rhs.init);
@@ -314,7 +344,7 @@ fn txn_body_has_solver_policy(
 ) -> bool {
     items.iter().any(|item| match item {
         TxnBodyItem::Field(f) => txn_field_has_solver_policy(f, enum_names),
-        TxnBodyItem::When(w) => txn_body_has_solver_policy(&w.items, enum_names),
+        TxnBodyItem::When(_) => true,
         TxnBodyItem::Keep(_) => false,
     })
 }
@@ -407,6 +437,27 @@ end transactor X
     }
 
     #[test]
+    fn cloned_lifecycle_sites_each_declare_their_runtime_cells() {
+        let file = parse(include_str!("../../tests/fixtures/tb_lifecycle_rand_suspend_test.harc"));
+        let program = crate::ir::lower::lower_program(&file).expect("lower lifecycle clones");
+        let opts = crate::codegen::emission::EmitOpts::default();
+        let plan = plan_tbir_randomize_emission(&file, &opts, &program.constraint_sites, 3)
+            .expect("render lifecycle clones");
+        let mut native =
+            crate::codegen::native::randomize_renderer::NativeRandomizeEmitter::new(&file, &opts);
+        native.configure_tbir_capsule();
+        let mut seen = std::collections::HashSet::new();
+        let mut has_clone = false;
+        for (site, state) in program.constraint_sites.iter().zip(&plan.site_states) {
+            has_clone |= !seen.insert(site.source_id);
+            assert_eq!(state.cells.iter().filter(|cell| cell.ctype == "HarcZ3ContextCache").count(), 1);
+            let (_, native_cells) = native.emit_site(site, 3, true).expect("native site");
+            assert_eq!(state.cells, native_cells);
+        }
+        assert!(has_clone, "fixture must exercise repeated source identities");
+    }
+
+    #[test]
     fn tbir_randomize_renderer_matches_the_retiring_native_renderer() {
         let file = parse(
             r#"transaction Packet
@@ -475,5 +526,48 @@ end test T
                 .expect("native record helper");
         }
         assert_eq!(standalone, legacy.finish_record_helpers());
+    }
+    #[test]
+    fn preference_setup_matches_across_renderers_for_order_width_and_coverage() {
+        for (fields, clause, explicit_order, signed, coverage, empty) in [
+            ("a : uint<8> with [range(0, 15)]\n    b : uint<8> with [range(0, 15)]\n    keep a + b == 15", "", false, false, false, false),
+            ("a : sint<128>\n    b : bits<256>", " with\n            solve_order(t.b, t.a)\n        end randomize", true, true, true, false),
+            ("a : uint<8> with [range(0, 15)]", "", false, false, true, false),
+            ("a : uint<8>", " with\n            t.a == 7\n        end randomize", false, false, false, true),
+        ] {
+            let file = parse(&format!(r#"transaction Packet
+    {fields}
+end transaction Packet
+test T
+    let dut : Top
+    run
+        let t : Packet
+        randomize(t){clause}
+    end run
+end test T
+"#));
+            let program = crate::ir::lower::lower_program(&file).expect("lower");
+            let opts = crate::codegen::emission::EmitOpts::default();
+            let plan = plan_tbir_randomize_emission(&file, &opts, &program.constraint_sites, 3)
+                .expect("TBIR renderer");
+            let mut native = crate::codegen::native::randomize_renderer::NativeRandomizeEmitter::new(&file, &opts);
+            native.configure_tbir_capsule();
+            assert_eq!(plan.snippets.len(), 1);
+            for (site, snippet) in program.constraint_sites.iter().zip(&plan.snippets) {
+                let (legacy, _) = native.emit_site(site, 3, true).expect("native renderer");
+                assert_eq!(*snippet, legacy, "fields={fields}, clause={clause}");
+                let rotation = if explicit_order { "0" } else { "_harc_rt_iteration" };
+                assert!(snippet.contains(&format!("harc_z3_incremental_preferences(_s, _harc_preferences, {rotation})")));
+                assert_eq!(snippet.contains("if (_harc_preferences_rejected) harc_rt::random::harc_auto_cov_defer_selected"), coverage);
+                assert_eq!(!snippet.contains("_harc_preferences.push_back("), empty);
+                if signed {
+                    assert!(snippet.contains("_harc_preferences.push_back(_z_a == harc_z3_bv_signed_value(_ctx, _pref_"));
+                    assert!(snippet.contains(", 128, 256));"));
+                    let first = snippet.find("_harc_preferences.push_back(_z_b").unwrap();
+                    let second = snippet.find("_harc_preferences.push_back(_z_a").unwrap();
+                    assert!(first < second, "explicit order must be preserved");
+                }
+            }
+        }
     }
 }

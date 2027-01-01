@@ -96,10 +96,10 @@ struct HarcTestContext {
     HarcTraceC* tfp = nullptr;
     std::string _wave_path;
 #endif
-    uint64_t _trace_time = 0;
+    unsigned __int128 _trace_time = 0;
     int errors = 0;
-    bool _fatal = false;
-    int cycle_count = 0;
+    harc_rt::FatalFlag _fatal = false;
+    uint64_t cycle_count = 0;
     harc_rt::trace::HarcTraceWriter trace;
     harc_rt::log::HarcLogContext log_ctx;
     harc_rt::random::HarcRng rng;
@@ -120,6 +120,7 @@ int run_ScoreboardBasicTest(int argc, char** argv) {
     auto& _trace_time = ctx._trace_time;
     auto& errors = ctx.errors;
     auto& _fatal = ctx._fatal;
+    harc_rt::FatalScope _fatal_scope(_fatal);
     auto& cycle_count = ctx.cycle_count;
     auto& trace = ctx.trace;
     auto& log_ctx = ctx.log_ctx;
@@ -137,27 +138,30 @@ int run_ScoreboardBasicTest(int argc, char** argv) {
     harc_rng.seed_from_env();
     harc_rt::trace::harc_start_trace(trace, harc_rng.state, "Top", "ScoreboardBasicTest", cycle_count);
     auto _harc_trace_dump_next = [&](const char* clock, uint64_t clock_cycle) {
-        uint64_t t = _trace_time++;
+        unsigned __int128 t = _trace_time++;
         trace.set_timing(t, clock, clock_cycle);
-        HARC_RT_DUMP_WAVE_TRACE(tfp, t);
+        HARC_RT_DUMP_WAVE_TRACE(tfp, harc_rt::trace::harc_wave_time(t));
     };
-    auto _harc_trace_dump_at = [&](uint64_t t, const char* clock, uint64_t clock_cycle) {
+    auto _harc_trace_dump_at = [&](unsigned __int128 t, const char* clock, uint64_t clock_cycle) {
         trace.set_timing(t, clock, clock_cycle);
-        HARC_RT_DUMP_WAVE_TRACE(tfp, t);
+        HARC_RT_DUMP_WAVE_TRACE(tfp, harc_rt::trace::harc_wave_time(t));
     };
 
     HARC_RT_LOG_WAVE_FILE(log_ctx.sim_log, _wave_path);
 
 
-    long long now_ps = 0;
-    struct ClockState { const char* name; long long half_period_ps; long long next_edge_ps; int level; long long rising_count; };
+    unsigned __int128 now_ps = 0;
+    struct ClockState { const char* name; unsigned __int128 half_period_ps; unsigned __int128 next_edge_ps; int level; uint64_t rising_count; };
     std::vector<ClockState> clocks_;
     clocks_.push_back(ClockState{"clk", 5000, 5000, 0, 0});
     dut->clk = 0;
 
-    auto eval_clocks_until = [&](long long t_ps) {
-        while (now_ps < t_ps) {
-            long long next = t_ps;
+    auto eval_clocks_until = [&](unsigned __int128 t_ps) {
+        _fatal.check();
+        // Complete the current edge (including post-eval services), then
+        // stop before any later edge once a service raises fatal.
+        while (now_ps < t_ps && !_fatal) {
+            unsigned __int128 next = t_ps;
             for (auto& c : clocks_) if (c.next_edge_ps < next) next = c.next_edge_ps;
             now_ps = next;
             bool _primary_rising = false;
@@ -182,16 +186,17 @@ int run_ScoreboardBasicTest(int argc, char** argv) {
             // services (and the follow-up eval) have settled DUT-visible
             // state. VCD cannot represent two dumps at the same physical
             // timestamp, so we dump exactly once per `now_ps` (issue #477).
-            trace.set_timing((uint64_t)now_ps, _last_edge_clock, _last_edge_cycle);
-            if (_primary_rising) { for (auto& _svc : _post_eval_services) _svc(); if (!_post_eval_services.empty()) dut->eval(); }
-            _harc_trace_dump_at((uint64_t)now_ps, _last_edge_clock, _last_edge_cycle);
+            trace.set_timing(now_ps, _last_edge_clock, _last_edge_cycle);
+            if (_primary_rising) { for (auto& _svc : _post_eval_services) { _svc(); harc_rt::cancellation_point(); } if (!_post_eval_services.empty()) dut->eval(); }
+            _harc_trace_dump_at(now_ps, _last_edge_clock, _last_edge_cycle);
         }
     };
 
     auto tick = [&]() {
-        long long target = now_ps + clocks_[0].half_period_ps * 2;
+        _fatal.check();
+        unsigned __int128 target = now_ps + clocks_[0].half_period_ps * 2;
         eval_clocks_until(target);
-        for (auto& _c : _checkers) _c();
+        for (auto& _c : _checkers) { _c(); harc_rt::cancellation_point(); }
     };
 
     auto sim_logf_line = [&](FILE* f, const char* sev, const char* fmt, ...) {
@@ -213,8 +218,20 @@ int run_ScoreboardBasicTest(int argc, char** argv) {
         ctx.errors++;
         _fatal = true;
     });
+    // Runtime arithmetic faults (division/modulo by zero, signed MIN / -1)
+    // fail through the same FATAL path. The test stops at its next yield;
+    // until then later faults (a loop dividing by the same zero) are not
+    // re-reported once the run is already fatal.
+    harc_rt::HarcArithFatalScope _arith_fatal_scope([&](const char* message) {
+        if (_fatal) return;
+        harc_rt::log::harc_log_line(log_ctx.sim_log, &trace, cycle_count, "FATAL", message);
+        ctx.errors++;
+        _fatal = true;
+    });
 
-    sim_log_line("INFO", "seed=%llu", (long long)harc_rng.state);
+    // The seed line is logged at verbosity LOW so it prints at every
+    // `--verbosity` (the --seed help promises it on every run).
+    { harc_rt::log::HarcLogAttrScope _harc_seed_always(harc_rt::log::HARC_V_LOW, nullptr); sim_log_line("INFO", "seed=%llu", (long long)harc_rng.state); }
 
     harc_rt::ThreadScheduler sched;
     ScoreboardBasicTb _tb;
@@ -229,6 +246,7 @@ int run_ScoreboardBasicTest(int argc, char** argv) {
             uint64_t bump = 0; (void)bump;
             uint64_t queued = 0; (void)queued;
             uint64_t _anon = 0; (void)_anon;
+            uint64_t __t0 = 0; (void)__t0;
             uint64_t want = 0; (void)want;
             uint64_t got = 0; (void)got;
             int __bb = 0;
@@ -236,7 +254,9 @@ int run_ScoreboardBasicTest(int argc, char** argv) {
             while (!__done) {
                 switch (__bb) {
                 case 0: {
-                    sim_log_line("INFO", "scoreboard basic: queue + counters on counter DUT");
+                    if (harc_rt::log::harc_log_enabled("INFO")) {
+                        sim_log_line("INFO", "scoreboard basic: queue + counters on counter DUT");
+                    }
                     one = 1;
                     _tb.sb.wide = harc_rt::harc_wide_mask_bits(harc_rt::harc_wide_mask_bits(((one) << (200)), 256), 256);
                     if (!((harc_rt::harc_bits((_tb.sb.wide), 207, 193) == 128))) {
@@ -281,15 +301,15 @@ int run_ScoreboardBasicTest(int argc, char** argv) {
                         sim_log_line("FAIL", "front changed or removed the queued expectation");
                         ctx.errors++;
                     }
-                    _tb.sb.writes = (_tb.sb.writes + 1);
+                    _tb.sb.writes = ((uint64_t)(((uint64_t)((_tb.sb.writes + 1)) & 0xFFFFFFFFULL)));
                     harc_rt::harc_assign(dut->en, 1);
                     _anon = 1;
+                    __t0 = bump;
                     __bb = 6;
                     break;
                 }
                 case 4: {
-                    i = (i + 1);
-                    __bb = 2;
+                    if ((i == 2)) { __bb = 5; } else { __bb = 13; }
                     break;
                 }
                 case 5: {
@@ -301,7 +321,7 @@ int run_ScoreboardBasicTest(int argc, char** argv) {
                     break;
                 }
                 case 6: {
-                    if ((_anon <= bump)) { __bb = 7; } else { __bb = 9; }
+                    if ((_anon <= __t0)) { __bb = 7; } else { __bb = 9; }
                     break;
                 }
                 case 7: {
@@ -310,14 +330,13 @@ int run_ScoreboardBasicTest(int argc, char** argv) {
                     break;
                 }
                 case 8: {
-                    _anon = (_anon + 1);
-                    __bb = 6;
+                    if ((_anon == __t0)) { __bb = 9; } else { __bb = 11; }
                     break;
                 }
                 case 9: {
                     harc_rt::harc_assign(dut->en, 0);
                     co_await harc_rt::wait_cycles(_slot, (uint32_t)(1));
-                    __bb = 11;
+                    __bb = 12;
                     break;
                 }
                 case 10: {
@@ -325,15 +344,27 @@ int run_ScoreboardBasicTest(int argc, char** argv) {
                     break;
                 }
                 case 11: {
+                    _anon = (_anon + 1);
+                    __bb = 6;
+                    break;
+                }
+                case 12: {
                     want = _tb.sb.expected.pop();
-                    _tb.sb.reads = (_tb.sb.reads + 1);
+                    _tb.sb.reads = ((uint64_t)(((uint64_t)((_tb.sb.reads + 1)) & 0xFFFFFFFFULL)));
                     got = harc_rt::harc_read(dut->count_out);
                     if (!((got == want))) {
                         sim_log_line("FAIL", "run[%lld]: count_out=%lld, expected %lld", harc_rt::harc_printf_ll(i), harc_rt::harc_printf_ll(got), harc_rt::harc_printf_ll(want));
                         ctx.errors++;
                     }
-                    sim_log_line("INFO", "run[%lld] bump=%lld count_out=%lld matched expected=%lld", harc_rt::harc_printf_ll(i), harc_rt::harc_printf_ll(bump), harc_rt::harc_printf_ll(got), harc_rt::harc_printf_ll(want));
+                    if (harc_rt::log::harc_log_enabled("INFO")) {
+                        sim_log_line("INFO", "run[%lld] bump=%lld count_out=%lld matched expected=%lld", harc_rt::harc_printf_ll(i), harc_rt::harc_printf_ll(bump), harc_rt::harc_printf_ll(got), harc_rt::harc_printf_ll(want));
+                    }
                     __bb = 4;
+                    break;
+                }
+                case 13: {
+                    i = (i + 1);
+                    __bb = 2;
                     break;
                 }
                 default: __done = true; break;
@@ -370,7 +401,9 @@ int run_ScoreboardBasicTest(int argc, char** argv) {
                         sim_log_line("FAIL", "sized wide scoreboard default did not persist into check");
                         ctx.errors++;
                     }
-                    sim_log_line("INFO", "PASS: scoreboard drained, %lld reads matched %lld writes", harc_rt::harc_printf_ll(_tb.sb.reads), harc_rt::harc_printf_ll(_tb.sb.writes));
+                    if (harc_rt::log::harc_log_enabled("INFO")) {
+                        sim_log_line("INFO", "PASS: scoreboard drained, %lld reads matched %lld writes", harc_rt::harc_printf_ll(_tb.sb.reads), harc_rt::harc_printf_ll(_tb.sb.writes));
+                    }
                     __done = true;
                     break;
                 }
@@ -386,6 +419,7 @@ int run_ScoreboardBasicTest(int argc, char** argv) {
     // before the first clock edge. Single-threaded — workers
     // haven't been spawned yet.
     sched.bootstrap();
+    try {
 
     // Drive the clock until the run coroutine completes.
     //
@@ -405,13 +439,14 @@ int run_ScoreboardBasicTest(int argc, char** argv) {
     // settle in Verilog. Each `wait 1 cycle` then maps to exactly
     // one posedge that observes the just-set values.
     dut->eval();
-    _harc_trace_dump_at((uint64_t)now_ps, "", 0);
+    _harc_trace_dump_at(now_ps, "", 0);
     while (_run_slot.kind != harc_rt::WaitKind::Done && !_fatal) {
-        long long _target = now_ps + clocks_[0].half_period_ps * 2;
+        unsigned __int128 _target = now_ps + clocks_[0].half_period_ps * 2;
         eval_clocks_until(_target);
-        sched.tick();
-        for (auto& _c : _checkers) _c();
+        sched.tick(); harc_rt::cancellation_point();
+        for (auto& _c : _checkers) { _c(); harc_rt::cancellation_point(); }
     }
+    } catch (const harc_rt::HarcFatalAbort&) {}
 
 
     for (auto& _r : _auto_cov_reports) _r();

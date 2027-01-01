@@ -63,6 +63,10 @@ pub enum LowerError {
         lhs_sign: Sign,
         rhs_sign: Sign,
         span: Span,
+        /// Both operands have DECLARED signedness (neither is an untyped
+        /// literal or an enum). Only such a mismatch is a program error
+        /// (owner decision D1); the others are constraint-IR gaps.
+        declared: bool,
     },
     /// Bare identifier resolves to neither a field nor an enum variant.
     UnresolvedIdent { name: String, span: Span },
@@ -636,7 +640,7 @@ fn lower_expr(ctx: &mut LowerCtx<'_>, expr: &Expr) -> CTypedExpr {
 
         ExprKind::Membership { expr, set } => lower_membership(ctx, expr, set, span),
 
-        ExprKind::RangeLit { lo, hi } => lower_range_lit(ctx, lo.as_ref(), hi.as_ref(), span),
+        ExprKind::RangeLit { lo, hi, .. } => lower_range_lit(ctx, lo.as_ref(), hi.as_ref(), span),
 
         ExprKind::SetLit(items) => lower_set_lit(ctx, items, span),
 
@@ -714,19 +718,29 @@ fn lower_ident(ctx: &mut LowerCtx<'_>, name: &str, span: Span) -> CTypedExpr {
     // 3. File-scope integer constant?
     if let Some(constant) = ctx.elab.consts.get(name) {
         if constant.is_bool {
-            return CTypedExpr::new(CExprKind::BoolLit(constant.value != 0), CType::Bool, span);
+            return CTypedExpr::new(CExprKind::BoolLit(!constant.exact.is_zero()), CType::Bool, span);
         }
+        let Ok(magnitude) = constant.literal.trim_start_matches('-').parse::<u128>() else {
+            // The typed IR's literal carrier is u128. Leave larger
+            // constants to the compatibility renderer, which uses Z3's
+            // arbitrary-precision numeral API.
+            ctx.record_error(LowerError::UnsupportedV1 {
+                feature: "integer constant magnitude exceeds the typed IR's 128-bit literal carrier",
+                span,
+            });
+            return ctx.bottom(span, CExprKind::BvLit { value: 0 });
+        };
         let ty = match (constant.width, constant.signedness) {
             (Some(width), crate::constraints::Signedness::Signed) => CType::sint(width),
             (Some(width), crate::constraints::Signedness::Unsigned) => CType::uint(width),
-            (None, crate::constraints::Signedness::Signed) => CType::sint(64),
-            _ => CType::uint(default_unsigned_width(constant.value as u128)),
+            (None, crate::constraints::Signedness::Signed) => {
+                CType::sint(constant.operand_width().max(64))
+            }
+            _ => CType::uint(default_unsigned_width(magnitude)),
         };
-        if constant.signedness == crate::constraints::Signedness::Signed
-            && (constant.value as i64) < 0
-        {
-            let magnitude = constant.value.wrapping_neg() as u128;
-            let inner = CTypedExpr::new(CExprKind::BvLit { value: magnitude }, ty.clone(), span);
+        let value = CExprKind::BvLit { value: magnitude };
+        if constant.exact.is_negative() {
+            let inner = CTypedExpr::new(value, ty.clone(), span);
             return CTypedExpr::new(
                 CExprKind::Unary {
                     op: CUnaryOp::Neg,
@@ -736,13 +750,7 @@ fn lower_ident(ctx: &mut LowerCtx<'_>, name: &str, span: Span) -> CTypedExpr {
                 span,
             );
         }
-        return CTypedExpr::new(
-            CExprKind::BvLit {
-                value: constant.value as u128,
-            },
-            ty,
-            span,
-        );
+        return CTypedExpr::new(value, ty, span);
     }
     // 4. Bare field of the target record?
     let path = FieldPath::single(name);
@@ -1336,6 +1344,88 @@ fn solve_order_field_path(ctx: &mut LowerCtx<'_>, expr: &Expr) -> Option<FieldPa
     None
 }
 
+/// An operand with no declared signedness: a literal (or a file-scope
+/// constant, which lowers to a literal), possibly negated/complemented or
+/// combined only with other literals. It adapts to its peer, so it never
+/// takes part in a signedness mismatch.
+/// The signedness pair of a DECLARED mix, if `lhs op rhs` is one: two
+/// operands of declared, different signedness, or a negative untyped
+/// literal (or constant) against a declared unsigned operand (owner
+/// decision, R16 review). A non-negative literal adapts to its peer.
+fn declared_sign_mix(
+    lhs: &CTypedExpr,
+    rhs: &CTypedExpr,
+    ls: Sign,
+    rs: Sign,
+) -> Option<(Sign, Sign)> {
+    let (l_lit, r_lit) = (is_untyped_literal(lhs), is_untyped_literal(rhs));
+    if !l_lit && !r_lit {
+        return (ls != rs).then_some((ls, rs));
+    }
+    let negative = |e: &CTypedExpr| literal_value(e).is_some_and(|v| v < 0);
+    if l_lit && !r_lit && negative(lhs) && rs == Sign::Unsigned {
+        return Some((Sign::Signed, rs));
+    }
+    if r_lit && !l_lit && negative(rhs) && ls == Sign::Unsigned {
+        return Some((ls, Sign::Signed));
+    }
+    None
+}
+
+/// The value of an untyped literal tree (`BvLit`, negation, `+ - *`).
+fn literal_value(e: &CTypedExpr) -> Option<i128> {
+    match &e.kind {
+        CExprKind::BvLit { value } => i128::try_from(*value).ok(),
+        CExprKind::Unary {
+            op: CUnaryOp::Neg,
+            expr,
+        } => literal_value(expr)?.checked_neg(),
+        // `~0` is -1: its exact value decides D1 like any other negative.
+        CExprKind::Unary {
+            op: CUnaryOp::BitNot,
+            expr,
+        } => Some(!literal_value(expr)?),
+        CExprKind::Binary { op, lhs, rhs } => {
+            let (a, b) = (literal_value(lhs)?, literal_value(rhs)?);
+            match op {
+                CBinaryOp::Add => a.checked_add(b),
+                CBinaryOp::Sub => a.checked_sub(b),
+                CBinaryOp::Mul => a.checked_mul(b),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn is_untyped_literal(e: &CTypedExpr) -> bool {
+    match &e.kind {
+        CExprKind::BvLit { .. } => true,
+        CExprKind::Unary {
+            op: CUnaryOp::Neg | CUnaryOp::BitNot,
+            expr,
+        } => is_untyped_literal(expr),
+        CExprKind::Binary { op, lhs, rhs }
+            if matches!(
+                op,
+                CBinaryOp::Add
+                    | CBinaryOp::Sub
+                    | CBinaryOp::Mul
+                    | CBinaryOp::Div
+                    | CBinaryOp::Mod
+                    | CBinaryOp::BitAnd
+                    | CBinaryOp::BitOr
+                    | CBinaryOp::BitXor
+                    | CBinaryOp::Shl
+                    | CBinaryOp::Shr
+            ) =>
+        {
+            is_untyped_literal(lhs) && is_untyped_literal(rhs)
+        }
+        _ => false,
+    }
+}
+
 fn type_check_binary(
     ctx: &mut LowerCtx<'_>,
     op: CBinaryOp,
@@ -1372,23 +1462,44 @@ fn type_check_binary(
                     return CType::Bottom;
                 }
             };
-            if lw != rw {
-                ctx.record_error(LowerError::WidthMismatch {
+            // Signedness first (owner decision D1, R16 hunt 1): a sign mix
+            // between two operands of DECLARED signedness is a program
+            // error the caller surfaces; a width mismatch is a constraint-IR
+            // capability gap the native solver path still handles.
+            if let Some((lhs_sign, rhs_sign)) = declared_sign_mix(lhs, rhs, ls, rs) {
+                ctx.record_error(LowerError::SignednessMismatch {
                     op: bin_op_str(op),
-                    lhs_width: lw,
-                    rhs_width: rw,
+                    lhs_sign,
+                    rhs_sign,
                     span,
+                    declared: true,
                 });
                 return CType::Bottom;
             }
-            if ls != rs {
-                ctx.record_error(LowerError::SignednessMismatch {
-                    op: bin_op_str(op),
-                    lhs_sign: ls,
-                    rhs_sign: rs,
-                    span,
-                });
-                return CType::Bottom;
+            if lw != rw || ls != rs {
+                if lw != rw {
+                    ctx.record_error(LowerError::WidthMismatch {
+                        op: bin_op_str(op),
+                        lhs_width: lw,
+                        rhs_width: rw,
+                        span,
+                    });
+                } else {
+                    ctx.record_error(LowerError::SignednessMismatch {
+                        op: bin_op_str(op),
+                        lhs_sign: ls,
+                        rhs_sign: rs,
+                        span,
+                        declared: false,
+                    });
+                }
+                // Still a typed BV, so an enclosing operator keeps
+                // judging its own operands' signedness. The recorded error
+                // already keeps this problem off the Z3 path.
+                return CType::BV {
+                    width: lw.max(rw),
+                    sign: if is_untyped_literal(lhs) { rs } else { ls },
+                };
             }
             CType::BV {
                 width: lw,
@@ -1414,6 +1525,7 @@ fn type_check_binary(
                         lhs_sign: Sign::Unsigned,
                         rhs_sign: Sign::Unsigned,
                         span,
+                        declared: false,
                     });
                     return CType::Bottom;
                 }
@@ -1441,6 +1553,16 @@ fn type_check_binary(
                     return CType::Bottom;
                 }
             };
+            if let Some((lhs_sign, rhs_sign)) = declared_sign_mix(lhs, rhs, ls, rs) {
+                ctx.record_error(LowerError::SignednessMismatch {
+                    op: bin_op_str(op),
+                    lhs_sign,
+                    rhs_sign,
+                    span,
+                    declared: true,
+                });
+                return CType::Bottom;
+            }
             if lw != rw {
                 ctx.record_error(LowerError::WidthMismatch {
                     op: bin_op_str(op),
@@ -1448,7 +1570,7 @@ fn type_check_binary(
                     rhs_width: rw,
                     span,
                 });
-                return CType::Bottom;
+                return CType::Bool;
             }
             if ls != rs {
                 ctx.record_error(LowerError::SignednessMismatch {
@@ -1456,8 +1578,9 @@ fn type_check_binary(
                     lhs_sign: ls,
                     rhs_sign: rs,
                     span,
+                    declared: false,
                 });
-                return CType::Bottom;
+                return CType::Bool;
             }
             CType::Bool
         }
@@ -1528,7 +1651,7 @@ fn lower_membership(ctx: &mut LowerCtx<'_>, elem: &Expr, rhs: &Expr, span: Span)
         (ExprKind::SetLit(items), Some(hint)) => {
             lower_set_lit_with_hint(ctx, items, hint, rhs.span)
         }
-        (ExprKind::RangeLit { lo, hi }, Some(hint)) => {
+        (ExprKind::RangeLit { lo, hi, .. }, Some(hint)) => {
             lower_range_lit_with_hint(ctx, lo.as_ref(), hi.as_ref(), hint, rhs.span)
         }
         _ => lower_expr(ctx, rhs),
@@ -2144,7 +2267,8 @@ fn expand_relation_subtree(ctx: &mut LowerCtx<'_>, expr: &Expr, stack: &mut Vec<
                 .map(|e| expand_relation_subtree(ctx, e, stack))
                 .collect(),
         ),
-        ExprKind::RangeLit { lo, hi } => ExprKind::RangeLit {
+        ExprKind::RangeLit { lo, hi, end } => ExprKind::RangeLit {
+            end: *end,
             lo: lo.as_ref().map(|e| expand_relation_subtree(ctx, e, stack)),
             hi: hi.as_ref().map(|e| expand_relation_subtree(ctx, e, stack)),
         },
@@ -2233,7 +2357,8 @@ fn substitute_relation_idents(expr: &Expr, subst: &BTreeMap<String, Expr>) -> Ex
                 .map(|e| substitute_relation_idents(e, subst))
                 .collect(),
         ),
-        ExprKind::RangeLit { lo, hi } => ExprKind::RangeLit {
+        ExprKind::RangeLit { lo, hi, end } => ExprKind::RangeLit {
+            end: *end,
             lo: lo.as_ref().map(|e| substitute_relation_idents(e, subst)),
             hi: hi.as_ref().map(|e| substitute_relation_idents(e, subst)),
         },

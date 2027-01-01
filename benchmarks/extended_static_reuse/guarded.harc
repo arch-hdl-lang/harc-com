@@ -1,0 +1,29 @@
+transaction Packet
+    !mode : uint<8>
+    a : uint<8> with [range(0, 15)]
+    b : uint<8> with [range(8, 15)]
+    keep !(mode == 0) || a <= 7
+    keep !(mode == 1) || b >= 10
+end transaction Packet
+test GuardedBenchmark
+    let dut : Top
+    run
+        let checksum : uint<32> = 0
+        for i in 0 ..< 500
+            let p : Packet
+            p.mode = (i % 2).trunc<8>()
+            randomize(p)
+            assert p.mode == i % 2
+            if p.mode == 0
+                assert p.a <= 7
+                checksum = (checksum + p.a).trunc<32>()
+            else
+                assert p.b >= 10
+                assert p.b <= 15
+                checksum = (checksum + p.b).trunc<32>()
+            end if
+        end for
+        log(info, "CHECKSUM ${checksum}")
+        wait 1 cycle
+    end run
+end test GuardedBenchmark

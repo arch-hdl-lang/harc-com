@@ -44,15 +44,17 @@ mod bus;
 pub(crate) mod components;
 pub(crate) use components::endpoint_label;
 mod control;
-mod covergroups;
+pub(crate) mod covergroups;
 mod exprs;
 pub(crate) use exprs::cast_relabel_width;
 pub(crate) use exprs::parse_int_literal;
-mod helpers;
+pub(crate) use exprs::untyped_literal_exact;
+pub(crate) mod helpers;
 mod records;
 mod regblock;
 mod scoreboards;
 mod stmts;
+pub(crate) mod sv_constants;
 mod transactors;
 mod tseqs;
 
@@ -61,6 +63,7 @@ use crate::ast::{
     ExprKind, HookableMethod, Item, OnPhase, ScopeDecl, SourceFile, SourceId, SourceSite,
     Stmt as AstStmt, StmtKind, TestDecl, TestItem, TransactorMode, TypeExpr,
 };
+use crate::exact_int::ExactInt;
 use crate::ir::{
     self, BasicBlock, BlockId, ClockSpec, ComponentSchema, ConstraintRef, ConstraintSite,
     CovgroupId, CovgroupSchema, FunctionId, FunctionKind, IrType, LocalId, ProbeId, ProbeSchema,
@@ -91,6 +94,8 @@ pub enum LowerError {
     /// backend (v1 either rejects it too or silently mis-evaluates
     /// it), never a TB-IR subset gap, so no `--codegen v1` suggestion.
     Invalid(String),
+    /// A reachable access to an explicit component handle before binding.
+    UnboundComponentRef(String),
 }
 
 /// What `--codegen v1` does with a construct TB-IR does not implement.
@@ -166,7 +171,7 @@ impl std::fmt::Display for LowerError {
                 }
                 write!(f, "; {}", v1.clause())
             }
-            LowerError::Invalid(msg) => write!(f, "{msg}"),
+            LowerError::Invalid(msg) | LowerError::UnboundComponentRef(msg) => write!(f, "{msg}"),
         }
     }
 }
@@ -197,7 +202,9 @@ pub(crate) struct LowerDiagnosticRecorder(Rc<Cell<Option<(SourceId, crate::lexer
 
 impl LowerDiagnosticRecorder {
     fn record(&self, source_id: SourceId, span: crate::lexer::Span) {
-        if self.0.get().is_none() {
+        // An empty span locates nothing (`finish` drops it), so it must not
+        // claim the slot ahead of an enclosing construct's real span.
+        if span.end > span.start && self.0.get().is_none() {
             self.0.set(Some((source_id, span)));
         }
     }
@@ -347,48 +354,89 @@ pub(crate) enum ConstProvenance {
     EnumVariant,
 }
 
-/// A folded file-scope constant: 64-bit two's-complement bit pattern, the
-/// signedness used while folding, and the declaration provenance used when
-/// substituting the value into typed TB-IR expressions.
+/// A folded file-scope constant. `exact` is its exact value (constants are
+/// evaluated at their ARCH result width, like runtime values, so a 65-bit
+/// difference keeps its carry); `bits` is the low 64 bits of its
+/// two's-complement pattern, the view scalar consumers (lengths, indices,
+/// solver literals) use. `width` is the ARCH result width of a value built
+/// from typed operands, or the declared width of a typed constant; `None`
+/// for an untyped literal value, whose width is the bits of its value.
 #[derive(Clone)]
 pub(crate) struct ConstVal {
     pub(crate) bits: u64,
+    pub(crate) exact: ExactInt,
+    pub(crate) width: Option<u32>,
     pub(crate) signed: bool,
     pub(crate) provenance: ConstProvenance,
 }
 
 impl ConstVal {
-    pub(crate) fn untyped(bits: u64, signed: bool) -> Self {
+    fn from_exact(
+        exact: ExactInt,
+        width: Option<u32>,
+        signed: bool,
+        provenance: ConstProvenance,
+    ) -> Self {
         Self {
-            bits,
+            bits: exact.low_u64(),
+            exact,
+            width,
             signed,
-            provenance: ConstProvenance::Untyped,
+            provenance,
         }
+    }
+
+    pub(crate) fn untyped(bits: u64, signed: bool) -> Self {
+        Self::from_exact(
+            ExactInt::from_bits(bits, signed),
+            None,
+            signed,
+            ConstProvenance::Untyped,
+        )
     }
 
     pub(crate) fn typed(bits: u64, ty: IrType) -> Self {
         let signed = matches!(ty, IrType::SInt(_));
-        Self {
-            bits,
+        let width = match ty {
+            IrType::UInt(w) | IrType::SInt(w) => w,
+            _ => None,
+        };
+        Self::from_exact(
+            ExactInt::from_bits(bits, signed),
+            width,
             signed,
-            provenance: ConstProvenance::Typed(ty),
-        }
+            ConstProvenance::Typed(ty),
+        )
     }
 
     pub(crate) fn enum_variant(bits: u64) -> Self {
-        Self {
-            bits,
-            signed: true,
-            provenance: ConstProvenance::EnumVariant,
-        }
+        Self::from_exact(
+            ExactInt::from_bits(bits, true),
+            None,
+            true,
+            ConstProvenance::EnumVariant,
+        )
     }
 
     fn boolean(value: bool) -> Self {
-        Self {
-            bits: value as u64,
-            signed: true,
-            provenance: ConstProvenance::UntypedBool,
-        }
+        Self::from_exact(
+            ExactInt::from_bits(value as u64, true),
+            None,
+            true,
+            ConstProvenance::UntypedBool,
+        )
+    }
+
+    /// The ARCH operand width of this value inside a constant expression:
+    /// a typed value's width, or the bits of an untyped literal value.
+    fn operand_width(&self) -> u32 {
+        self.width.unwrap_or_else(|| self.exact.literal_width())
+    }
+
+    /// Whether the value adapts to its peer like an untyped literal (an
+    /// untyped constant contributes its value's bits, spec D2).
+    fn is_literal(&self) -> bool {
+        self.width.is_none() && !self.is_boolean_kind()
     }
 
     pub(crate) fn is_boolean_kind(&self) -> bool {
@@ -421,11 +469,8 @@ impl ConstVal {
         }
     }
 
-    fn as_i64(&self) -> i64 {
-        self.bits as i64
-    }
     pub(crate) fn is_negative(&self) -> bool {
-        self.signed && (self.bits as i64) < 0
+        self.exact.is_negative()
     }
 }
 
@@ -476,6 +521,273 @@ fn const_operand_width(e: &crate::ast::Expr, consts: &HashMap<String, ConstVal>)
     }
 }
 
+/// The exact declared width of a constant shift's left operand, by the
+/// runtime rule (`shift_declared_width` in `codegen/tbir/expr.rs`): a typed
+/// constant, an `as` cast, `~` of one, `& | ^` of them (a width-less
+/// literal takes the other side's width), or a nested shift. A literal, or
+/// arithmetic, has none (it shifts in the 64-bit domain, like a
+/// width-erased runtime value).
+fn const_shift_declared_width(
+    e: &crate::ast::Expr,
+    consts: &HashMap<String, ConstVal>,
+) -> Option<u32> {
+    let is_int = |e: &crate::ast::Expr| {
+        let mut e = e;
+        while let ExprKind::Paren(inner) = &*e.kind {
+            e = inner;
+        }
+        matches!(&*e.kind, ExprKind::Int(_))
+    };
+    match &*e.kind {
+        ExprKind::Paren(inner) => const_shift_declared_width(inner, consts),
+        ExprKind::Cast { ty, .. } => exprs::cast_relabel_width(ty),
+        ExprKind::Unary {
+            op: crate::ast::UnaryOp::BitNot,
+            expr,
+        } => const_shift_declared_width(expr, consts),
+        ExprKind::Binary {
+            op: crate::ast::BinaryOp::Shl | crate::ast::BinaryOp::Shr,
+            lhs,
+            ..
+        } => const_shift_declared_width(lhs, consts),
+        ExprKind::Binary {
+            op: crate::ast::BinaryOp::BitAnd | crate::ast::BinaryOp::BitOr | crate::ast::BinaryOp::BitXor,
+            lhs,
+            rhs,
+        } => match (is_int(lhs), is_int(rhs)) {
+            (true, true) => None,
+            (true, false) => const_shift_declared_width(rhs, consts),
+            (false, true) => const_shift_declared_width(lhs, consts),
+            (false, false) => Some(
+                const_shift_declared_width(lhs, consts)?
+                    .max(const_shift_declared_width(rhs, consts)?),
+            ),
+        },
+        ExprKind::Ident(id) => match &consts.get(&id.name)?.provenance {
+            ConstProvenance::Typed(IrType::UInt(Some(w)) | IrType::SInt(Some(w))) => Some(*w),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Declared signedness of a `const` initializer operand, for the
+/// mixed-signedness rule (owner decision D1, R16 hunt 1): `Some` only for
+/// an `as uint/sint<N>` cast, a reference to a TYPED constant, and
+/// arithmetic over such operands. Untyped literals and untyped constants
+/// have no declared signedness and adapt to their peer.
+fn const_declared_signedness(
+    e: &crate::ast::Expr,
+    consts: &HashMap<String, ConstVal>,
+) -> Option<bool> {
+    // An untyped literal tree adapts to its peer unless it is negative,
+    // which makes it a signed value (owner decision, R16 review).
+    if let Some(value) = const_untyped_value(e, consts) {
+        return (value < 0).then_some(true);
+    }
+    const_typed_signedness(e, consts)
+}
+
+/// The exact value of an untyped literal tree in a constant expression
+/// (integer literals, untyped constants, `-`, `~`, and the arithmetic,
+/// bitwise and shift operators over them); `None` when any leaf is typed or
+/// the tree is not of that shape. Its sign decides D1 (a negative one is a
+/// signed value), and it must fit the typed peer it adapts to.
+fn const_untyped_exact(
+    e: &crate::ast::Expr,
+    consts: &HashMap<String, ConstVal>,
+) -> Option<ExactInt> {
+    use crate::ast::{BinaryOp, UnaryOp};
+    match &*e.kind {
+        ExprKind::Paren(inner) => const_untyped_exact(inner, consts),
+        ExprKind::Int(text) => match exprs::parse_int_literal(text) {
+            Some(v) => Some(ExactInt::from_bits(v, v <= i64::MAX as u64)),
+            None => exprs::parse_wide_int_literal(text).map(|w| ExactInt::from_words(&w)),
+        },
+        ExprKind::Ident(id) => {
+            let c = consts.get(&id.name)?;
+            matches!(c.provenance, ConstProvenance::Untyped).then(|| c.exact.clone())
+        }
+        ExprKind::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => Some(const_untyped_exact(expr, consts)?.neg()),
+        ExprKind::Unary {
+            op: UnaryOp::BitNot,
+            expr,
+        } => Some(const_untyped_exact(expr, consts)?.not()),
+        ExprKind::Binary { op, lhs, rhs } => {
+            let (x, y) = (
+                const_untyped_exact(lhs, consts)?,
+                const_untyped_exact(rhs, consts)?,
+            );
+            Some(match op {
+                BinaryOp::Add => x.add(&y),
+                BinaryOp::Sub => x.sub(&y),
+                BinaryOp::Mul => x.mul(&y),
+                BinaryOp::Div => x.div_rem(&y)?.0,
+                BinaryOp::Mod => x.div_rem(&y)?.1,
+                BinaryOp::BitAnd => x.and(&y),
+                BinaryOp::BitOr => x.or(&y),
+                BinaryOp::BitXor => x.xor(&y),
+                BinaryOp::Shl => x.shl(y.to_u32().filter(|n| *n <= crate::MAX_WIDTH_METHOD_BITS)?),
+                BinaryOp::Shr => x.shr(y.to_u32()?),
+                _ => return None,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn const_untyped_value(e: &crate::ast::Expr, consts: &HashMap<String, ConstVal>) -> Option<i128> {
+    const_untyped_exact(e, consts)?.to_i128()
+}
+
+/// Strict fit in a constant expression: an untyped literal operand (or
+/// conditional arm) adapts to a typed peer only when its exact value fits
+/// the peer's type.
+fn const_reject_literal_misfit(
+    what: &str,
+    l: &crate::ast::Expr,
+    r: &crate::ast::Expr,
+    consts: &HashMap<String, ConstVal>,
+) -> Result<(), ConstFoldErr> {
+    for (lit, peer) in [(l, r), (r, l)] {
+        let Some(v) = const_untyped_exact(lit, consts) else {
+            continue;
+        };
+        if const_untyped_exact(peer, consts).is_some() {
+            continue;
+        }
+        let (Some(signed), Some((w, true))) = (
+            const_typed_signedness(peer, consts),
+            const_arch_width(peer, consts, true),
+        ) else {
+            continue;
+        };
+        // `+ - *` widen per ARCH: the literal contributes its own value
+        // bits and need only match the peer's signedness (D1 judges that).
+        if ["`+`", "`-`", "`*`"]
+            .iter()
+            .any(|op| what == format!("operator {op}"))
+        {
+            continue;
+        }
+        if !v.fits(w, signed) {
+            return Err(FoldInvalid(format!(
+                "{what}: the untyped literal value {v} does not fit its operand's type {} in \
+                 a constant expression. An untyped literal adapts to its peer only when its \
+                 value fits — write a value that fits, or convert explicitly with `as sint<N>` \
+                 / `as uint<N>`.",
+                exprs::scalar_range_spelling(w, signed)
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn const_typed_signedness(
+    e: &crate::ast::Expr,
+    consts: &HashMap<String, ConstVal>,
+) -> Option<bool> {
+    use crate::ast::{BinaryOp, BuiltinTy, TypeExpr, UnaryOp};
+    let const_declared_signedness = const_typed_signedness;
+    match &*e.kind {
+        ExprKind::Paren(inner) => const_declared_signedness(inner, consts),
+        ExprKind::Cast { ty, .. } => match ty {
+            TypeExpr::Builtin {
+                name: BuiltinTy::SInt | BuiltinTy::SIntCap,
+                ..
+            } => Some(true),
+            TypeExpr::Builtin {
+                name: BuiltinTy::UInt | BuiltinTy::UIntCap | BuiltinTy::Bits,
+                ..
+            } => Some(false),
+            _ => None,
+        },
+        ExprKind::Ident(id) => match &consts.get(&id.name)?.provenance {
+            ConstProvenance::Typed(IrType::SInt(_)) => Some(true),
+            ConstProvenance::Typed(IrType::UInt(_)) => Some(false),
+            _ => None,
+        },
+        ExprKind::Unary {
+            op: UnaryOp::Neg | UnaryOp::BitNot,
+            expr,
+        } => const_declared_signedness(expr, consts),
+        ExprKind::Binary {
+            op: BinaryOp::Shl | BinaryOp::Shr,
+            lhs,
+            ..
+        } => const_declared_signedness(lhs, consts),
+        ExprKind::Binary {
+            op:
+                BinaryOp::Add
+                | BinaryOp::Sub
+                | BinaryOp::Mul
+                | BinaryOp::Div
+                | BinaryOp::Mod
+                | BinaryOp::BitAnd
+                | BinaryOp::BitOr
+                | BinaryOp::BitXor,
+            lhs,
+            rhs,
+        } => const_declared_signedness(lhs, consts).or(const_declared_signedness(rhs, consts)),
+        ExprKind::Binary {
+            op: BinaryOp::AddWrap | BinaryOp::SubWrap | BinaryOp::MulWrap,
+            ..
+        } => Some(false),
+        _ => None,
+    }
+}
+
+/// ARCH-style static width of a `const` initializer (owner decision D2):
+/// `Some((width, typed))`, where `typed` is false for an untyped literal
+/// tree (its width is the bits of its value). `None` when a leaf has no
+/// declared width (an untyped constant reference, a call).
+fn const_arch_width(
+    e: &crate::ast::Expr,
+    consts: &HashMap<String, ConstVal>,
+    widen: bool,
+) -> Option<(u32, bool)> {
+    use crate::ast::BinaryOp;
+    let const_arch_width = |e, consts| const_arch_width(e, consts, widen);
+    match &*e.kind {
+        ExprKind::Paren(inner) => const_arch_width(inner, consts),
+        ExprKind::Int(s) => {
+            let v = exprs::parse_int_literal(s.as_str())?;
+            Some(((64 - v.leading_zeros()).max(1), false))
+        }
+        ExprKind::Cast { ty, .. } => exprs::cast_relabel_width(ty).map(|w| (w, true)),
+        ExprKind::Ident(id) => consts.get(&id.name)?.declared_width().map(|w| (w, true)),
+        ExprKind::Unary {
+            op: crate::ast::UnaryOp::Neg | crate::ast::UnaryOp::BitNot,
+            expr,
+        } => const_arch_width(expr, consts),
+        ExprKind::Binary { op, lhs, rhs } => {
+            let (lw, lt) = const_arch_width(lhs, consts)?;
+            if matches!(op, BinaryOp::Shl | BinaryOp::Shr) {
+                return Some((lw, lt));
+            }
+            let (rw, rt) = const_arch_width(rhs, consts)?;
+            let width = match op {
+                BinaryOp::Add | BinaryOp::Sub if widen => lw.max(rw) + 1,
+                BinaryOp::Mul if widen => lw + rw,
+                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul => lw.max(rw),
+                BinaryOp::Div | BinaryOp::Mod => lw,
+                BinaryOp::BitOr
+                | BinaryOp::BitXor
+                | BinaryOp::AddWrap
+                | BinaryOp::SubWrap
+                | BinaryOp::MulWrap => lw.max(rw),
+                BinaryOp::BitAnd => lw.min(rw),
+                _ => return None,
+            };
+            Some((width, lt || rt))
+        }
+        _ => None,
+    }
+}
+
 /// Const-fold a file-scope `const` initializer expression, resolving
 /// identifiers against `consts` (earlier `const` values and enum-
 /// variant indices, both in source order; `self_name` is the constant
@@ -497,7 +809,56 @@ pub(crate) fn fold_const(
     consts: &HashMap<String, ConstVal>,
     self_name: &str,
 ) -> Result<ConstVal, ConstFoldErr> {
+    // Constants fold exactly, but these callers (lengths, addresses,
+    // bounds, field defaults) consume a 64-bit scalar, so a value outside
+    // the 64-bit carrier stays outside their domain.
+    let v = fold_const_inner(e, consts, self_name, None, &mut Vec::new())?;
+    if !(v.exact.fits_i64() || v.exact.fits_u64()) {
+        return Err(ConstFoldErr::Unsupported(format!(
+            "the value {} is outside the 64-bit constant-evaluation domain",
+            v.exact
+        )));
+    }
+    Ok(v)
+}
+
+/// `fold_const` without the 64-bit domain gate: the exact value of a
+/// `const` initializer, however wide.
+pub(crate) fn fold_const_exact(
+    e: &crate::ast::Expr,
+    consts: &HashMap<String, ConstVal>,
+    self_name: &str,
+) -> Result<ConstVal, ConstFoldErr> {
     fold_const_inner(e, consts, self_name, None, &mut Vec::new())
+}
+
+/// Source scalar literals retain their declared width. Dimension expressions
+/// use literal values without changing the backend constant evaluator's scope.
+pub(crate) fn fold_source_scalar(
+    e: &crate::ast::Expr,
+    consts: &HashMap<String, ConstVal>,
+    name: &str,
+) -> Result<ConstVal, ConstFoldErr> {
+    if let crate::ast::ExprKind::Int(s) = e.kind.as_ref() {
+        if let Some((width, bits)) = exprs::parse_sized_int_literal_with_width(s) {
+            return Ok(ConstVal::typed(bits, IrType::UInt(Some(width))));
+        }
+    }
+    fold_const_exact(&sized_literals_as_values(e), consts, name)
+}
+
+/// Evaluate a source constant without constructing or validating backend IR.
+pub(crate) fn fold_source_const(
+    e: &crate::ast::Expr,
+    consts: &HashMap<String, ConstVal>,
+    name: &str,
+    functions: &HashMap<String, crate::ast::FunctionDecl>,
+) -> Result<ConstVal, ConstFoldErr> {
+    let registry = helpers::HelperRegistry::for_source_constants(functions.values());
+    // Constants treat sized literal spellings as values, matching the
+    // existing constant declaration rules; procedural literals retain widths.
+    let value = sized_literals_as_values(e);
+    fold_const_with_helpers(&value, consts, name, &registry)
 }
 
 fn fold_const_with_helpers(
@@ -667,16 +1028,19 @@ fn const_expr_scalar_shape(
     };
     match &*e.kind {
         ExprKind::Paren(inner) => const_expr_scalar_shape(inner, consts, helpers),
-        ExprKind::Int(text) => exprs::parse_int_literal(text)
-            .map(|value| ConstScalarShape {
+        ExprKind::Int(text) => match exprs::parse_int_literal(text) {
+            Some(value) => Ok(ConstScalarShape {
                 signed: value <= i64::MAX as u64,
                 boolean: false,
-            })
-            .ok_or_else(|| {
-                ConstFoldErr::Unsupported(format!(
-                    "the integer literal `{text}` does not fit the 64-bit constant-evaluation domain"
-                ))
             }),
+            None if exprs::parse_wide_int_literal(text).is_some() => Ok(ConstScalarShape {
+                signed: false,
+                boolean: false,
+            }),
+            None => Err(ConstFoldErr::Unsupported(format!(
+                "the integer literal `{text}` is not a constant integer"
+            ))),
+        },
         ExprKind::Bool(_) => Ok(ConstScalarShape {
             signed: true,
             boolean: true,
@@ -692,10 +1056,9 @@ fn const_expr_scalar_shape(
             // Casts do not evaluate their operand in an unselected arm,
             // but C++ still resolves and type-checks it.
             const_expr_scalar_shape(expr, consts, helpers)?;
-            if !exprs::cast_relabel_width(ty).is_some_and(|width| width <= 64) {
+            if exprs::cast_relabel_width(ty).is_none() {
                 return Err(ConstFoldErr::Unsupported(
-                    "`as` casts outside scalar uint/sint/bits (≤ 64 bits) in a constant expression"
-                        .into(),
+                    "`as` casts outside scalar uint/sint/bits in a constant expression".into(),
                 ));
             };
             Ok(ConstScalarShape {
@@ -721,6 +1084,9 @@ fn const_expr_scalar_shape(
             }
         }
         ExprKind::Binary { op, lhs, rhs } => {
+            if *op == BinaryOp::Ashr {
+                return Err(FoldInvalid("`>>>` requires --integer-semantics sv".into()));
+            }
             let lhs = const_expr_scalar_shape(lhs, consts, helpers)?;
             let rhs = const_expr_scalar_shape(rhs, consts, helpers)?;
             if matches!(
@@ -742,6 +1108,15 @@ fn const_expr_scalar_shape(
                 })
             } else if matches!(op, BinaryOp::Shl | BinaryOp::Shr) {
                 Ok(lhs)
+            } else if matches!(op, BinaryOp::AddWrap | BinaryOp::SubWrap | BinaryOp::MulWrap) {
+                // Wrapping arithmetic is an unsigned low-width residue even
+                // when both operands originate as signed literals. Keep this
+                // in the shape pass so a surrounding constant ternary uses
+                // the same common type as numeric folding.
+                Ok(ConstScalarShape {
+                    signed: false,
+                    boolean: false,
+                })
             } else {
                 Ok(common(lhs, rhs))
             }
@@ -816,12 +1191,22 @@ fn check_const_helper_abi_type(
 ) -> Result<ConstVal, String> {
     use crate::ast::{BuiltinTy, TypeExpr};
     let value = check_const_decl_type(ty, value)?;
+    // An untyped helper slot is a `uint64_t`; the value must fit it
+    // (strict fit — no pattern is reinterpreted).
     let Some(TypeExpr::Builtin { name, .. }) = ty else {
-        return Ok(ConstVal {
-            bits: value.bits,
-            signed: false,
-            provenance: value.provenance,
-        });
+        if !value.exact.fits(64, false) {
+            return Err(format!(
+                "value {} does not fit the helper's untyped slot (`uint64`, range 0..={})",
+                value.exact,
+                u64::MAX
+            ));
+        }
+        return Ok(ConstVal::from_exact(
+            value.exact,
+            None,
+            false,
+            value.provenance,
+        ));
     };
     let signed = match name {
         BuiltinTy::UInt
@@ -835,11 +1220,14 @@ fn check_const_helper_abi_type(
         BuiltinTy::SInt | BuiltinTy::SIntCap => true,
         _ => return Ok(value),
     };
-    Ok(ConstVal {
-        bits: value.bits,
+    // The value already fits the slot (strict fit), so no pattern is
+    // reinterpreted at the helper ABI.
+    Ok(ConstVal::from_exact(
+        value.exact,
+        value.width,
         signed,
-        provenance: value.provenance,
-    })
+        value.provenance,
+    ))
 }
 
 fn fold_const_inner(
@@ -859,13 +1247,29 @@ fn fold_const_inner(
         ExprKind::Int(s) => match exprs::parse_int_literal(s) {
             // Decimal literals above i64::MAX are unsigned, like C++.
             Some(v) => Ok(ConstVal::untyped(v, v <= i64::MAX as u64)),
-            None => Err(ConstFoldErr::Unsupported(format!(
-                "the integer literal `{s}` does not fit the 64-bit constant-evaluation domain"
-            ))),
+            None => match exprs::parse_wide_int_literal(s) {
+                Some(words) => Ok(ConstVal::from_exact(
+                    ExactInt::from_words(&words),
+                    None,
+                    false,
+                    ConstProvenance::Untyped,
+                )),
+                None => Err(ConstFoldErr::Unsupported(format!(
+                    "the integer literal `{s}` is not a constant integer"
+                ))),
+            },
         },
         ExprKind::Bool(b) => boolean(*b),
         ExprKind::Ident(id) => match consts.get(&id.name) {
-            Some(v) => Ok(v.clone()),
+            Some(v) => Ok(match &v.provenance {
+                // An untyped constant (or enum value) contributes its
+                // value's bits, like a literal (spec D2).
+                ConstProvenance::Untyped | ConstProvenance::EnumVariant => ConstVal {
+                    width: None,
+                    ..v.clone()
+                },
+                _ => v.clone(),
+            }),
             None if id.name == self_name => Err(FoldInvalid(format!(
                 "references itself — `const {self_name}` is a dependency cycle",
             ))),
@@ -888,21 +1292,17 @@ fn fold_const_inner(
                 id.name
             ))),
         },
-        // `expr as uint<W>` / `as sint<W>` / `as bits<W>` (W ≤ 64) is a
-        // signedness relabel with the value unchanged — the same
-        // semantics the runtime lowering gives casts (`cast_relabel_width`)
-        // and v1's `((uint64_t)(expr))` emission at 64-bit rank.
+        // `expr as uint<W>` / `as sint<W>` / `as bits<W>` (W ≤ 64) is the
+        // `W`-bit value of the operand's bit pattern — the same semantics
+        // the runtime lowering gives casts (`cast_relabel_width`): `as
+        // uint<W>` keeps the low `W` bits, `as sint<W>` keeps them and
+        // sign-extends from bit `W - 1`.
         ExprKind::Cast { expr, ty } => {
-            // The runtime relabel helper accepts widths up to 128, but
-            // the const fold's value domain is 64-bit — gate at 64 so
-            // the accepted subset matches the documented one.
-            if !exprs::cast_relabel_width(ty).is_some_and(|w| w <= 64) {
+            let Some(width) = exprs::cast_relabel_width(ty) else {
                 return Err(ConstFoldErr::Unsupported(
-                    "`as` casts outside scalar uint/sint/bits (≤ 64 bits) in a \
-                     constant expression"
-                        .into(),
+                    "`as` casts outside scalar uint/sint/bits in a constant expression".into(),
                 ));
-            }
+            };
             let v = fold_const_inner(expr, consts, self_name, helpers, call_stack)?;
             let signed = matches!(
                 ty,
@@ -911,194 +1311,151 @@ fn fold_const_inner(
                     ..
                 }
             );
-            Ok(ConstVal::untyped(v.bits, signed))
+            Ok(ConstVal::from_exact(
+                v.exact.normalize(width, signed),
+                Some(width),
+                signed,
+                ConstProvenance::Untyped,
+            ))
         }
         ExprKind::Unary { op, expr } => {
             let v = fold_const_inner(expr, consts, self_name, helpers, call_stack)?;
+            // A typed value is normalized at its width; an untyped literal is
+            // an exact integer (negating one gives a negative, signed value).
+            let finish = |exact: ExactInt, provenance| {
+                Ok(match v.width {
+                    Some(w) => ConstVal::from_exact(
+                        exact.normalize(w, v.signed),
+                        v.width,
+                        v.signed,
+                        provenance,
+                    ),
+                    None => {
+                        let signed = v.signed || exact.is_negative();
+                        ConstVal::from_exact(exact, None, signed, provenance)
+                    }
+                })
+            };
             match op {
-                UnaryOp::Neg => Ok(ConstVal::untyped(
-                    v.bits.wrapping_neg(),
-                    // C++: negating an unsigned value stays unsigned.
+                UnaryOp::Neg => finish(v.exact.neg(), ConstProvenance::Untyped),
+                UnaryOp::Not | UnaryOp::NotKw => boolean(v.exact.is_zero()),
+                UnaryOp::BitNot if v.is_boolean_kind() => Ok(ConstVal::from_exact(
+                    v.exact.not(),
+                    None,
                     v.signed,
+                    ConstProvenance::UntypedBool,
                 )),
-                UnaryOp::Not | UnaryOp::NotKw => boolean(v.bits == 0),
-                UnaryOp::BitNot if v.is_boolean_kind() => Ok(ConstVal {
-                    bits: !v.bits,
-                    signed: v.signed,
-                    provenance: ConstProvenance::UntypedBool,
-                }),
-                UnaryOp::BitNot => Ok(ConstVal::untyped(!v.bits, v.signed)),
+                UnaryOp::BitNot => finish(v.exact.not(), ConstProvenance::Untyped),
             }
         }
         ExprKind::Binary { op, lhs, rhs } => {
+            if *op == BinaryOp::Ashr {
+                return Err(FoldInvalid("`>>>` requires --integer-semantics sv".into()));
+            }
             let a = fold_const_inner(lhs, consts, self_name, helpers, call_stack)?;
+            // Logical operators are short-circuiting expressions. Validate the
+            // RHS shape before deciding whether to evaluate it, so unresolved
+            // names and unsupported forms still produce diagnostics while
+            // arithmetic errors in an unreachable arm remain unobservable.
+            if matches!(
+                op,
+                BinaryOp::AndAnd | BinaryOp::AndKw | BinaryOp::OrOr | BinaryOp::OrKw
+            ) {
+                const_expr_scalar_shape(rhs, consts, helpers)?;
+                let lhs_true = !a.exact.is_zero();
+                let short_circuits = match op {
+                    BinaryOp::AndAnd | BinaryOp::AndKw => !lhs_true,
+                    BinaryOp::OrOr | BinaryOp::OrKw => lhs_true,
+                    _ => unreachable!(),
+                };
+                if short_circuits {
+                    return boolean(matches!(op, BinaryOp::OrOr | BinaryOp::OrKw));
+                }
+            }
             let b = fold_const_inner(rhs, consts, self_name, helpers, call_stack)?;
-            // C++ usual arithmetic conversions at rank 64: the result
-            // (and the comparison/division domain) is signed only when
-            // both operands are.
-            let signed = a.signed && b.signed;
-            let arith = |bits: u64| Ok(ConstVal::untyped(bits, signed));
-            // Shift-amount validation shared by `<<`/`>>`. v1 forwards
-            // the raw expression to C++, where an out-of-range amount
-            // is UB — reject loudly instead of silently masking.
-            let shift_amount = |b: ConstVal| -> Result<u32, ConstFoldErr> {
-                if b.is_negative() {
-                    return Err(FoldInvalid(format!(
-                        "negative shift amount ({})",
-                        b.as_i64()
-                    )));
-                }
-                if b.bits >= 64 {
-                    return Err(FoldInvalid(format!(
-                        "shift amount {} is out of range (constant evaluation \
-                         is 64-bit; shift amounts must be 0..=63)",
-                        b.bits
-                    )));
-                }
-                Ok(b.bits as u32)
-            };
-            match op {
-                BinaryOp::Add => arith(a.bits.wrapping_add(b.bits)),
-                BinaryOp::Sub => arith(a.bits.wrapping_sub(b.bits)),
-                BinaryOp::Mul => arith(a.bits.wrapping_mul(b.bits)),
-                BinaryOp::AddWrap | BinaryOp::SubWrap | BinaryOp::MulWrap => {
-                    // Fold at `max(W(lhs), W(rhs))` per spec §2.4. The
-                    // widths come from the operand *expressions* — a
-                    // literal is self-sized, an `as uint<W>` cast carries
-                    // W — which is the same best-effort rule v1 applies
-                    // when it emits the mask into the `constexpr`
-                    // initializer, so the two backends now accept and
-                    // fold the same set. An operand whose width is not
-                    // statically known (a `const` reference, whose
-                    // declared type this table does not carry) still
-                    // cannot be folded, and v1 rejects it too.
-                    let (wl, wr) = (
-                        const_operand_width(lhs, consts),
-                        const_operand_width(rhs, consts),
-                    );
-                    let (Some(wl), Some(wr)) = (wl, wr) else {
+            if !matches!(
+                op,
+                BinaryOp::Shl
+                    | BinaryOp::Shr
+                    | BinaryOp::AndAnd
+                    | BinaryOp::AndKw
+                    | BinaryOp::OrOr
+                    | BinaryOp::OrKw
+            ) {
+                if let (Some(ls), Some(rs)) = (
+                    const_declared_signedness(lhs, consts),
+                    const_declared_signedness(rhs, consts),
+                ) {
+                    if ls != rs {
+                        let side = |signed: bool| if signed { "signed" } else { "unsigned" };
                         return Err(FoldInvalid(format!(
-                            "the wrapping `{}` operator needs both operands to have a \
+                            "operator `{}` mixes signed and unsigned operands in a \
+                                 constant expression (left is {}, right is {}). Signed and \
+                                 unsigned values never combine implicitly — convert one \
+                                 operand explicitly with `as sint<N>` or `as uint<N>`.",
+                            crate::pretty::binary_op_str(*op),
+                            side(ls),
+                            side(rs),
+                        )));
+                    }
+                }
+            }
+            if !matches!(
+                op,
+                BinaryOp::Shl
+                    | BinaryOp::Shr
+                    | BinaryOp::AndAnd
+                    | BinaryOp::AndKw
+                    | BinaryOp::OrOr
+                    | BinaryOp::OrKw
+                    | BinaryOp::AddWrap
+                    | BinaryOp::SubWrap
+                    | BinaryOp::MulWrap
+            ) {
+                const_reject_literal_misfit(
+                    &format!("operator `{}`", crate::pretty::binary_op_str(*op)),
+                    lhs,
+                    rhs,
+                    consts,
+                )?;
+            }
+            let wrap_width = if matches!(
+                op,
+                BinaryOp::AddWrap | BinaryOp::SubWrap | BinaryOp::MulWrap
+            ) {
+                let (wl, wr) = (
+                    const_operand_width(lhs, consts),
+                    const_operand_width(rhs, consts),
+                );
+                let (Some(wl), Some(wr)) = (wl, wr) else {
+                    return Err(FoldInvalid(format!(
+                        "the wrapping `{}` operator needs both operands to have a \
                              statically known bit-width so its §2.4 mask is defined \
                              (left is {}, right is {}). Use an integer literal or an \
                              `as uint<N>` cast for the operand(s), or spell the mask \
                              explicitly with the plain operator.",
-                            match op {
-                                BinaryOp::SubWrap => "-%",
-                                BinaryOp::MulWrap => "*%",
-                                _ => "+%",
-                            },
-                            if wl.is_some() { "known" } else { "unknown" },
-                            if wr.is_some() { "known" } else { "unknown" },
-                        )));
-                    };
-                    let width = wl.max(wr);
-                    if width > 64 {
-                        return Err(FoldInvalid(format!(
-                            "the wrapping operators are evaluable in a constant \
-                             initializer only up to 64 bits (this one masks to \
-                             {width})"
-                        )));
-                    }
-                    let raw = match op {
-                        BinaryOp::SubWrap => a.bits.wrapping_sub(b.bits),
-                        BinaryOp::MulWrap => a.bits.wrapping_mul(b.bits),
-                        _ => a.bits.wrapping_add(b.bits),
-                    };
-                    let masked = if width == 64 {
-                        raw
-                    } else {
-                        raw & ((1u64 << width) - 1)
-                    };
-                    // The residue is unsigned (§2.4), regardless of the
-                    // operands' signedness.
-                    Ok(ConstVal::untyped(masked, false))
-                }
-                BinaryOp::Div | BinaryOp::Mod => {
-                    let is_div = matches!(op, BinaryOp::Div);
-                    let label = if is_div { "division" } else { "modulo" };
-                    if b.bits == 0 {
-                        return Err(FoldInvalid(format!("{label} by zero")));
-                    }
-                    if signed {
-                        if a.as_i64() == i64::MIN && b.as_i64() == -1 {
-                            return Err(FoldInvalid(format!(
-                                "signed {label} overflow ({} / -1 exceeds the \
-                                 64-bit constant-evaluation domain)",
-                                i64::MIN
-                            )));
-                        }
-                        let r = if is_div {
-                            a.as_i64().wrapping_div(b.as_i64())
-                        } else {
-                            a.as_i64().wrapping_rem(b.as_i64())
-                        };
-                        arith(r as u64)
-                    } else if is_div {
-                        arith(a.bits / b.bits)
-                    } else {
-                        arith(a.bits % b.bits)
-                    }
-                }
-                BinaryOp::Shl => {
-                    let n = shift_amount(b)?;
-                    // C++: the result's signedness is the (promoted)
-                    // left operand's, not the pair's.
-                    Ok(ConstVal::untyped(a.bits << n, a.signed))
-                }
-                BinaryOp::Shr => {
-                    let n = shift_amount(b)?;
-                    let bits = if a.signed {
-                        // Arithmetic shift for signed operands — what
-                        // v1's `int64_t` constexpr evaluation does.
-                        (a.as_i64() >> n) as u64
-                    } else {
-                        a.bits >> n
-                    };
-                    Ok(ConstVal::untyped(bits, a.signed))
-                }
-                BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor
-                    if a.is_boolean_kind() && b.is_boolean_kind() =>
-                {
-                    let bits = match op {
-                        BinaryOp::BitAnd => a.bits & b.bits,
-                        BinaryOp::BitOr => a.bits | b.bits,
-                        _ => a.bits ^ b.bits,
-                    };
-                    Ok(ConstVal::boolean(bits != 0))
-                }
-                BinaryOp::BitAnd => arith(a.bits & b.bits),
-                BinaryOp::BitOr => arith(a.bits | b.bits),
-                BinaryOp::BitXor => arith(a.bits ^ b.bits),
-                BinaryOp::Eq => boolean(a.bits == b.bits),
-                BinaryOp::Ne => boolean(a.bits != b.bits),
-                BinaryOp::Lt => boolean(if signed {
-                    a.as_i64() < b.as_i64()
-                } else {
-                    a.bits < b.bits
-                }),
-                BinaryOp::Le => boolean(if signed {
-                    a.as_i64() <= b.as_i64()
-                } else {
-                    a.bits <= b.bits
-                }),
-                BinaryOp::Gt => boolean(if signed {
-                    a.as_i64() > b.as_i64()
-                } else {
-                    a.bits > b.bits
-                }),
-                BinaryOp::Ge => boolean(if signed {
-                    a.as_i64() >= b.as_i64()
-                } else {
-                    a.bits >= b.bits
-                }),
-                BinaryOp::AndAnd | BinaryOp::AndKw => boolean(a.bits != 0 && b.bits != 0),
-                BinaryOp::OrOr | BinaryOp::OrKw => boolean(a.bits != 0 || b.bits != 0),
-                _ => Err(ConstFoldErr::Unsupported(format!(
-                    "the `{op:?}` operator in a constant expression"
-                ))),
-            }
+                        match op {
+                            BinaryOp::SubWrap => "-%",
+                            BinaryOp::MulWrap => "*%",
+                            _ => "+%",
+                        },
+                        if wl.is_some() { "known" } else { "unknown" },
+                        if wr.is_some() { "known" } else { "unknown" },
+                    )));
+                };
+                Some(wl.max(wr))
+            } else {
+                None
+            };
+            // A shift keeps its left operand's declared width (the runtime
+            // rule): a `<<` whose left operand is a typed constant or a cast
+            // of `W < 64` bits drops the bits shifted past `W`.
+            let shl_width = matches!(op, BinaryOp::Shl)
+                .then(|| const_shift_declared_width(lhs, consts))
+                .flatten();
+            fold_const_binary(*op, &a, &b, wrap_width, shl_width)
         }
+
         ExprKind::Ternary {
             cond,
             then_branch,
@@ -1108,6 +1465,21 @@ fn fold_const_inner(
             // only fold the selected arm. Besides preserving ordinary
             // truthiness, this keeps an invalid expression in the unchosen
             // arm (for example division by zero) from becoming observable.
+            if let (Some(ts), Some(es)) = (
+                const_declared_signedness(then_branch, consts),
+                const_declared_signedness(else_branch, consts),
+            ) {
+                if ts != es {
+                    return Err(FoldInvalid(
+                        "the arms of a conditional `? :` mix signed and unsigned values in a \
+                         constant expression. Signed and unsigned values never combine \
+                         implicitly — convert one arm explicitly with `as sint<N>` or \
+                         `as uint<N>`."
+                            .to_string(),
+                    ));
+                }
+            }
+            const_reject_literal_misfit("a conditional `? :`", then_branch, else_branch, consts)?;
             let then_shape = const_expr_scalar_shape(then_branch, consts, helpers)?;
             let else_shape = const_expr_scalar_shape(else_branch, consts, helpers)?;
             let result_shape = ConstScalarShape {
@@ -1115,13 +1487,34 @@ fn fold_const_inner(
                 boolean: then_shape.boolean && else_shape.boolean,
             };
             let cond = fold_const_inner(cond, consts, self_name, helpers, call_stack)?;
-            let selected = if cond.bits != 0 {
+            let selected = if !cond.exact.is_zero() {
                 then_branch
             } else {
                 else_branch
             };
             let mut value = fold_const_inner(selected, consts, self_name, helpers, call_stack)?;
+            // The conditional's width is the wider arm's (a typed arm keeps
+            // the result typed); the unselected arm is sized, not evaluated.
+            let other = if std::ptr::eq(selected, then_branch) {
+                else_branch
+            } else {
+                then_branch
+            };
+            let other_width =
+                const_arch_width(other, consts, true).and_then(|(w, typed)| typed.then_some(w));
+            value.width = match (value.width, other_width) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b.max(value.exact.literal_width())),
+                (None, None) => None,
+            };
             value.signed = result_shape.signed;
+            if !value.signed && !result_shape.boolean {
+                if let Some(w) = value.width {
+                    value.exact = value.exact.mod_pow2(w);
+                    value.bits = value.exact.low_u64();
+                }
+            }
             value.provenance = if result_shape.boolean {
                 ConstProvenance::UntypedBool
             } else {
@@ -1213,26 +1606,238 @@ fn fold_const_inner(
     }
 }
 
+/// One binary operator of the constant evaluator, exact at ARCH result
+/// widths (spec: result widths of binary operators), so a constant agrees
+/// with the same expression evaluated at runtime. `+ - *` never wrap; an
+/// unsigned result is its result-width pattern (`uint<64>(0) - 15` is
+/// `2**65 - 15`); an untyped literal operand contributes its value's bits
+/// and adapts to its peer's signedness.
+fn fold_const_binary(
+    op: crate::ast::BinaryOp,
+    a: &ConstVal,
+    b: &ConstVal,
+    wrap_width: Option<u32>,
+    shl_width: Option<u32>,
+) -> Result<ConstVal, ConstFoldErr> {
+    use crate::ast::BinaryOp;
+    let boolean = |x: bool| Ok(ConstVal::boolean(x));
+    let (x, y) = (&a.exact, &b.exact);
+    let (la, lb) = (a.is_literal(), b.is_literal());
+    let (wa, wb) = (a.operand_width(), b.operand_width());
+    let label = if matches!(op, BinaryOp::Div) {
+        "division"
+    } else {
+        "modulo"
+    };
+    match op {
+        BinaryOp::Eq => return boolean(x == y),
+        BinaryOp::Ne => return boolean(x != y),
+        BinaryOp::Lt => return boolean(x < y),
+        BinaryOp::Le => return boolean(x <= y),
+        BinaryOp::Gt => return boolean(x > y),
+        BinaryOp::Ge => return boolean(x >= y),
+        BinaryOp::AndAnd | BinaryOp::AndKw => return boolean(!x.is_zero() && !y.is_zero()),
+        BinaryOp::OrOr | BinaryOp::OrKw => return boolean(!x.is_zero() || !y.is_zero()),
+        BinaryOp::AddWrap | BinaryOp::SubWrap | BinaryOp::MulWrap => {
+            let w = wrap_width.expect("validated by the caller");
+            let (p, q) = (x.mod_pow2(w), y.mod_pow2(w));
+            let raw = match op {
+                BinaryOp::SubWrap => p.sub(&q),
+                BinaryOp::MulWrap => p.mul(&q),
+                _ => p.add(&q),
+            };
+            return Ok(ConstVal::from_exact(
+                raw.mod_pow2(w),
+                Some(w),
+                false,
+                ConstProvenance::Untyped,
+            ));
+        }
+        BinaryOp::Shl | BinaryOp::Shr => {
+            if y.is_negative() {
+                return Err(FoldInvalid(format!("negative shift amount ({y})")));
+            }
+            // A literal-only shift is exact (lowering folds the same tree
+            // to the same value), up to the width-method bound; a typed
+            // left operand shifts at its width.
+            let carrier = if la {
+                crate::MAX_WIDTH_METHOD_BITS + 1
+            } else if a.is_boolean_kind() {
+                64
+            } else {
+                wa.max(64)
+            };
+            let Some(n) = y.to_u32().filter(|n| *n < carrier) else {
+                return Err(FoldInvalid(format!(
+                    "shift amount {y} is out of range (shift amounts must be 0..={})",
+                    carrier - 1
+                )));
+            };
+            let (exact, width) = if matches!(op, BinaryOp::Shl) && la {
+                // Exact: `3 << 63` is 3 * 2**63 and `(0 - 3) << 62` stays
+                // negative; strict fit then judges the destination.
+                let exact = x.shl(n);
+                let signed = exact.is_negative() || exact.fits_i64();
+                return Ok(ConstVal::from_exact(
+                    exact,
+                    None,
+                    signed,
+                    ConstProvenance::Untyped,
+                ));
+            } else if matches!(op, BinaryOp::Shl) {
+                let w = shl_width.filter(|w| *w < 64).unwrap_or(carrier);
+                (x.shl(n).normalize(w, a.signed), Some(w))
+            } else {
+                // `>>` is arithmetic for a signed value, logical for an
+                // unsigned one (whose exact value is non-negative).
+                (x.shr(n), a.width)
+            };
+            return Ok(ConstVal::from_exact(
+                exact,
+                width,
+                a.signed,
+                ConstProvenance::Untyped,
+            ));
+        }
+        _ => {}
+    }
+    // Arithmetic and bitwise: the ARCH result shape.
+    let (sa, sb) = ((!la).then_some(a.signed), (!lb).then_some(b.signed));
+    let width = match op {
+        BinaryOp::Add | BinaryOp::Sub => wa.max(wb) + 1,
+        BinaryOp::Mul => wa + wb,
+        BinaryOp::Div | BinaryOp::Mod => wa,
+        BinaryOp::BitOr | BinaryOp::BitXor => wa.max(wb),
+        BinaryOp::BitAnd => {
+            if wa < wb && sa != Some(true) {
+                wa
+            } else if wb < wa && sb != Some(true) {
+                wb
+            } else {
+                wa.max(wb)
+            }
+        }
+        _ => {
+            return Err(ConstFoldErr::Unsupported(format!(
+                "the `{op:?}` operator in a constant expression"
+            )))
+        }
+    };
+    let narrowing_mask = matches!(op, BinaryOp::BitAnd)
+        && ((wa < wb && sa != Some(true)) || (wb < wa && sb != Some(true)))
+        && (sa.is_some() || sb.is_some());
+    let signed = if narrowing_mask {
+        false
+    } else {
+        match (sa, sb) {
+            (Some(l), Some(r)) => l && r,
+            (Some(s), None) | (None, Some(s)) => s,
+            (None, None) => a.signed && b.signed,
+        }
+    };
+    let exact = match op {
+        BinaryOp::Add => x.add(y),
+        BinaryOp::Sub => x.sub(y),
+        BinaryOp::Mul => x.mul(y),
+        BinaryOp::Div | BinaryOp::Mod => {
+            if !la && signed && *x == ExactInt::pow2(wa - 1).neg() && *y == ExactInt::from_i128(-1)
+            {
+                return Err(FoldInvalid(format!(
+                    "signed {label} overflow (-2^{} / -1 does not fit `sint<{wa}>`)",
+                    wa - 1
+                )));
+            }
+            let Some((q, r)) = x.div_rem(y) else {
+                return Err(FoldInvalid(format!("{label} by zero")));
+            };
+            if matches!(op, BinaryOp::Div) {
+                q
+            } else {
+                r
+            }
+        }
+        BinaryOp::BitAnd => x.and(y),
+        BinaryOp::BitOr => x.or(y),
+        _ => x.xor(y),
+    };
+    let boolean_result = a.is_boolean_kind()
+        && b.is_boolean_kind()
+        && matches!(op, BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor);
+    if boolean_result {
+        return Ok(ConstVal::from_exact(
+            exact,
+            None,
+            true,
+            ConstProvenance::UntypedBool,
+        ));
+    }
+    if la && lb {
+        // An untyped literal tree is an exact integer.
+        let signed = signed || exact.is_negative();
+        return Ok(ConstVal::from_exact(
+            exact,
+            None,
+            signed,
+            ConstProvenance::Untyped,
+        ));
+    }
+    Ok(ConstVal::from_exact(
+        exact.normalize(width, signed),
+        Some(width),
+        signed,
+        ConstProvenance::Untyped,
+    ))
+}
+
+/// Owner decision D2 for a typed `const`: an initializer built from typed
+/// operands carries its ARCH result width, and a declared type narrower
+/// than that is the ordinary narrowing error. An untyped literal
+/// initializer is range-checked by `check_const_decl_type` instead.
+fn check_const_result_width(
+    ty: Option<&crate::ast::TypeExpr>,
+    value: &crate::ast::Expr,
+    consts: &HashMap<String, ConstVal>,
+) -> Result<(), ConstFoldErr> {
+    let Some(dw) = ty.and_then(exprs::cast_relabel_width) else {
+        return Ok(());
+    };
+    match const_arch_width(value, consts, true) {
+        Some((rw, true)) if rw > dw => Err(FoldInvalid(format!(
+            "the initializer is a {rw}-bit value (spec §2.4 result widths: `+`/`-` add \
+             one bit to the wider operand, `*` sums the operand widths), but the constant \
+             is declared {dw} bits. Widths must not shrink implicitly — use a wrapping \
+             operator (`+%`, `-%`, `*%`), an explicit `as uint<{dw}>` / `as sint<{dw}>` \
+             cast, or widen the declaration."
+        ))),
+        _ => Ok(()),
+    }
+}
+
 /// Check the folded value against the declared type and retain that exact
-/// scalar type for later substitution. Widths below 64 are *validated*, not truncated: v1
-/// stores every ≤64-bit const in a 64-bit C type, so silently masking
-/// here would diverge from the legacy backend, and silently keeping an
-/// out-of-range value would make the declared width a lie. A value
-/// that does not fit the declared `uint<W>` / `sint<W>` is a precise
-/// compile-time error instead. Widths ≥ 64 (and missing/unknown
-/// types) pass through unchecked — the 64-bit fold domain cannot
-/// overflow them.
+/// scalar type for later substitution. The value is exact (constants fold at
+/// their ARCH result width), and it must fit the declared `uint<W>` /
+/// `sint<W>` exactly (strict fit, owner decision): a value that does not —
+/// `uint<64> = ~0`, `sint<63> = 0xFFFF_FFFF_FFFF_FFFF` — is a precise
+/// compile-time error, never a masked or reinterpreted pattern. Runtime
+/// stores apply the same rule (`check_literal_store_fits`).
 pub(crate) fn check_const_decl_type(
     ty: Option<&crate::ast::TypeExpr>,
     v: ConstVal,
 ) -> Result<ConstVal, String> {
     use crate::ast::{BuiltinTy, TypeArg, TypeExpr};
     let Some(TypeExpr::Builtin { name, args, .. }) = ty else {
-        // Untyped `const NAME = expr` — v1 stores it as `int64_t`.
         if ty.is_none() && v.is_boolean_kind() {
             return Ok(v);
         }
-        return Ok(ConstVal::untyped(v.bits, ty.is_none() || v.signed));
+        // An untyped constant keeps its exact value: signed while it fits
+        // the signed 64-bit carrier (or is negative), unsigned above that.
+        let signed = v.exact.is_negative() || v.exact.fits_i64();
+        return Ok(ConstVal::from_exact(
+            v.exact,
+            v.width,
+            signed,
+            ConstProvenance::Untyped,
+        ));
     };
     let width: Option<u32> = args.first().and_then(|a| match a {
         TypeArg::Expr(e) => match &*e.kind {
@@ -1242,54 +1847,85 @@ pub(crate) fn check_const_decl_type(
         _ => None,
     });
     match name {
+        BuiltinTy::UInt
+        | BuiltinTy::UIntCap
+        | BuiltinTy::Bits
+        | BuiltinTy::Int
+        | BuiltinTy::Time
+            if width.is_none() =>
+        {
+            // A widthless unsigned slot (`int`, `uint`) is the unsigned
+            // 64-bit carrier; the value must fit it (strict fit).
+            if !v.exact.fits(64, false) {
+                return Err(format!(
+                    "value {} does not fit `{}` (range 0..={})",
+                    v.exact,
+                    type_keyword(name),
+                    u64::MAX
+                ));
+            }
+            Ok(ConstVal::from_exact(
+                v.exact,
+                None,
+                false,
+                ConstProvenance::Typed(IrType::UInt(None)),
+            ))
+        }
         BuiltinTy::UInt | BuiltinTy::UIntCap | BuiltinTy::Bits | BuiltinTy::Int => {
-            if let Some(w) = width.filter(|w| (1..64).contains(w)) {
-                if v.is_negative() {
-                    return Err(format!(
-                        "value {} does not fit `{}<{w}>` — negative values \
-                         cannot initialize an unsigned constant (spell the \
-                         intended {w}-bit value explicitly, e.g. as a hex \
-                         literal)",
-                        v.as_i64(),
-                        type_keyword(name),
-                    ));
-                }
-                if v.bits >> w != 0 {
-                    return Err(format!(
-                        "value {} does not fit `{}<{w}>` (max {})",
-                        v.bits,
-                        type_keyword(name),
-                        (1u64 << w) - 1
-                    ));
+            if let Some(w) = width.filter(|w| *w > 0) {
+                if !v.exact.fits(w, false) {
+                    return Err(strict_fit_message(&v.exact, type_keyword(name), w, false));
                 }
             }
-            Ok(ConstVal::typed(v.bits, IrType::UInt(width)))
+            Ok(ConstVal::from_exact(
+                v.exact,
+                width,
+                false,
+                ConstProvenance::Typed(IrType::UInt(width)),
+            ))
         }
         BuiltinTy::SInt | BuiltinTy::SIntCap => {
-            if let Some(w) = width.filter(|w| (1..64).contains(w)) {
-                // The bit pattern is reinterpreted as signed 64-bit two's
-                // complement regardless of the expression's signedness —
-                // the mod-2^64 conversion C++20 defines and v1 performs
-                // (`sint<63> = 0xFFFF_FFFF_FFFF_FFFF` is -1 under v1, and
-                // `sint<64>` already accepted the same pattern here).
-                let s = v.bits as i64;
-                let min = -(1i64 << (w - 1));
-                let max = (1i64 << (w - 1)) - 1;
-                if s < min || s > max {
-                    return Err(format!(
-                        "value {s} does not fit `sint<{w}>` (range {min}..={max})"
-                    ));
+            if let Some(w) = width.filter(|w| *w > 0) {
+                if !v.exact.fits(w, true) {
+                    return Err(strict_fit_message(&v.exact, "sint", w, true));
                 }
             }
-            Ok(ConstVal::typed(v.bits, IrType::SInt(width)))
+            Ok(ConstVal::from_exact(
+                v.exact,
+                width,
+                true,
+                ConstProvenance::Typed(IrType::SInt(width)),
+            ))
         }
         BuiltinTy::Bool | BuiltinTy::BoolLower | BuiltinTy::Bit => Ok(ConstVal::typed(
             // v1 emits `static constexpr bool` — C++ bool conversion.
-            (v.bits != 0) as u64,
+            (!v.exact.is_zero()) as u64,
             IrType::Bool,
         )),
         _ => Ok(v),
     }
+}
+
+/// The strict-fit diagnostic for a declared constant or field default — the
+/// same wording a runtime store of the value gets.
+fn strict_fit_message(v: &ExactInt, keyword: &str, w: u32, signed: bool) -> String {
+    let one = ExactInt::from_i128(1);
+    let range = if signed {
+        format!(
+            "{}..={}",
+            ExactInt::pow2(w - 1).neg(),
+            ExactInt::pow2(w - 1).sub(&one)
+        )
+    } else {
+        format!("0..={}", ExactInt::pow2(w).sub(&one))
+    };
+    format!(
+        "value {v} does not fit `{keyword}<{w}>` (range {range}; it is {}). An untyped literal \
+         must fit its destination exactly — write the intended value (e.g. a hex literal), \
+         or convert explicitly with `as {}<{w}>`.",
+        exprs::literal_width_spelling(v),
+        if signed { "sint" } else { "uint" },
+    )
 }
 
 /// Surface keyword for an unsigned builtin scalar, for diagnostics.
@@ -1377,6 +2013,32 @@ fn surface_constraint_lower_error(
                 what: "string literal",
                 ..
             } => "String values are not supported in randomize constraints".to_string(),
+            // Owner decision D1 (R16 hunt 1): a sign mix between two
+            // operands of declared signedness is a program error in a
+            // constraint exactly as in procedural code. Before, this error
+            // was swallowed and the native solver silently picked a
+            // signedness by its own width rule.
+            CErr::SignednessMismatch {
+                op,
+                lhs_sign,
+                rhs_sign,
+                declared: true,
+                ..
+            } => {
+                let side = |sign: &crate::constraints::typed::Sign| match sign {
+                    crate::constraints::typed::Sign::Signed => "signed",
+                    crate::constraints::typed::Sign::Unsigned => "unsigned",
+                };
+                let msg = format!(
+                    "in a randomize constraint: operator `{op}` mixes signed and unsigned \
+                     operands (left is {}, right is {}). Signed and unsigned values never \
+                     combine implicitly — convert one operand explicitly with `as sint<N>` \
+                     or `as uint<N>`.",
+                    side(lhs_sign),
+                    side(rhs_sign),
+                );
+                return Some(LowerError::Invalid(msg));
+            }
             // Must stay in step with `LowerError::is_relation_error`,
             // which decides when the constraint walk may stop. A
             // relation variant that reaches here unhandled would be
@@ -1545,7 +2207,7 @@ fn native_lifecycle_enabled() -> bool {
 /// shape `TbProgram`. Callers should run `verify::verify_program` on
 /// the result before emission.
 pub fn lower_program(file: &SourceFile) -> Result<TbProgram, LowerError> {
-    lower_program_impl(file, LowerDiagnosticRecorder::default())
+    lower_program_impl(file, LowerDiagnosticRecorder::default(), false, true)
 }
 
 /// Lower a merged source file while retaining the narrowest source location
@@ -1553,13 +2215,78 @@ pub fn lower_program(file: &SourceFile) -> Result<TbProgram, LowerError> {
 /// existing `LowerError` classification is rendered against the right input.
 pub fn lower_program_diagnostic(file: &SourceFile) -> Result<TbProgram, LowerDiagnostic> {
     let diagnostics = LowerDiagnosticRecorder::default();
-    lower_program_impl(file, diagnostics.clone()).map_err(|error| diagnostics.finish(error))
+    lower_program_impl(file, diagnostics.clone(), false, true).map_err(|error| diagnostics.finish(error))
+}
+
+/// Lower for experimental SV preparation, deferring scalar local storage
+/// conversions to the source-typed resolver. After structural IR verification,
+/// callers must emit through `codegen::tbir::emit` with SV `EmitOpts`, which
+/// performs mandatory fail-closed source sizing and conversion preparation.
+/// The result must never be emitted using legacy integer semantics.
+pub fn lower_program_sv(file: &SourceFile) -> Result<TbProgram, LowerError> {
+    lower_program_impl(file, LowerDiagnosticRecorder::default(), true, true)
+}
+
+/// Diagnostic-preserving form of `lower_program_sv`, with the same mandatory
+/// SV preparation contract.
+pub fn lower_program_sv_diagnostic(file: &SourceFile) -> Result<TbProgram, LowerDiagnostic> {
+    let diagnostics = LowerDiagnosticRecorder::default();
+    lower_program_impl(file, diagnostics.clone(), true, true).map_err(|error| diagnostics.finish(error))
+}
+
+/// Lower for read-only sizing inspection, including helper-only input.
+pub fn lower_program_sv_preview(file: &SourceFile) -> Result<TbProgram, LowerDiagnostic> {
+    let diagnostics = LowerDiagnosticRecorder::default();
+    lower_program_impl(file, diagnostics.clone(), true, false)
+        .map_err(|error| diagnostics.finish(error))
 }
 
 fn lower_program_impl(
     file: &SourceFile,
     diagnostics: LowerDiagnosticRecorder,
+    sv_semantics: bool,
+    require_test: bool,
 ) -> Result<TbProgram, LowerError> {
+    let mut prepared = file.clone();
+    if let Err(error) = crate::component_namespace::normalize(std::slice::from_mut(&mut prepared)) {
+        return Err(LowerError::Invalid(error.render(std::slice::from_ref(file))));
+    }
+    if let Err(error) = crate::component_privacy::validate(std::slice::from_ref(&prepared)) {
+        return Err(LowerError::Invalid(error.render(std::slice::from_ref(&prepared))));
+    }
+    crate::component_namespace::fold_associated(&mut prepared);
+    if let Err(error) = crate::component_namespace::specialize_component_aspects(&mut prepared, false) {
+        return Err(LowerError::Invalid(error.render(std::slice::from_ref(&prepared))));
+    }
+    let file = &prepared;
+    // Testbench desugaring turns fields into test-owned storage and does not
+    // retain handle qualifiers. Reject unsupported qualifiers before that
+    // transformation, rather than silently constructing an owned value.
+    let testbench_names: std::collections::HashSet<&str> = file.items.iter().filter_map(|item| {
+        match item {
+            Item::Env(c) if c.kind == crate::ast::ComponentKind::Testbench => Some(c.name.name.as_str()),
+            _ => None,
+        }
+    }).collect();
+    for item in &file.items {
+        let fields = match item {
+            Item::Env(c) if c.kind == crate::ast::ComponentKind::Testbench => Some(&c.items),
+            Item::Extend(e) if e.target.segments.last().is_some_and(|n| testbench_names.contains(n.name.as_str())) => {
+                match &e.body { crate::ast::ExtendBody::Component(items) => Some(items), _ => None }
+            }
+            _ => None,
+        };
+        if let Some(fields) = fields {
+            for field in fields {
+                if let crate::ast::ComponentItem::Field(f) = field {
+                    if f.is_ref {
+                        return Err(LowerError::Invalid(format!("testbench ref field `{}` is not supported; keep testbench-owned storage and declare ref fields in a child component", f.name.name)));
+                    }
+                }
+            }
+        }
+    }
+
     // Capture impl-form testbench bindings BEFORE desugaring clears
     // `for_testbench`.
     let mut tb_of_test: HashMap<String, String> = HashMap::new();
@@ -1664,18 +2391,35 @@ fn lower_program_impl(
         .collect();
 
     // Domain table: `domain D freq_mhz: N` → period_ps = 1_000_000 / N.
-    let mut domains: HashMap<String, i64> = HashMap::new();
+    // A declared domain whose `freq_mhz` is not a positive integer literal
+    // records the reason instead of a period, so a clock that references
+    // it reports the bad value rather than "no `domain D` declaration".
+    // The error is deferred to the referencing clock: an unused domain
+    // stays inert, as before.
+    let mut domains: HashMap<String, Result<i64, String>> = HashMap::new();
     for it in &file.items {
         if let Item::Domain(d) = it {
             for f in &d.fields {
                 if f.name.name == "freq_mhz" {
-                    if let ExprKind::Int(s) = &*f.value.kind {
-                        if let Ok(n) = s.replace('_', "").parse::<i64>() {
-                            if n > 0 {
-                                domains.insert(d.name.name.clone(), 1_000_000 / n);
-                            }
+                    let parsed = match &*f.value.kind {
+                        ExprKind::Int(s) => s.replace('_', "").parse::<i64>().ok(),
+                        _ => None,
+                    };
+                    let period = match parsed {
+                        // Above 1 THz the 1 ps-resolution period rounds
+                        // to zero, which would never advance time.
+                        Some(n) if n > 0 && n <= 1_000_000 => Ok(1_000_000 / n),
+                        _ => {
+                            let mut value = String::new();
+                            crate::pretty::print_expr(&mut value, &f.value);
+                            Err(format!(
+                                "domain `{}` has `freq_mhz: {value}`; `freq_mhz` must be a \
+                                 positive integer literal (MHz) no greater than 1000000",
+                                d.name.name
+                            ))
                         }
-                    }
+                    };
+                    domains.insert(d.name.name.clone(), period);
                 }
             }
         }
@@ -1783,9 +2527,22 @@ fn lower_program_impl(
     for (item_index, it) in file.items.iter().enumerate() {
         match it {
             Item::Const(c) => {
-                let folded =
-                    fold_const_with_helpers(&c.value, &const_vals, &c.name.name, &helper_registry)
-                        .and_then(|v| check_const_decl_type(c.ty.as_ref(), v).map_err(FoldInvalid));
+                // A sized literal (`const C : uint<8> = 8'h3`) is a value in
+                // a `const` initializer exactly as in a general expression,
+                // where it lowers to its numeric value. Normalized here, at
+                // the declaration, rather than inside `fold_const`, whose
+                // other callers classify a sized literal by role.
+                let folded = if sv_semantics {
+                    sv_constants::fold(c, &const_vals)
+                } else {
+                    let value = sized_literals_as_values(&c.value);
+                    fold_const_with_helpers(&value, &const_vals, &c.name.name, &helper_registry)
+                        .and_then(|v| check_const_decl_type(c.ty.as_ref(), v).map_err(FoldInvalid))
+                        .and_then(|v| {
+                            check_const_result_width(c.ty.as_ref(), &value, &const_vals)?;
+                            Ok(v)
+                        })
+                };
                 let v = match folded {
                     Ok(v) => v,
                     Err(ConstFoldErr::Unsupported(detail)) => {
@@ -1997,6 +2754,17 @@ fn lower_program_impl(
     // `emit_record_struct`, exactly as transactions do), so a `let r : S`
     // resolves `S` via `record_ids` and every record-local op (`RecordInit`
     // / `RecordFieldWrite` / `Expr::RecordField`) works for free.
+    let guarded_transactions: HashSet<_> = record_order
+        .iter()
+        .filter_map(|(_, item)| match item {
+            Item::Transaction(t)
+                if t.body.iter().any(|item| matches!(item, crate::ast::TxnBodyItem::When(_))) =>
+            {
+                record_ids.get(&t.name.name).copied()
+            }
+            _ => None,
+        })
+        .collect();
     let mut record_schemas: Vec<RecordSchema> = Vec::new();
     for (source_id, it) in record_order {
         let schema = match it {
@@ -2018,6 +2786,15 @@ fn lower_program_impl(
             )?,
             _ => unreachable!("record_order holds only transactions and structs"),
         };
+        for field in &schema.fields {
+            if matches!(field.ty, IrType::Record(id) if guarded_transactions.contains(&id)) {
+                return Err(not_implemented(
+                    &format!("nested transaction with `when` subtype blocks in field `{}.{}`", schema.name, field.name),
+                    "guarded transactions must be randomized directly; v1 drops guards when randomizing an enclosing record",
+                    V1Status::SilentlyMisLowers,
+                ));
+            }
+        }
         record_schemas.push(schema);
     }
     // Reject recursive / mutually-recursive nested records: an outer struct
@@ -2705,6 +3482,20 @@ fn lower_program_impl(
     }
 
     let mut prog = TbProgram {
+        requires_sv_preparation: sv_semantics,
+        sv_relations: if sv_semantics {
+            file.items.iter().filter_map(|item| match item {
+                Item::Relation(relation) => Some((relation.name.name.clone(), relation.clone())),
+                _ => None,
+            }).collect()
+        } else {
+            Default::default()
+        },
+        sv_constants: sv_semantics.then(|| {
+            const_vals.iter().filter_map(|(name, value)| {
+                Some((name.clone(), sv_constants::as_expr(value)?))
+            }).collect()
+        }),
         probes: program_probes,
         covgroups,
         records: record_schemas,
@@ -2725,7 +3516,11 @@ fn lower_program_impl(
     // `file` v1 uses (`cpp_tb` desugars, then builds the table), so the
     // randomize-target spans this table is keyed by match the spans the
     // lowering sees. Drives `ConstraintSite::problem_id`.
-    let solver_table = crate::solver::problem_table::build_typed_solver_problem_table(&file);
+    let solver_table = if sv_semantics {
+        crate::solver::problem_table::TypedSolverProblemTable { entries: Vec::new() }
+    } else {
+        crate::solver::problem_table::build_typed_solver_problem_table(&file)
+    };
 
     // Randomize-target source site → problem-id, keyed exactly like v1's
     // `runtime_randomize_problem_ids` (only Z3-ready sites populate).
@@ -2753,6 +3548,9 @@ fn lower_program_impl(
                                     error,
                                     crate::constraints::typed_lower::LowerError::DisallowedInConstraint {
                                         what: "string literal",
+                                        ..
+                                    } | crate::constraints::typed_lower::LowerError::SignednessMismatch {
+                                        declared: true,
                                         ..
                                     }
                                 )
@@ -2784,7 +3582,12 @@ fn lower_program_impl(
     // blocks into the bound test while leaving the component intact.
     // The duplicate costs nothing: both tables produce the same error
     // and the first one wins.
-    for entry in &crate::solver::problem_table::build_component_scope_problem_table(&file).entries {
+    let component_table = if sv_semantics {
+        crate::solver::problem_table::TypedSolverProblemTable { entries: Vec::new() }
+    } else {
+        crate::solver::problem_table::build_component_scope_problem_table(&file)
+    };
+    for entry in &component_table.entries {
         if let crate::solver::problem_table::TypedSolverProblemBuild::LowerError(errs) =
             &entry.build
         {
@@ -2809,6 +3612,9 @@ fn lower_program_impl(
                                 error,
                                 crate::constraints::typed_lower::LowerError::DisallowedInConstraint {
                                     what: "string literal",
+                                    ..
+                                } | crate::constraints::typed_lower::LowerError::SignednessMismatch {
+                                    declared: true,
                                     ..
                                 }
                             )
@@ -2865,6 +3671,7 @@ fn lower_program_impl(
     let mut helper_ctx = LowerCtx {
         source_id: SourceId::default(),
         diagnostics: diagnostics.clone(),
+        sv_semantics,
         dut_field: "dut".to_string(),
         tb_field: None,
         cov_fields: HashMap::new(),
@@ -2952,6 +3759,7 @@ fn lower_program_impl(
     let mut tseq_ctx = LowerCtx {
         source_id: SourceId::default(),
         diagnostics: diagnostics.clone(),
+        sv_semantics,
         dut_field: "dut".to_string(),
         tb_field: None,
         cov_fields: HashMap::new(),
@@ -3159,6 +3967,7 @@ fn lower_program_impl(
         prog.components.push(schema);
     }
     components::validate_mode_metadata(&prog.components)?;
+    components::validate_owned_component_cycles(&prog.components)?;
     // Pass 1b: resolve `connect` edges (env + agent components — both carry
     // a `connect` block wiring their sub-components), now that every
     // component schema (fields + methods) exists. An agent's
@@ -3184,6 +3993,7 @@ fn lower_program_impl(
     let mut method_ctx = LowerCtx {
         source_id: SourceId::default(),
         diagnostics: diagnostics.clone(),
+        sv_semantics,
         dut_field: "dut".to_string(),
         tb_field: None,
         cov_fields: HashMap::new(),
@@ -3461,6 +4271,13 @@ fn lower_program_impl(
                         local
                     });
                     prog.functions.push(TbFunction {
+                        assignment_sources: Vec::new(),
+                        condition_sources: Vec::new(),
+                        sv_assignments: None,
+                        sv_conditions: None,
+                        write_sources: Vec::new(),
+                        port_snapshots: std::collections::BTreeSet::new(),
+                        sv_writes: None,
                         id: function,
                         name: format!("tb_method_{}_{}", id.0, method.name.name),
                         kind: FunctionKind::TestbenchMethod {
@@ -3493,6 +4310,7 @@ fn lower_program_impl(
                         module_param_types,
                         ret_ty,
                         hookable: method.is_hookable,
+                        readonly: method.is_readonly,
                     });
                 }
             }
@@ -3580,6 +4398,7 @@ fn lower_program_impl(
             &consts,
             file.item_source(item_index),
             diagnostics.clone(),
+            sv_semantics,
             &ambiguous_variants,
             &properties,
             &extern_fns,
@@ -3599,7 +4418,7 @@ fn lower_program_impl(
         )?;
     }
 
-    if prog.tests.is_empty() {
+    if require_test && prog.tests.is_empty() {
         return Err(LowerError::Invalid(
             "no `test` declaration found".to_string(),
         ));
@@ -3620,6 +4439,8 @@ fn lower_program_impl(
         &side_tables.synchronous_callbacks,
         &diagnostics,
     )?;
+    crate::ir::component_ref_binding::validate(&prog)
+        .map_err(LowerError::UnboundComponentRef)?;
     Ok(prog)
 }
 
@@ -4374,7 +5195,7 @@ fn lower_test(
     tb_of_test: &HashMap<String, String>,
     components: &HashMap<String, &ComponentDecl>,
     component_ids: &HashMap<String, ir::ComponentId>,
-    domains: &HashMap<String, i64>,
+    domains: &HashMap<String, Result<i64, String>>,
     covgroup_ids: &HashMap<String, CovgroupId>,
     record_ids: &HashMap<String, RecordId>,
     regblock_ids: &HashMap<String, RegblockId>,
@@ -4387,6 +5208,7 @@ fn lower_test(
     consts: &HashMap<String, ConstVal>,
     source_id: SourceId,
     diagnostics: LowerDiagnosticRecorder,
+    sv_semantics: bool,
     ambiguous_variants: &HashMap<String, String>,
     properties: &HashMap<String, crate::ast::Expr>,
     extern_fns: &ExternFnTable,
@@ -4978,6 +5800,10 @@ fn lower_test(
                         V1Status::Rejects,
                     ));
                 }
+                components::reject_component_generic_args(
+                    l.ty.as_ref(),
+                    &format!("`let {}`", l.name.name),
+                )?;
                 let simple = type_simple_name(l.ty.as_ref()).unwrap();
                 if always_on_dut_event_host_names.contains(simple)
                     && !matches!(
@@ -5249,6 +6075,9 @@ fn lower_test(
                         c.name.name, id.name, id.name
                     ))
                 })?;
+                let p = p.as_ref().map_err(|why| {
+                    LowerError::Invalid(format!("clock {}: {why}", c.name.name))
+                })?;
                 (*p, Some(id.name.clone()))
             }
             _ => {
@@ -5258,6 +6087,12 @@ fn lower_test(
                 )));
             }
         };
+        if period_ps <= 0 || period_ps % 2 != 0 {
+            return Err(LowerError::Invalid(format!(
+                "clock {} resolves to an invalid period of {period_ps} ps; clock periods must be positive and even so both half-cycles advance simulated time",
+                c.name.name
+            )));
+        }
         clock_specs.push(ClockSpec {
             name: c.name.name.clone(),
             period_ps,
@@ -5394,6 +6229,10 @@ fn lower_test(
                             // `prog.transactors`), so it lands here and not
                             // in the data-only routes above.
                             if let Some(cid) = component_ids.get(simple) {
+                                components::reject_component_generic_args(
+                                    Some(&f.ty),
+                                    &format!("testbench field `{}`", f.name.name),
+                                )?;
                                 test_scope_components.push((
                                     f.name.name.clone(),
                                     *cid,
@@ -5445,7 +6284,7 @@ fn lower_test(
                             let scalar = ir::TbScalarFieldSchema {
                                 name: f.name.name.clone(),
                                 ty,
-                                default: 0,
+                                default: ir::ScalarDefault::Narrow(0),
                             };
                             scalar_fields.push(scalar.clone());
                             state_fields.push(ir::TbStateFieldSchema::Scalar(scalar));
@@ -5457,8 +6296,8 @@ fn lower_test(
                             // testbench field as on an `env` field in
                             // the same source.
                             let default = match &f.default {
-                                None => 0,
-                                Some(d) => components::fold_field_default(
+                                None => ir::ScalarDefault::Narrow(0),
+                                Some(d) => components::fold_field_default_full(
                                     d,
                                     Some(&f.ty),
                                     consts,
@@ -6373,6 +7212,7 @@ fn lower_test(
         // order (deterministic schema order).
         for s in &test_let_stmts {
             let StmtKind::Let(l) = &s.kind else { continue };
+            exprs::reject_untyped_literal_let(l, consts)?;
             if !promoted_lets.contains(&l.name.name) {
                 if let Some(ty) = l.ty.as_ref().and_then(tb_scalar_field_ir_type).or_else(|| {
                     l.value.as_ref().and_then(|value| {
@@ -6478,7 +7318,7 @@ fn lower_test(
             let scalar = ir::TbScalarFieldSchema {
                 name: l.name.name.clone(),
                 ty,
-                default,
+                default: ir::ScalarDefault::Narrow(default),
             };
             scalar_fields.push(scalar.clone());
             state_fields.push(ir::TbStateFieldSchema::Scalar(scalar));
@@ -6688,6 +7528,7 @@ fn lower_test(
     let mut ctx = LowerCtx {
         source_id,
         diagnostics,
+        sv_semantics,
         dut_field: "dut".to_string(),
         tb_field: if synthetic {
             None
@@ -6798,6 +7639,13 @@ fn lower_test(
     for (field, cg) in &cov_fields {
         let id = FunctionId(prog.functions.len() as u32);
         prog.functions.push(TbFunction {
+            assignment_sources: Vec::new(),
+            condition_sources: Vec::new(),
+            sv_assignments: None,
+            sv_conditions: None,
+            write_sources: Vec::new(),
+            port_snapshots: std::collections::BTreeSet::new(),
+            sv_writes: None,
             id,
             name: format!("sample_{}_{}", t.name.name, field),
             kind: FunctionKind::SamplerAuto { covgroup: *cg },
@@ -7726,13 +8574,51 @@ fn infer_promoted_scalar_type(
             | BinaryOp::BitAnd
             | BinaryOp::BitOr
             | BinaryOp::BitXor => {
-                let lhs =
+                let lhs_ty =
                     infer_promoted_scalar_type(lhs, prior_lets, helpers, extern_fns, record_ids);
-                let rhs =
+                let rhs_ty =
                     infer_promoted_scalar_type(rhs, prior_lets, helpers, extern_fns, record_ids);
-                match (lhs, rhs) {
-                    (Some(lhs), Some(rhs)) => exprs::common_expr_type(Some(lhs), Some(rhs)),
+                let common = match (lhs_ty.clone(), rhs_ty.clone()) {
+                    (Some(l), Some(r)) => exprs::common_expr_type(Some(l), Some(r)),
                     _ => None,
+                };
+                // Owner decision D2: `+ - *` carry their ARCH result width
+                // (`middle + 1` on a `uint<32>` is `uint<33>`), within the
+                // carrier tier the operands are computed in.
+                let width_of = |e: &crate::ast::Expr, ty: &Option<IrType>| match ty {
+                    Some(IrType::UInt(Some(w)) | IrType::SInt(Some(w))) => Some(*w),
+                    Some(IrType::Unknown) => match &*exprs::unparen_expr(e).kind {
+                        ExprKind::Int(text) => {
+                            exprs::parse_int_literal(text).map(|v| (64 - v.leading_zeros()).max(1))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let arch = match (op, width_of(lhs, &lhs_ty), width_of(rhs, &rhs_ty)) {
+                    (BinaryOp::Add | BinaryOp::Sub, Some(l), Some(r)) => {
+                        Some((l.max(r) + 1, l.max(r)))
+                    }
+                    (BinaryOp::Mul, Some(l), Some(r)) => Some((l + r, l.max(r))),
+                    _ => None,
+                };
+                let tier = |w: u32| match w {
+                    0..=64 => 0,
+                    65..=128 => 1,
+                    _ => 2,
+                };
+                match (arch, &common) {
+                    (Some((width, operands)), Some(IrType::UInt(Some(_))))
+                        if tier(width) == tier(operands) =>
+                    {
+                        Some(IrType::UInt(Some(width)))
+                    }
+                    (Some((width, operands)), Some(IrType::SInt(Some(_))))
+                        if tier(width) == tier(operands) =>
+                    {
+                        Some(IrType::SInt(Some(width)))
+                    }
+                    _ => common,
                 }
             }
             _ => None,
@@ -7763,7 +8649,24 @@ fn infer_promoted_scalar_type(
                 _ => None,
             }
         }
-        ExprKind::Call { callee, .. } => {
+        ExprKind::Call { callee, args } => {
+            // A width method names its result width.
+            if let ExprKind::Field { target, name } = &*callee.kind {
+                let width = match args.first() {
+                    Some(crate::ast::CallArg::Expr(e)) => exprs::const_eval_width(e),
+                    _ => None,
+                };
+                let source =
+                    infer_promoted_scalar_type(target, prior_lets, helpers, extern_fns, record_ids);
+                return match (name.name.as_str(), width) {
+                    ("sext", Some(w)) => Some(IrType::SInt(Some(w))),
+                    ("resize", Some(w)) if matches!(source, Some(IrType::SInt(_))) => {
+                        Some(IrType::SInt(Some(w)))
+                    }
+                    ("trunc" | "zext" | "resize", Some(w)) => Some(IrType::UInt(Some(w))),
+                    _ => None,
+                };
+            }
             let ExprKind::Ident(id) = &*callee.kind else {
                 return None;
             };
@@ -8103,6 +9006,8 @@ pub(crate) type ExternFnTable = HashMap<String, (Vec<String>, Vec<IrType>, IrTyp
 pub(crate) struct LowerCtx {
     pub source_id: SourceId,
     pub(crate) diagnostics: LowerDiagnosticRecorder,
+    /// Defer scalar conversions to mandatory fail-closed SV preparation.
+    pub(crate) sv_semantics: bool,
     /// Test-scope DUT field name (`"dut"`).
     pub dut_field: String,
     /// `Some("_tb")` for impl-form tests (testbench-bound).
@@ -8399,6 +9304,93 @@ impl LowerCtx {
     }
 }
 
+/// Fold a compile-time constant as a mathematical integer, keeping its
+/// sign: a negative fold is returned negative, a non-negative one as its
+/// unsigned value. Used where a negative constant is meaningful (a signed
+/// regblock field's reset), unlike [`fold_addr_const`].
+pub(crate) fn fold_signed_const(
+    e: &crate::ast::Expr,
+    consts: &HashMap<String, ConstVal>,
+    what: &str,
+) -> Result<i128, LowerError> {
+    // A (possibly negated, possibly parenthesized) integer literal is
+    // read as a mathematical integer directly. The 64-bit fold below
+    // cannot represent `-9223372036854775808`: the literal 2^63 folds
+    // UNSIGNED (it exceeds i64::MAX), so its negation stays unsigned and
+    // came back as +2^63. A sized literal (`4'h3`, `-4'h2`) is a
+    // value-bearing literal here exactly as in `fold_addr_const`.
+    if let Some(v) = signed_literal_value(e) {
+        return Ok(v);
+    }
+    let v = fold_const(e, consts, "").map_err(|err| match err {
+        ConstFoldErr::Unsupported(detail) => not_implemented(
+            &format!("a non-constant {what}"),
+            detail,
+            V1Status::SilentlyMisLowers,
+        ),
+        ConstFoldErr::Invalid(detail) => LowerError::Invalid(format!("the {what}: {detail}")),
+    })?;
+    v.exact.to_i128().ok_or_else(|| {
+        LowerError::Invalid(format!(
+            "the {what} folds to {}, which does not fit 128 bits",
+            v.exact
+        ))
+    })
+}
+
+/// A copy of the constant-expression `e` with every sized integer literal
+/// that fits 64 bits (`8'h3`) replaced by its plain decimal value. Only the
+/// node kinds the constant folder evaluates are descended into.
+pub(crate) fn sized_literals_as_values(e: &crate::ast::Expr) -> crate::ast::Expr {
+    let kind = match &*e.kind {
+        ExprKind::Int(lit) if lit.contains('\'') => match exprs::parse_sized_int_literal(lit) {
+            Some(value) => ExprKind::Int(value.to_string()),
+            None => ExprKind::Int(lit.clone()),
+        },
+        ExprKind::Paren(inner) => ExprKind::Paren(sized_literals_as_values(inner)),
+        ExprKind::Unary { op, expr } => ExprKind::Unary {
+            op: *op,
+            expr: sized_literals_as_values(expr),
+        },
+        ExprKind::Cast { expr, ty } => ExprKind::Cast {
+            expr: sized_literals_as_values(expr),
+            ty: ty.clone(),
+        },
+        ExprKind::Binary { op, lhs, rhs } => ExprKind::Binary {
+            op: *op,
+            lhs: sized_literals_as_values(lhs),
+            rhs: sized_literals_as_values(rhs),
+        },
+        ExprKind::Ternary {
+            cond,
+            then_branch,
+            else_branch,
+        } => ExprKind::Ternary {
+            cond: sized_literals_as_values(cond),
+            then_branch: sized_literals_as_values(then_branch),
+            else_branch: sized_literals_as_values(else_branch),
+        },
+        other => other.clone(),
+    };
+    crate::ast::Expr::new(kind, e.span)
+}
+
+/// `Some(value)` when `e` is an integer literal (plain or sized), under
+/// any number of parentheses and unary minus signs.
+fn signed_literal_value(e: &crate::ast::Expr) -> Option<i128> {
+    match &*e.kind {
+        ExprKind::Paren(inner) => signed_literal_value(inner),
+        ExprKind::Unary {
+            op: crate::ast::UnaryOp::Neg,
+            expr,
+        } => signed_literal_value(expr).map(|v| -v),
+        ExprKind::Int(lit) => exprs::parse_int_literal(lit)
+            .or_else(|| exprs::parse_sized_int_literal(lit))
+            .map(i128::from),
+        _ => None,
+    }
+}
+
 /// Fold an ADDRESS-like constant expression — an addrmap instance base
 /// or window size, a regblock register offset or reset value. These have
 /// no declared type to range-check against, only the standing
@@ -8441,18 +9433,18 @@ pub(crate) fn fold_addr_const(
         ),
         ConstFoldErr::Invalid(detail) => LowerError::Invalid(format!("the {what}: {detail}")),
     })?;
-    // An untyped `const` is stored SIGNED (`check_const_decl_type`), so
-    // this rejects a value at or above 2^63 reached through one, not
-    // only a genuinely negative fold. That is the intended trade: it
-    // catches `@ 0 - 8`, and an address that large is spelled
-    // `const B : uint<64> = ...`, which folds unsigned and passes. The
-    // message says so rather than leaving the user to discover it.
+    // Constants fold exactly, so only a genuinely negative value (or one
+    // past 64 bits) is rejected; `@ 0 - 8` is caught here.
     if v.is_negative() {
         return Err(LowerError::Invalid(format!(
-            "the {what} folds to {}, and must not be negative. (An untyped `const` folds \
-             SIGNED, so a value at or above 2^63 lands here too; declare it as \
-             `const NAME : uint<64> = ...` to spell one.)",
-            v.as_i64()
+            "the {what} folds to {}, and must not be negative.",
+            v.exact
+        )));
+    }
+    if !v.exact.fits_u64() {
+        return Err(LowerError::Invalid(format!(
+            "the {what} folds to {}, which does not fit 64 bits.",
+            v.exact
         )));
     }
     Ok(v.bits)
@@ -8516,6 +9508,10 @@ pub(crate) struct FuncBuilder<'a> {
     pub(crate) ctx: &'a LowerCtx,
     pub(crate) current_source_id: SourceId,
     pub(crate) helpers: &'a helpers::HelperRegistry<'a>,
+    assignment_sources: Vec<ir::AssignmentSource>,
+    condition_sources: Vec<ir::ConditionSource>,
+    write_sources: Vec<ir::ConditionSource>,
+    pub(crate) port_snapshots: std::collections::BTreeSet<LocalId>,
     locals: Vec<TypedLocal>,
     local_names: HashSet<String>,
     scopes: Vec<HashMap<String, LocalId>>,
@@ -8786,7 +9782,8 @@ fn lower_function<'a>(
         // Addrmap per-instance mirror locals: one default-constructed
         // record local per non-aliased instance (alias instances share
         // their target's cell). Declared with the mangled
-        // `__addrmap_<chip>_<inst>` name the access resolution computes.
+        // Length-prefixed `__addrmap_<chip-len>_<chip>_<inst-len>_<inst>`
+        // names match the access resolution's collision-free keys.
         for (key, rec) in &ctx.addrmap_init_order {
             let id = b.declare(key);
             b.set_local_type(id, IrType::Record(*rec));
@@ -9152,6 +10149,13 @@ fn declare_tb_record_fields(b: &mut FuncBuilder<'_>, ctx: &LowerCtx) {
 /// the tables are drained, so it never reaches a backend.
 pub(crate) fn placeholder_function(id: FunctionId) -> TbFunction {
     TbFunction {
+        assignment_sources: Vec::new(),
+        condition_sources: Vec::new(),
+        sv_assignments: None,
+        sv_conditions: None,
+        write_sources: Vec::new(),
+        port_snapshots: std::collections::BTreeSet::new(),
+        sv_writes: None,
         id,
         name: format!("_pending_{}", id.0),
         kind: FunctionKind::TestHook {
@@ -9187,6 +10191,10 @@ impl<'a> FuncBuilder<'a> {
             ctx,
             current_source_id: ctx.source_id,
             helpers,
+            assignment_sources: Vec::new(),
+            condition_sources: Vec::new(),
+            write_sources: Vec::new(),
+            port_snapshots: std::collections::BTreeSet::new(),
             locals: Vec::new(),
             // Testbench component instances are emitted in the enclosing C++
             // scope. Reserve their names so a lexically shadowing HARC local
@@ -9643,7 +10651,40 @@ impl FuncBuilder<'_> {
             .collect::<Vec<_>>();
         testbench_record_locals.sort_by_key(|binding| binding.local);
 
+        let assignment_sources = self
+            .assignment_sources
+            .into_iter()
+            .filter_map(|mut source| {
+                if !reachable[source.block.index()] {
+                    return None;
+                }
+                source.block = remap[source.block.index()];
+                Some(source)
+            })
+            .collect();
+        let condition_sources = self
+            .condition_sources
+            .into_iter()
+            .filter_map(|mut source| {
+                if !reachable[source.block.index()] {
+                    return None;
+                }
+                source.block = remap[source.block.index()];
+                Some(source)
+            })
+            .collect();
+        let write_sources = self.write_sources.into_iter().filter_map(|mut source| {
+            if !reachable[source.block.index()] { return None; }
+            source.block = remap[source.block.index()]; Some(source)
+        }).collect();
         Ok(TbFunction {
+            condition_sources,
+            assignment_sources,
+            sv_assignments: None,
+            sv_conditions: None,
+            write_sources,
+            port_snapshots: self.port_snapshots,
+            sv_writes: None,
             id,
             name,
             kind,
@@ -9808,6 +10849,7 @@ fn existing_state_instance(func: &TbFunction) -> Option<String> {
                 }
                 ir::Stmt::TransactorCall { call, .. }
                 | ir::Stmt::TransactorSelfCall { call, .. } => in_expr(call),
+                ir::Stmt::HelperCall { call } => in_expr(call),
                 ir::Stmt::TestbenchCall { args, .. } => args.iter().find_map(in_expr),
                 ir::Stmt::ScoreboardOp { op, .. } => match op {
                     ir::ScoreboardOp::QueuePush { value, .. }
@@ -10100,6 +11142,7 @@ fn fill_transactor_state_instance_unchecked(func: &mut TbFunction, instance: &st
                 }
                 ir::Stmt::TransactorCall { call, .. }
                 | ir::Stmt::TransactorSelfCall { call, .. } => fill_expr(call, instance),
+                ir::Stmt::HelperCall { call } => fill_expr(call, instance),
                 ir::Stmt::TestbenchCall { args, .. } => {
                     for arg in args {
                         fill_expr(arg, instance);
@@ -10735,6 +11778,9 @@ fn fill_initiator_bus_prefix(
                         }
                     }
                     Stmt::TransactorCall { call, .. } | Stmt::TransactorSelfCall { call, .. } => {
+                        visit_expr(call, placeholder, binding, remap, rewrite, &mut conflict)
+                    }
+                    Stmt::HelperCall { call } => {
                         visit_expr(call, placeholder, binding, remap, rewrite, &mut conflict)
                     }
                     Stmt::TestbenchCall { args, .. } => {

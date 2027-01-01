@@ -13,9 +13,12 @@
 
 pub mod common;
 mod covergroup;
+pub(crate) use covergroup::{hook_field_key, source_coverpoint_shape};
 mod expr;
 mod func;
 mod runtime;
+mod sv_integer;
+mod sv_prepare;
 
 use crate::ast::SourceFile;
 use crate::codegen::emission::{EmitError, EmitOpts, GeneratedCppFile, SplitCppOutput};
@@ -58,6 +61,7 @@ pub(in crate::codegen::tbir) fn emit_component_covergroup_registrations(
 ) -> Result<(), EmitError> {
     let schema = &prog.components[component.index()];
     for field in &schema.fields {
+        if field.is_ref { continue; }
         match &field.kind {
             ir::ComponentFieldKind::Covgroup { covgroup } => {
                 let cov = &prog.covgroups[covgroup.index()];
@@ -168,6 +172,7 @@ pub(super) fn emit_component_dut_bindings(
     })?;
     let pad = INDENT.repeat(depth);
     for field in &schema.fields {
+        if field.is_ref { continue; }
         match &field.kind {
             ir::ComponentFieldKind::Dut {
                 dut_type: field_type,
@@ -320,11 +325,11 @@ impl SuiteScaffold {
         };
         let randomize_snippets = randomize.snippets;
         let randomize_site_states = randomize.site_states;
-        // The runtime metadata table intentionally excludes component-scope
-        // sites. Include detection must follow the source/codegen decision,
-        // not table non-emptiness, or a component-only kept struct emits Z3
-        // calls without the runtime header.
-        let uses_constraint_solver = crate::codegen::randomize::uses_constraint_solver(file);
+        // Lowering can introduce solver sites when folding component extensions
+        // and applied aspects, which the source scan does not see. Keep the
+        // source check for source-driven solver helpers as well.
+        let uses_constraint_solver = !prog.constraint_sites.is_empty()
+            || crate::codegen::randomize::uses_constraint_solver(file);
 
         // Probe reads/forces dereference `dut->rootp->...`, which needs the
         // root struct's full definition (`V<Top>___024root.h`) — the `rootp`
@@ -368,6 +373,30 @@ enum EmitTail {
 }
 
 pub fn emit(prog: &TbProgram, file: &SourceFile, opts: &EmitOpts) -> Result<String, EmitError> {
+    if opts.sv_integer_semantics {
+        if opts.mt || opts.cosim.is_some() {
+            return Err(EmitError("SV integer semantics currently requires monolithic single-thread emission without cosim".into()));
+        }
+        let mut inner_opts = opts.clone();
+        if let Some(interface) = &opts.dut_interface {
+            let ports = interface.ports().iter().cloned().map(|port| {
+                if let Some(width) = port.packed_lane_width() {
+                    let ty = port.sv_packed_lane_type().or_else(|| port.packed_lane_type()).cloned()
+                        .unwrap_or(ir::IrType::UInt(Some(width)));
+                    port.with_packed_lane_type(ty)
+                } else { port }
+            }).collect();
+            inner_opts.dut_interface = Some(ir::passes::dut_access::DutInterfaceCatalog::new(interface.dut_type(), ports)
+                .map_err(|e| EmitError(e.to_string()))?);
+        }
+        let prepared = sv_prepare::prepare(prog, &inner_opts)?;
+        inner_opts.sv_integer_semantics = false;
+        let cpp = emit(&prepared, file, &inner_opts)?;
+        return Ok(format!("// HARC integer semantics: sv-scalar-v1 (experimental)\n#include <iterator>\n{cpp}"));
+    }
+    if prog.requires_sv_preparation {
+        return Err(EmitError("SV-lowered IR requires SV integer semantics preparation".into()));
+    }
     if prog.tests.is_empty() {
         return Err(EmitError("no `test` declaration found".to_string()));
     }
@@ -519,6 +548,9 @@ fn emit_selected_tests(
     test_indices: &[usize],
     tail: EmitTail,
 ) -> Result<String, EmitError> {
+    if opts.sv_integer_semantics || prog.requires_sv_preparation {
+        return Err(EmitError("SV integer semantics must use monolithic prepared emission".into()));
+    }
     // SELECTED test names only — they feed the preamble's test-list comment
     // and the dispatcher tail, both of which were shard-scoped before.
     let test_names: Vec<String> = test_indices
@@ -537,6 +569,9 @@ fn emit_selected_tests(
         scaffold.has_probes,
         opts.cosim.as_ref(),
     );
+    if prog.components.iter().any(|c| c.fields.iter().any(|f| f.is_ref)) {
+        runtime::component_ref_helper(&mut out);
+    }
 
     // Transaction value-record structs, in declaration order. Mirrors
     // v1's `emit_record_struct` shape (field defaults as member
@@ -605,6 +640,7 @@ fn emit_selected_tests(
     // defined first. Source order usually puts subs before the env, but
     // a user may declare the env first — so emit in dependency order
     // (DFS over `Sub` fields), mirroring v1's `topo_sort_component_indices`.
+    emit_component_ref_declarations(&mut out, prog);
     for ci in component_emit_order(prog) {
         runtime::component_struct(
             &mut out,
@@ -784,6 +820,9 @@ pub fn plan_split_tests(
     file_prefix: &str,
     group_size: usize,
 ) -> Result<SplitCppPlan, EmitError> {
+    if opts.sv_integer_semantics || prog.requires_sv_preparation || prog.functions.iter().any(|f| f.sv_assignments.is_some()) {
+        return Err(EmitError("SV integer semantics is not supported by split emission yet".into()));
+    }
     let group_size = group_size.max(1);
     if prog.tests.is_empty() {
         return Err(EmitError("no `test` declaration found".into()));
@@ -1227,13 +1266,13 @@ fn program_has_probes(prog: &TbProgram) -> bool {
                 for value in &bin.values {
                     let has_probe = match value {
                         ir::CovBinValue::Eq(ir::CovBinBound::Runtime(expr)) => expr_has_probe(expr),
-                        ir::CovBinValue::Range { lo, hi } => {
+                        ir::CovBinValue::Range { lo, hi, .. } => {
                             [lo, hi].into_iter().flatten().any(|bound| match bound {
                                 ir::CovBinBound::Runtime(expr) => expr_has_probe(expr),
-                                ir::CovBinBound::Const(_) => false,
+                                ir::CovBinBound::Const(_) | ir::CovBinBound::ConstSigned(_) => false,
                             })
                         }
-                        ir::CovBinValue::Eq(ir::CovBinBound::Const(_)) => false,
+                        ir::CovBinValue::Eq(ir::CovBinBound::Const(_) | ir::CovBinBound::ConstSigned(_)) => false,
                     };
                     if has_probe {
                         return true;
@@ -1506,6 +1545,20 @@ fn for_each_port_in_expr(e: &ir::Expr, f: &mut impl FnMut(&ir::PortRef)) {
 
 /// C++ storage type for a record field's scalar (or Vec element) type,
 /// using the same width-aware integer policy as standalone locals.
+/// The C++ initializer for a scalar field's schema default. A `Wide`
+/// default (a field wider than 64 bits whose value is negative or does not
+/// fit 63 bits) carries every word of the field's carrier, so it renders as
+/// the carrier's own literal form and a negative value stays sign-extended.
+pub(super) fn scalar_default_cpp(ty: &ir::IrType, default: &ir::ScalarDefault) -> String {
+    match (ty, default) {
+        (_, ir::ScalarDefault::Wide(words)) => expr::wide_literal_cpp(words),
+        (ir::IrType::Bool, ir::ScalarDefault::Narrow(v)) => {
+            if *v != 0 { "true" } else { "false" }.to_string()
+        }
+        (_, ir::ScalarDefault::Narrow(v)) => v.to_string(),
+    }
+}
+
 pub(super) fn field_scalar_cty(ty: &ir::IrType) -> String {
     match ty {
         ir::IrType::Bool => "bool".to_string(),
@@ -1606,6 +1659,7 @@ pub(super) fn local_scalar_cty(ty: &ir::IrType) -> String {
         ir::IrType::UInt(Some(w)) | ir::IrType::SInt(Some(w)) if *w > 64 => {
             "_harc_u128".to_string()
         }
+        ir::IrType::Bool => "bool".to_string(),
         ir::IrType::SInt(_) => "int64_t".to_string(),
         ir::IrType::String => "const char*".to_string(),
         _ => "uint64_t".to_string(),
@@ -1668,6 +1722,33 @@ pub(super) fn common_record_declaration(
     record_pack_helpers(out, r, records);
 }
 
+/// Structural `==` over a record's fields. A scalar `uint<N>` / `sint<N>`
+/// field (or a `Vec` / list of them) compares its low `N` bits only: the
+/// bits above the declared width are carrier padding that different
+/// producers fill differently (a sign-extending store sets them, a masking
+/// helper clears them), so a raw carrier `==` could call two equal records
+/// unequal. Nested records recurse through their own `operator==`.
+fn record_eq_body(r: &ir::RecordSchema) -> String {
+    r.fields
+        .iter()
+        .map(|f| {
+            fn leaf_width(ty: &ir::IrType) -> Option<u32> {
+                match ty {
+                    ir::IrType::UInt(Some(w)) | ir::IrType::SInt(Some(w)) => Some(*w),
+                    ir::IrType::Seq(elem) | ir::IrType::FixedVec { elem, .. } => leaf_width(elem),
+                    _ => None,
+                }
+            }
+            let scalar_width = leaf_width(&f.ty);
+            match scalar_width {
+                Some(w) => format!("harc_rt::harc_eq_width(a.{0}, b.{0}, {w})", f.name),
+                None => format!("a.{0} == b.{0}", f.name),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" && ")
+}
+
 pub(super) fn common_record_definitions(out: &mut String, r: &ir::RecordSchema) {
     if r.fields.is_empty() {
         writeln!(
@@ -1677,12 +1758,7 @@ pub(super) fn common_record_definitions(out: &mut String, r: &ir::RecordSchema) 
         )
         .ok();
     } else {
-        let eq = r
-            .fields
-            .iter()
-            .map(|f| format!("a.{0} == b.{0}", f.name))
-            .collect::<Vec<_>>()
-            .join(" && ");
+        let eq = record_eq_body(r);
         writeln!(
             out,
             "bool operator==(const {0}& a, const {0}& b) {{ return {eq}; }}",
@@ -1736,15 +1812,10 @@ fn record_members(out: &mut String, r: &ir::RecordSchema, records: &[ir::RecordS
             writeln!(out, "{INDENT}std::array<{cty}, {n}> {} = {{}};", f.name).ok();
             continue;
         }
-        let init = match f.ty {
-            ir::IrType::Bool => if f.default.is_some_and(|d| d != 0) {
-                "true"
-            } else {
-                "false"
-            }
-            .to_string(),
-            _ => f.default.unwrap_or(0).to_string(),
-        };
+        let init = scalar_default_cpp(
+            &f.ty,
+            f.default.as_ref().unwrap_or(&ir::ScalarDefault::Narrow(0)),
+        );
         writeln!(out, "{INDENT}{cty} {} = {init};", f.name).ok();
     }
     writeln!(out, "}};").ok();
@@ -1760,12 +1831,7 @@ fn record_struct(out: &mut String, r: &ir::RecordSchema, records: &[ir::RecordSc
         )
         .ok();
     } else {
-        let eq = r
-            .fields
-            .iter()
-            .map(|f| format!("a.{0} == b.{0}", f.name))
-            .collect::<Vec<_>>()
-            .join(" && ");
+        let eq = record_eq_body(r);
         writeln!(
             out,
             "inline bool operator==(const {0}& a, const {0}& b) {{ return {eq}; }}",
@@ -2238,6 +2304,31 @@ fn record_emit_order(records: &[ir::RecordSchema]) -> Vec<usize> {
     order
 }
 
+/// Pointer fields need declarations of their targets, even when the target
+/// owns the referring component. By-value fields still require full definitions.
+fn emit_component_ref_declarations(out: &mut String, prog: &TbProgram) {
+    let mut targets = std::collections::BTreeSet::new();
+    for component in &prog.components {
+        for field in &component.fields {
+            if !field.is_ref {
+                continue;
+            }
+            match &field.kind {
+                ir::ComponentFieldKind::Sub { component, .. } => {
+                    targets.insert(prog.components[component.index()].name.as_str());
+                }
+                ir::ComponentFieldKind::ScoreboardSub { scoreboard } => {
+                    targets.insert(prog.scoreboards[scoreboard.index()].name.as_str());
+                }
+                _ => unreachable!("validated component reference"),
+            }
+        }
+    }
+    for target in targets {
+        writeln!(out, "struct {target};").ok();
+    }
+}
+
 fn component_emit_order(prog: &TbProgram) -> Vec<usize> {
     let n = prog.components.len();
     let mut order = Vec::with_capacity(n);
@@ -2248,6 +2339,7 @@ fn component_emit_order(prog: &TbProgram) -> Vec<usize> {
         }
         visited[i] = true;
         for f in &prog.components[i].fields {
+            if f.is_ref { continue; }
             if let ir::ComponentFieldKind::Sub { component, .. } = &f.kind {
                 visit(component.index(), prog, visited, order);
             }
@@ -2372,12 +2464,25 @@ fn emit_on_handler_regs(
                 continue;
             }
             let lambda = func::on_handler_lambda_name(comp, oh);
+            // The subscriber's payload binder is emitted in the same lexical
+            // scope as the component receiver.  A fixed `_t` binder therefore
+            // turns a perfectly legal local named `_t` into a self-shadowing
+            // callback (`Listener_on_h1(_t, _t)`).  Keep the generated name
+            // fresh against the receiver, source locals, and adapter/binding
+            // names used by the call expression.
+            let payload = on_handler_payload_name(
+                prog,
+                oh.function,
+                inst_path,
+                bound_bus,
+                bus_adapters,
+            );
             let call = component_callable_call(
                 prog,
                 oh.function,
                 &lambda,
                 inst_path,
-                &["_t"],
+                &[&payload],
                 bound_bus,
                 bus_adapters,
                 run_context,
@@ -2386,8 +2491,8 @@ fn emit_on_handler_regs(
                 let capture = persistent_setup_capture(run_context, Some(inst_path));
                 writeln!(
                     out,
-                    "{pad}{inst_path}.{}.push_back([{capture}](auto _t) {{",
-                    oh.event
+                    "{pad}{inst_path}.{}.push_back([{capture}](auto {payload}) {{",
+                    oh.event,
                 )
                 .ok();
                 emit_persistent_setup_bindings(out, depth + 1, run_context);
@@ -2401,8 +2506,8 @@ fn emit_on_handler_regs(
             } else {
                 writeln!(
                     out,
-                    "{pad}{inst_path}.{}.push_back([&](auto _t) {{ {inst_path}.{input_heartbeat} = (uint64_t)cycle_count; {call}; }});",
-                    oh.event
+                    "{pad}{inst_path}.{}.push_back([&](auto {payload}) {{ {inst_path}.{input_heartbeat} = (uint64_t)cycle_count; {call}; }});",
+                    oh.event,
                 )
                 .ok();
             }
@@ -2410,6 +2515,7 @@ fn emit_on_handler_regs(
     }
     // Recurse into by-value sub-components (an env holding an agent).
     for f in &comp.fields {
+        if f.is_ref { continue; }
         if let ir::ComponentFieldKind::Sub { component: sub, .. } = &f.kind {
             let sub_path = format!("{inst_path}.{}", f.name);
             emit_on_handler_regs(
@@ -2434,6 +2540,39 @@ fn emit_on_handler_regs(
         }
     }
     Ok(())
+}
+
+/// Pick a generated subscriber payload binder that cannot hide the receiver
+/// or a source name appearing in the callable's lowered arguments.  The
+/// The historical `_t` spelling remains the preferred candidate so unrelated
+/// generated output stays stable; source identifiers are still collected so a
+/// collision advances to a fresh suffix without changing callback meaning.
+fn on_handler_payload_name(
+    prog: &TbProgram,
+    function: ir::FunctionId,
+    receiver: &str,
+    bound_bus: Option<&ir::BusBindingSchema>,
+    bus_adapters: Option<&[expr::TestbenchBusAdapterPlan]>,
+) -> String {
+    let mut occupied = HashSet::new();
+    occupied.extend(receiver.split('.').map(str::to_string));
+    if let Some(func) = prog.functions.get(function.index()) {
+        occupied.extend(func.locals.iter().map(|local| local.name.clone()));
+    }
+    if let Some(bus) = bound_bus {
+        occupied.insert(bus.field.clone());
+    }
+    if let Some(adapters) = bus_adapters {
+        for adapter in adapters {
+            for signal in &adapter.signals {
+                occupied.insert(signal.field.clone());
+                occupied.insert(signal.symbol.clone());
+            }
+        }
+    }
+    occupied.insert("dut".to_string());
+    occupied.insert("value".to_string());
+    crate::codegen::render_support::collision_free_generated_ident("_t", &occupied)
 }
 
 /// Restore runtime-only state owned by `component` and its nested by-value
@@ -2489,6 +2628,7 @@ fn emit_component_runtime_reset(
         }
     }
     for field in &comp.fields {
+        if field.is_ref { continue; }
         match &field.kind {
             ir::ComponentFieldKind::Event { .. } => {
                 writeln!(out, "{pad}{inst_path}.{}.clear();", field.name).ok();
@@ -2641,6 +2781,7 @@ fn emit_nested_connects(
 ) {
     let comp = &prog.components[component.index()];
     for f in &comp.fields {
+        if f.is_ref { continue; }
         if let ir::ComponentFieldKind::Sub { component: sub, .. } = &f.kind {
             let sub_path = format!("{inst_path}.{}", f.name);
             let sub_comp = &prog.components[sub.index()];
@@ -2729,12 +2870,12 @@ pub(in crate::codegen::tbir) fn emit_lifecycle_checkers(
         .ok();
         writeln!(
             out,
-            "{pad1}if ({tag}_period > 0 && (int64_t)cycle_count - {last} >= {tag}_period) {{"
+            "{pad1}if ({tag}_period > 0 && cycle_count - {last} >= (uint64_t){tag}_period) {{"
         )
         .ok();
         writeln!(
             out,
-            "{pad2}{last} = (int64_t)cycle_count;"
+            "{pad2}{last} = cycle_count;"
         )
         .ok();
         let call = component_callable_call(
@@ -2934,12 +3075,12 @@ pub(in crate::codegen::tbir) fn emit_lifecycle_checkers(
             .ok();
             writeln!(
             out,
-            "{pad1}if ({tag}_period > 0 && (int64_t)cycle_count - {last} >= {tag}_period) {{"
+            "{pad1}if ({tag}_period > 0 && cycle_count - {last} >= (uint64_t){tag}_period) {{"
         )
         .ok();
             writeln!(
                 out,
-                "{pad2}{last} = (int64_t)cycle_count;"
+                "{pad2}{last} = cycle_count;"
             )
             .ok();
             // 1. User body (typically a heartbeat log).
@@ -2965,8 +3106,8 @@ pub(in crate::codegen::tbir) fn emit_lifecycle_checkers(
             writeln!(
             out,
             "{pad2}if ({tag}_max_idle > 0 \
-             && (int64_t)((uint64_t)cycle_count - {inst_path}.{input_heartbeat}) >= {tag}_max_idle \
-             && (int64_t)((uint64_t)cycle_count - {inst_path}.{output_heartbeat}) >= {tag}_max_idle) {{"
+             && cycle_count - {inst_path}.{input_heartbeat} >= (uint64_t){tag}_max_idle \
+             && cycle_count - {inst_path}.{output_heartbeat} >= (uint64_t){tag}_max_idle) {{"
         )
         .ok();
             writeln!(
@@ -2985,6 +3126,7 @@ pub(in crate::codegen::tbir) fn emit_lifecycle_checkers(
     // Recurse into by-value sub-components (an env holding an agent that
     // carries a watchdog / periodic handler).
     for f in &comp.fields {
+        if f.is_ref { continue; }
         if let ir::ComponentFieldKind::Sub { component: sub, .. } = &f.kind {
             let sub_path = format!("{inst_path}.{}", f.name);
             emit_lifecycle_checkers(
@@ -3033,12 +3175,12 @@ fn emit_tb_periodic_services(
         emit_persistent_setup_bindings(out, 2, run_context);
         writeln!(
             out,
-            "{INDENT}{INDENT}if ((int64_t)cycle_count - {last} >= {period}) {{"
+            "{INDENT}{INDENT}if (cycle_count - {last} >= (uint64_t){period}) {{"
         )
         .ok();
         writeln!(
             out,
-            "{INDENT}{INDENT}{INDENT}{last} = (int64_t)cycle_count;"
+            "{INDENT}{INDENT}{INDENT}{last} = cycle_count;"
         )
         .ok();
         writeln!(out, "{INDENT}{INDENT}{INDENT}{lambda}();").ok();
@@ -3670,7 +3812,6 @@ fn emit_test(
                     outofline_lifecycle: Some(outofline_lifecycle),
                     durable_capture: false,
                     async_scheduler: "sched",
-                    async_slots: "_harc_callback_slots",
                 },
             )?;
         }
@@ -3903,7 +4044,9 @@ fn emit_test(
     // cooperative single-thread output stays byte-identical to before.
     runtime::drive_bootstrap(out, &actor_threads);
     runtime::mt_worker_setup(out, &actor_threads, qualified_clock_wait);
+    writeln!(out, "{INDENT}try {{").ok();
     runtime::drive_loop(out, clocked, &actor_threads, qualified_clock_wait);
+    writeln!(out, "{INDENT}}} catch (const harc_rt::HarcFatalAbort&) {{}}").ok();
     runtime::mt_worker_shutdown(out, &actor_threads);
     let covers: Vec<(ir::CoverCheckId, &ir::CoverCheckSchema)> = test
         .cover_checks

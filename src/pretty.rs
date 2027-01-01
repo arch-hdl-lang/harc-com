@@ -547,7 +547,7 @@ fn print_transactor(out: &mut String, t: &TransactorDecl, depth: usize) {
     pad(out, depth);
     write!(out, "transactor {}", t.name.name).ok();
     if !t.params.is_empty() {
-        print_paren_params(out, &t.params);
+        print_generic_params(out, &t.params);
     }
     if let Some(b) = &t.bound_to {
         write!(out, " bound to ").ok();
@@ -595,6 +595,7 @@ fn print_component_item(out: &mut String, it: &ComponentItem, depth: usize) {
             print_doc(out, &f.doc, depth);
             if !f.probes.is_empty() {
                 pad(out, depth);
+                if f.visibility == MemberVisibility::Private { write!(out, "private ").ok(); }
                 write!(out, "let {} : ", f.name.name).ok();
                 print_type(out, &f.ty);
                 writeln!(out).ok();
@@ -606,6 +607,13 @@ fn print_component_item(out: &mut String, it: &ComponentItem, depth: usize) {
                 return;
             }
             pad(out, depth);
+            match f.visibility {
+                MemberVisibility::Private => write!(out, "private ").ok(),
+                MemberVisibility::Public => None,
+            };
+            if f.is_readonly {
+                write!(out, "readonly ").ok();
+            }
             write!(out, "{} : ", f.name.name).ok();
             if let Some(d) = f.direction {
                 let s = match d {
@@ -614,6 +622,12 @@ fn print_component_item(out: &mut String, it: &ComponentItem, depth: usize) {
                     Direction::InOut => "inout",
                 };
                 write!(out, "{s} ").ok();
+            }
+            if f.is_const {
+                write!(out, "const ").ok();
+            }
+            if f.is_ref {
+                write!(out, "ref ").ok();
             }
             print_type(out, &f.ty);
             if let Some(b) = &f.bound_to {
@@ -660,9 +674,16 @@ fn print_component_item(out: &mut String, it: &ComponentItem, depth: usize) {
             // methods use `end function [<name>]` so the closer
             // mirrors the opener.
             pad(out, depth);
+            match h.visibility {
+                MemberVisibility::Private => write!(out, "private ").ok(),
+                MemberVisibility::Public => None,
+            };
             if h.is_hookable {
                 write!(out, "hookable {}", h.name.name).ok();
             } else {
+                if h.is_readonly {
+                    write!(out, "readonly ").ok();
+                }
                 write!(out, "function {}", h.name.name).ok();
             }
             print_paren_params(out, &h.params);
@@ -755,6 +776,15 @@ fn print_on_handler(out: &mut String, h: &OnHandler, depth: usize) {
     if h.phase == OnPhase::PostEval {
         write!(out, " phase post_eval").ok();
     }
+    match h.edge {
+        EdgeMode::Rising => {}
+        EdgeMode::Falling => {
+            write!(out, " falling").ok();
+        }
+        EdgeMode::Level => {
+            write!(out, " level").ok();
+        }
+    };
     writeln!(out).ok();
     print_block_inner(out, &h.body, depth + 1);
     pad(out, depth);
@@ -1104,7 +1134,30 @@ fn print_stmt(out: &mut String, s: &Stmt, depth: usize) {
         StmtKind::For(f) => {
             pad(out, depth);
             write!(out, "for {} in ", f.var.name).ok();
-            print_expr(out, &f.iter);
+            if let (
+                Some(end),
+                ExprKind::RangeLit {
+                    lo: Some(lo),
+                    hi: Some(hi),
+                    ..
+                },
+            ) = (f.range_end, &*f.iter.kind)
+            {
+                print_expr(out, lo);
+                write!(
+                    out,
+                    " {} ",
+                    if end == RangeEnd::Exclusive {
+                        "..<"
+                    } else {
+                        "..="
+                    }
+                )
+                .ok();
+                print_expr(out, hi);
+            } else {
+                print_expr(out, &f.iter);
+            }
             writeln!(out).ok();
             print_block_inner(out, &f.body, depth + 1);
             pad(out, depth);
@@ -1503,6 +1556,11 @@ pub fn print_expr(out: &mut String, e: &Expr) {
         }
         ExprKind::Index { target, index } => {
             print_expr(out, target);
+            if matches!(&*index.kind, ExprKind::RangeLit { lo: Some(_), hi: Some(_), .. } | ExprKind::RangeLit { end: Some(_), .. }) {
+                // The range printer includes its own brackets.
+                print_expr(out, index);
+                return;
+            }
             write!(out, "[").ok();
             print_expr(out, index);
             write!(out, "]").ok();
@@ -1535,6 +1593,10 @@ pub fn print_expr(out: &mut String, e: &Expr) {
         ExprKind::ForkCall { call } => {
             write!(out, "fork ").ok();
             print_expr(out, call);
+        }
+        ExprKind::Ref(inner) => {
+            write!(out, "ref ").ok();
+            print_expr(out, inner);
         }
         ExprKind::Cast { expr, ty } => {
             print_expr(out, expr);
@@ -1584,12 +1646,21 @@ pub fn print_expr(out: &mut String, e: &Expr) {
             print_hash_count(out, count);
             write!(out, "]").ok();
         }
-        ExprKind::RangeLit { lo, hi } => {
+        ExprKind::RangeLit { lo, hi, end } => {
             write!(out, "[").ok();
             if let Some(l) = lo {
                 print_expr(out, l);
             }
-            write!(out, "..").ok();
+            write!(
+                out,
+                "{}",
+                match end {
+                    Some(RangeEnd::Exclusive) => "..<",
+                    Some(RangeEnd::Inclusive) => "..=",
+                    None => "..",
+                }
+            )
+            .ok();
             if let Some(h) = hi {
                 print_expr(out, h);
             }
@@ -1652,7 +1723,7 @@ pub fn print_expr(out: &mut String, e: &Expr) {
                 write!(out, " with ").ok();
                 for (i, e) in with_body.iter().enumerate() {
                     if i > 0 {
-                        write!(out, "; ").ok();
+                        write!(out, " ").ok();
                     }
                     print_randomize_constraint_inline(out, e);
                 }
@@ -1846,7 +1917,7 @@ fn print_log_call(out: &mut String, kw: &str, args: &[CallArg], depth: usize) {
     writeln!(out, ")").ok();
 }
 
-fn binary_op_str(op: BinaryOp) -> &'static str {
+pub(crate) fn binary_op_str(op: BinaryOp) -> &'static str {
     use BinaryOp::*;
     match op {
         Add => "+",
@@ -1872,6 +1943,7 @@ fn binary_op_str(op: BinaryOp) -> &'static str {
         BitXor => "^",
         Shl => "<<",
         Shr => ">>",
+        Ashr => ">>>",
         PipeImplies => "|->",
         PipeImpliesNext => "|=>",
         Throughout => "throughout",

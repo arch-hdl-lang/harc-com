@@ -444,6 +444,7 @@ pub(crate) fn lower_transactor(
     let method_ctx = LowerCtx {
         source_id: record_ctx.source_id,
         diagnostics: record_ctx.diagnostics.clone(),
+        sv_semantics: record_ctx.sv_semantics,
         dut_field: dut_field.clone(),
         tb_field: None,
         cov_fields: HashMap::new(),
@@ -608,6 +609,7 @@ pub(crate) fn lower_transactor(
             ret_ty,
             has_ret: f.ret.is_some(),
             hookable: h.is_hookable,
+            readonly: h.is_readonly,
             active_only,
             cov_hook_subs: Vec::new(),
         });
@@ -909,6 +911,7 @@ fn lower_bound_target_transactor(
     let body_ctx = LowerCtx {
         source_id: record_ctx.source_id,
         diagnostics: record_ctx.diagnostics.clone(),
+        sv_semantics: record_ctx.sv_semantics,
         dut_field: String::new(),
         tb_field: None,
         cov_fields: HashMap::new(),
@@ -1534,6 +1537,7 @@ fn lower_bound_initiator_transactor(
     let method_ctx = LowerCtx {
         source_id: record_ctx.source_id,
         diagnostics: record_ctx.diagnostics.clone(),
+        sv_semantics: record_ctx.sv_semantics,
         dut_field: "dut".to_string(),
         tb_field: None,
         cov_fields: HashMap::new(),
@@ -1689,6 +1693,7 @@ fn lower_bound_initiator_transactor(
             ret_ty,
             has_ret: f.ret.is_some(),
             hookable: h.is_hookable,
+            readonly: h.is_readonly,
             active_only,
             cov_hook_subs: Vec::new(),
         });
@@ -2087,8 +2092,8 @@ fn lower_state_field(
     // anything else silently degrades to `= 0` — a `default 1 + 1`
     // state field starts at 0, not 2.
     let default = match &f.default {
-        None => 0,
-        Some(d) => super::components::fold_field_default(
+        None => crate::ir::ScalarDefault::Narrow(0),
+        Some(d) => super::components::fold_field_default_full(
             d,
             Some(&f.ty),
             &record_ctx.const_vals(),

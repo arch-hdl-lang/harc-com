@@ -194,12 +194,21 @@ And `use` is the ARCH-style namespace import (§3.6), distinct from `apply` whic
 | `agent Name` (and `transactor`/`env`) | `#(` → parameters; `bound` → bound-to clause; newline → body opens |
 | `name : type` (field decl) | `default` → default clause; `with` → attributes; newline / `,` → end of field |
 | `on event-expr` | `pre` → pre-hook; `post` → post-hook; newline → main handler body |
-| `assert`/`assume` | IDENT (followed by `;` or end-of-line) → named property; expression → inline boolean or temporal property (the temporal operators `|=>`, `##N`, etc. are part of the expression grammar, not separate productions) |
+| `assert`/`assume` | IDENT (followed by end-of-line) → named property; expression → inline boolean or temporal property (the temporal operators `|=>`, `##N`, etc. are part of the expression grammar, not separate productions) |
 | `end` | `module` / `transaction` / `agent` / etc. → close that named declaration; `on` / `fork` / `when` / etc. → close anonymous compound block |
 
 New language features must preserve this property. The check is mechanical: for every keyword that introduces a construct, FIRST sets of all possible continuations must be pairwise disjoint.
 
 **Block syntax: end-construct style throughout.** HARC follows ARCH's `end <kind> [<name>]` convention for all block bodies — no curly braces for declaration bodies, statement-block bodies, or compound expressions. A named declaration closes with `end <kind> <name>` (e.g., `end module AxiSlaveTb`); an anonymous compound block closes with `end <kind>` (e.g., `end on`, `end fork`, `end when`). The named-end form is the parser-validating, AI-codegen-friendly shape that ARCH §2.4 commits to, and HARC mirrors it. Curly braces are reserved for *value literals* — set literals (`{READ, WRITE}`), distribution literals (`dist {[0..0xFF] :/ 80}`), record/struct literals — never for blocks.
+
+**Statement separation: newlines, never `;`.** Statements and items are separated by newlines. A statement ends at a newline or at its block's `end` / `else` / `elsif`; a second statement on the same line (`let a : uint<8> = 1 let b : uint<8> = 2`) is a compile error; `;` is not a separator, and the parser rejects it where a statement ends (the only `;` in HARC is the ARCH-inherited terminator of a `bus` member such as `tlm_method ... : blocking;`). A newline also ends an expression before a postfix `(` or `[`: a call's argument list and an index/slice must open on the same line as the callee or indexed expression, so
+
+```
+let y : uint<8> = a
+(g())
+```
+
+is two statements (the second a parenthesized call of `g`), never `a(g())`. The rule holds inside brackets too; line breaks *between* arguments or elements stay free. An expression standing alone as a statement must have an effect: a call (including `fork` and `$system` calls), a send (`<-`) or a `randomize(...)`, possibly parenthesized or as a ternary arm. Any other expression statement — `x`, `[1]`, `a + b`, `(x)` — only computes a discarded value and is a compile error, so a line the newline rule splits off can never vanish silently.
 
 **Discard pattern `_` in binding positions.** A lone underscore is a binding name that says "I need to introduce a binding here but don't intend to read it." It is not an identifier — it cannot be referenced from the body, and reusing the same `_` in nested binders does not collide. v1 admits `_` in discard-capable binders:
 
@@ -216,7 +225,7 @@ for _ in 1 .. 10
 end for
 ```
 
-A bare `wait N cycles` (§7.4) is the cleaner form when the loop body is *only* the wait. Use a real loop variable name (`for i in 0 .. N`) when the body actually consumes the index; use `_` when the body does not. **The range is inclusive of both endpoints** — `for i in 0 .. N` runs `i = 0, 1, …, N` (that is `N + 1` iterations), matching ARCH's `..` so the two co-authored languages agree. This differs from Rust/Python's half-open `range`. To spin exactly `N` times with an unused index, write `for _ in 1 .. N` (or prefer `wait N cycles`); to walk the `N` zero-based indices of an `N`-element structure, write `for i in 0 .. N - 1`.
+A bare `wait N cycles` (§7.4) is the cleaner form when the loop body is *only* the wait. Use a real loop variable name (`for i in 0 .. N`) when the body actually consumes the index; use `_` when the body does not. **The range is inclusive of both endpoints** — `for i in 0 .. N` runs `i = 0, 1, …, N` (that is `N + 1` iterations), matching ARCH's `..` so the two co-authored languages agree. This differs from Rust/Python's half-open `range`. To spin exactly `N` times with an unused index, write `for _ in 1 .. N` (or prefer `wait N cycles`); to walk the `N` zero-based indices of an `N`-element structure, prefer `for i in 0 ..< N` (also safe when `N` is zero).
 
 **Ternary `cond ? then : else`.** A C/SystemVerilog-style conditional expression. Right-associative; precedence is just above implication (`|->`, `|=>`) and below every other operator, so `a + b ? x : y` parses as `(a + b) ? x : y` and `a ? b : c ? d : e` parses as `a ? b : (c ? d : e)`. There is no `if`-as-expression in HARC; for value selection inside an expression context, use ternary.
 
@@ -226,6 +235,113 @@ let bound = i < hi ? i : hi - 1
 ```
 
 Lowers to a parenthesized C++ ternary in the generated TB.
+
+**Result widths and signedness of binary operators.** Plain arithmetic
+widens like ARCH (ARCH spec §3.2) and never wraps silently; signed and
+unsigned operands never combine implicitly.
+
+| Expression | Static result width |
+|---|---|
+| `a + b`, `a - b` | `max(W(a), W(b)) + 1` |
+| `a * b` | `W(a) + W(b)` |
+| `a / b`, `a % b`, `a << n`, `a >> n` | `W(a)` |
+| `a \| b`, `a ^ b` | `max(W(a), W(b))` (an untyped literal operand must fit its typed peer, so this is the typed width) |
+| `a & b` | the narrower unsigned operand's width (a literal mask bounds it; the result is then unsigned) |
+| `a +% b`, `a -% b`, `a *% b` | `max(W(a), W(b))` (unsigned residue) |
+| `x.trunc/zext/sext/resize<N>()` | `N` |
+
+An untyped integer literal or untyped `const` contributes the bits of its
+value, so `uint<8> + 1` and `uint<8> + K` (with `const K = 3`) are 9-bit
+values. The value is exact at that width: the operation runs in the carrier
+its result needs (`u64 + 1` is a 65-bit value with its carry, `p * q` on two
+`uint<40>` is 80 bits), and an unsigned difference is its result-width
+pattern (`uint<8>(1) - uint<8>(255)` is the `uint<9>` value 258).
+
+Storing a result into a narrower typed slot — a typed `let`, a local, a
+component / scoreboard / testbench / transactor-state field, a record or
+transaction field, a `Vec` element, a queue push, a helper argument, a return
+value, or a typed `const` — is the ordinary narrowing error. Write the intent
+explicitly: a wrapping operator (`count = count +% 1`; through 64 bits),
+`.trunc<N>()` (`(a + 1).trunc<8>()`, at any width), an explicit `as` cast in a
+`const`, or a wider declaration. A signed accumulator keeps its sign with
+`.resize<N>()` (`total = (total + v).resize<32>()`), because a wrapping
+operator's residue is unsigned; negate with unary `-x` rather than `0 - x`.
+
+An untyped `let` of a composed expression infers its result type (`let c =
+a + 1` is a `uint<9>`, `let pq = p * q` a `uint<80>`), so storing it later
+into a narrower slot is a narrowing error, and it shifts and divides at that
+width; this changes one case of the shift and division rules above, where an
+untyped `let` was width-erased. `let x = 5` — an untyped integer literal or
+literal-only expression with no type (`let x = 1 + 299`, `let n = ~0`,
+`let s = 1 << 3`, `let k = K` for an untyped `const K`) — is an error: a
+literal has no width or signedness to infer, so the declaration names one
+(`let x : uint<32> = 5`). A sized literal (`4'd3`) declares its width and is
+accepted. A discard is no exception: `let _ = 1` is the same error.
+
+An untyped literal as the left operand of a shift by a non-constant amount
+is an error for the same reason — `5 << n` has no width to shift in. Give it
+one with a cast: `(5 as uint<16>) << n`. A shift whose amount is a constant
+is a literal-only expression and is evaluated exactly.
+
+A width method sees its receiver's result width, carry included:
+`(a + 1).zext<16>()` keeps bit 8 of the 9-bit sum, `.trunc<8>()` narrows that
+sum, and on a signed receiver `(s + t).sext<16>()` extends from the 9-bit
+result, so a sum that overflows 8 bits keeps its true value instead of
+wrapping first. One exception: a composed *signed* receiver whose operands are
+wider than 64 bits is extended from the operands' width, because a signed
+value of that width is held as its declared-width bit pattern in an unsigned
+carrier, so the bit above it is not a sign bit until the operand is extended.
+
+A binary operator whose two operands have declared, different signedness —
+comparison, equality, arithmetic or bitwise — is a compile-time error in
+procedural code, in a `const` initializer and in a `keep` / `randomize ...
+with` constraint (including `Vec`/list elements and `foreach` variables), and
+so are the two arms of a conditional `? :`. Convert one side with
+`as sint<N>` / `as uint<N>`. An untyped literal or untyped constant —
+including a literal expression such as `~0` — is judged by its exact value:
+a negative one is a signed value, so `a < -1`, `a < ~0` or `a < NEG` (with
+`const NEG = -5`) on a `uint` `a` is the mixed-signedness error. Enum values
+and widthless values (a list `.size()`, an unsized DUT-port read) are not
+judged, and neither are a shift count and the logical `&&` / `||`.
+
+**Strict fit.** An untyped literal or untyped constant has no type of its
+own, so it takes the type it meets — and its exact value must fit that type.
+There is one rule, in procedural code, in a `const` initializer and in a
+constraint, with no reinterpretation of bit patterns anywhere:
+
+- Stored into a typed slot (a typed `let` or `const`, an assignment, a
+  field or a field `default`, a `Vec` element, a queue push, a helper
+  argument or return value),
+  it must fit the declared type: `let x : uint<8> = -1`,
+  `let s : sint<8> = 0xFF`, `let u : uint<32> = ~0` and
+  `const ALL : uint<64> = ~0` are errors. Write the value that fits
+  (`0xFFFF_FFFF_FFFF_FFFF`, `-1`) or convert explicitly
+  (`(~0) as uint<64>`).
+- As an operand of a comparison, an equality or a bitwise `& | ^`, it adapts
+  to the typed peer only when its value fits the peer's type:
+  `s < 0x8000000000000000` or `s == 0xFFFF_FFFF_FFFF_FFFF` on a `sint<64>`
+  `s`, `a == 300` and `a | 300` on a `uint<8>` `a`, are errors (so the
+  `| ^` max-width rule above applies to typed operands). The same holds for
+  the members and range bounds of a membership test (`keep u in {1, 300}`),
+  and for the constant values and range bounds of a covergroup bin on a
+  coverpoint of declared type (one that reads no width-erased DUT port):
+  `[2..300]` or `{-1}` on a `uint<8>` coverpoint is an error.
+- `+ - *` (and `+% -% *%`) widen per ARCH: the literal contributes its own
+  value bits and need only match the peer's signedness (a non-negative value
+  against a `uint`, any value against a `sint`), at any width —
+  `a + 300` is a 10-bit value, `s + 0x8000000000000000` on a `sint<64>` a
+  65-bit one, and `u * 0x1_0000_0000_0000_0000` on a `uint<64>` a 129-bit
+  one.
+- A literal-only expression is evaluated exactly before it is judged:
+  `3 << 63` is `3 * 2**63`, so it fits a `uint<128>` but not a `uint<64>`,
+  and `(0 - 3) << 62` stays negative. One that cannot be evaluated — a zero
+  divisor (`1 / 0`), a shift amount outside `0..=1024` — is an error
+  wherever it appears, as it is in a `const`.
+
+Because constants are evaluated exactly, like runtime values, a `const` and
+the same expression at runtime always agree: `const C : uint<65> = ~0` and
+`let c : uint<65> = ~0` are both errors, and with the explicit cast both are
+`2**65 - 1`.
 
 ---
 
@@ -681,6 +797,8 @@ This is a strict win over e: the `use` line tells you the aspect *exists*; the `
 - Conflicts at the field level (two extensions adding the same field name with different types) are compile errors. Conflicts at the constraint level (unsatisfiable composed constraints) are runtime solver failures with both sources reported.
 - Nested scopes inherit applies from their enclosing scope; nested `apply` adds to the inherited set, never removes.
 
+**Naming the target.** `extend T` names `T` directly. A qualified `extend P.T` (nested packages chain as `P.Q.T`) resolves its qualifier as a package path, first relative to the package enclosing the `extend` (inside `package Outer`, `P` means `Outer.P` when that exists) and then absolute from the root. The package must be declared in an input file — `use` imports carry only buses, not packages — and may be opened more than once (all its declarations count). One of those declarations must itself declare `T` as a base declaration; a qualifier that names no package, or a package that declares no `T`, is a compile error. The closer repeats the opener's full dotted path: `extend P.T ... end extend P.T`; `end extend T` (or any other path) is a mismatched closing name.
+
 **Depth-1 rule: `extend` targets base type declarations only.**
 
 This is the single most important constraint on the aspect system, and it's what addresses the "where does this come from" critique of unrestricted AOP. An `extend` block must name a type declared with `transaction`, `struct`, `agent`, `env`, etc. — never another `extend` or aspect package.
@@ -701,6 +819,8 @@ package StrictBursts
 end package StrictBursts
 ```
 
+`extend ShortBursts.AxiTxn` is rejected because package `ShortBursts` only *extends* `AxiTxn`; it does not declare it.
+
 What this rules out: extension chains. What it allows (and is sufficient): multiple flat extensions of the same base. Composition is realized at `apply` sites by stacking activations, not by chaining extension definitions:
 
 ```
@@ -709,7 +829,9 @@ extend AxiTxn keep B end extend AxiTxn          // package B, depth 1
 extend AxiTxn keep C end extend AxiTxn          // package C, depth 1
 
 test T
-    apply A; apply B; apply C                   // effective type: AxiTxn ∧ A ∧ B ∧ C
+    apply A                                     // effective type: AxiTxn ∧ A ∧ B ∧ C
+    apply B
+    apply C
 end test T
 ```
 
@@ -923,6 +1045,20 @@ keep all_writes.count_of(.burst == FIXED) <= 8        // bound on FIXED bursts
 
 The constraint solver lowers quantifiers over bounded list types into expanded constraint sets at elaboration. Unbounded lists are not constrainable; the compiler errors with a pointer to the unbounded type.
 
+For bounded-list constraints, `sum(items[1 ..< 3])` sums elements 1 and 2.
+`sum(items[1 ..= 3])` includes element 3 if present. Equal endpoints give
+zero for the half-open sum and the element at that index for the inclusive
+sum if present. Reversed ranges contribute zero. Explicit endpoints support
+nonnegative integer literals and the list's own length as the upper bound.
+Use `sum(items[0 ..< items.len()])` for the full list, including an empty list.
+Bare `sum(items[lo .. hi])` now has the same inclusive semantics and bound
+requirements as `..=`. Earlier compilers excluded the upper endpoint. A warning
+at `..` suggests `..<` for the previous half-open sum and `..=` to make the
+new inclusive behavior explicit. With literal endpoints, the half-open spelling preserves the legacy
+sum over the solver's unrolled slots. Use the list length as the upper bound
+when only active elements should contribute to a half-open sum.
+`--allow-bare-ranges` suppresses this warning.
+
 ---
 
 ## 5. Properties — One Syntax, Three Roles
@@ -995,6 +1131,33 @@ covergroup AxiOps @(posedge dut.axi_s.aclk)
     cross cp_burst, cp_len
 end covergroup AxiOps
 ```
+
+
+Explicit bracketed bin ranges use `[lo ..< hi]` to exclude the upper endpoint
+and `[lo ..= hi]` to include it. Both include the lower endpoint: `[0 ..< 5]`
+and `[0 ..= 4]` match 0 through 4. Bare `[lo .. hi]` keeps its existing
+inclusive behavior and does not receive the numeric-loop bare-range warning.
+
+An omitted bound is unbounded: `[..< hi]` matches values below `hi`,
+`[..= hi]` includes `hi`, and `[lo ..<]` / `[lo ..=]` match values at least
+`lo`. `[..<]` and `[..=]` match every sampled value. Equal endpoints are empty
+for `..<` and a singleton for `..=`; reversed endpoints match nothing.
+These are predicates, not enumerated sequences, and never subtract from an
+endpoint. Ranges may appear in nested bin sets, for example
+`{[0 ..< 5], {[8 ..= 9], 12}}`. Parenthesize low-precedence bound expressions.
+
+Bounds retain the existing coverage scalar typing rules, including strict
+constant fit to a declared coverpoint type. Signed ranges compare signed
+values; unsigned ranges preserve the full unsigned domain. Constants fold
+at compilation. Runtime bounds are reevaluated at each sample event, using
+the existing left-to-right, short-circuit membership evaluation (an upper
+bound need not be evaluated when the lower comparison fails). They are not
+frozen on the first sample. Existing purity and supported-expression checks
+still apply.
+
+TB-IR supports explicit ranges on its supported scalar and wide coverpoints.
+The legacy v1 emitter supports scalar targets/bounds through 64 bits; wider
+explicit targets or bounds require `--codegen tbir`. Constraint sums also support explicit endpoints.
 
 The `@(...)` clause defines the semantic sample event for the covergroup.
 Clocked covergroups sample on the named edge:
@@ -1199,10 +1362,12 @@ The `hookable` marker is mandatory on the method declaration — only methods th
 ```
 fork
     branch
-        drv.send(t1); drv.send(t2)        // sequence A
+        drv.send(t1)                      // sequence A
+        drv.send(t2)
     end branch
     branch
-        mon.expect(t1); mon.expect(t2)    // sequence B
+        mon.expect(t1)                    // sequence B
+        mon.expect(t2)
     end branch
 join_all
 ```
@@ -1213,8 +1378,10 @@ Compiles to one coroutine per branch with explicit suspend points at each cycle 
 
 **Loops.** Four loop forms cover the common cases:
 
-- `for i in lo .. hi ... end for` — bounded count, **inclusive of both `lo` and `hi`** (`i = lo, lo+1, …, hi`, i.e. `hi - lo + 1` iterations), matching ARCH's `..`; `i` available in the body, or `_` when unused. (To repeat exactly `N` times, `for _ in 1 .. N` or `repeat N`; to index an `N`-element structure, `for i in 0 .. N - 1`.)
-- `repeat <expr> ... end repeat` — fixed iteration count; no induction variable.
+- Numeric loops support `for i in lo ..< hi` (upper endpoint excluded) and `for i in lo ..= hi` (upper endpoint included). Thus `0 ..< 5` and `0 ..= 4` both visit five indices. Equal endpoints give zero iterations for `..<` and one for `..=`; reversed endpoints give zero iterations. Explicit ranges use 64-bit counters (signed when either bound requires signed values) and evaluate both bounds once, in left-to-right order, before the loop. Inclusive loops stop at the endpoint without incrementing past it, including after `continue`. Use bounds representable in the selected counter type.
+- Bare `lo .. hi` retains its existing inclusive behavior. CLI compilation warns at the operator; `--allow-bare-ranges` suppresses this warning. Replace `..` with `..=` to make the current endpoint semantics explicit; use `..<` when exclusion is intended. For zero-based count loops prefer `0 ..< N`, which is empty when `N` is zero.
+- Explicit `..<` / `..=` operators are currently supported in numeric `for` headers, bracketed coverage-bin ranges (§6.2), and bounded-list constraint sums (§4).
+- `repeat <expr> ... end repeat` — fixed iteration count; no induction variable. A count that is a negative compile-time constant is a compile error; a count that is negative at run time runs the body zero times.
 - `while <cond> ... end while` — pre-tested loop; the body re-checks `cond` on each iteration.
 - `loop ... end loop` — infinite; exit via `break` (typically inside an `if`).
 
@@ -1305,7 +1472,7 @@ This means severity composes — you can pass it through generics, store it in a
 
 ```
 log(info, "details", verbosity=HIGH)         // override default verbosity
-log(info, "...", id="AXI_DRV")               // override implicit component ID
+log(info, "...", id="AXI_DRV")               // tag with an ID for --verbosity-of
 log(info, "...", id="AXI_DRV", verbosity=HIGH)
 ```
 
@@ -1319,9 +1486,9 @@ log(info, "...", id="AXI_DRV", verbosity=HIGH)
 | `info` | MEDIUM | yes |
 | `debug` | HIGH | no — must opt in via `--verbosity HIGH` or higher |
 
-The runtime exposes verbosity as a flag (`harc sim --verbosity HIGH`) and per-component overrides (`--verbosity-of env.agent.xact=DEBUG`). Verbosity levels are LOW / MEDIUM / HIGH / DEBUG / FULL — only messages whose verbosity ≤ the runtime threshold print. `error` and `fatal` always print regardless of threshold (they're test-result-bearing).
+The runtime exposes verbosity as a flag (`harc sim --verbosity HIGH`) and per-ID overrides (`--verbosity-of AXI_DRV=DEBUG`). Verbosity levels are LOW / MEDIUM / HIGH / DEBUG / FULL — only messages whose verbosity ≤ the runtime threshold print. The default threshold is MEDIUM. `error` and `fatal` always print regardless of threshold (they're test-result-bearing). A message hidden by the threshold is still recorded in the semantic trace.
 
-**Component IDs are implicit** from the enclosing TB component context. A `log(info, ...)` call inside `env.agent.xact` gets `id="env.agent.xact"` automatically. The explicit `id=` override is for cases where the call is in a free function or shared utility.
+**Message IDs are explicit.** A log call carries an ID only when it passes `id="..."` (a non-empty, non-interpolated string literal); there are no implicit component IDs. `--verbosity-of ID=LEVEL` (repeatable) matches that ID exactly and replaces the `--verbosity` threshold for those messages, in either direction; calls without a matching `id=` use `--verbosity`. A per-message `verbosity=LEVEL` replaces the severity's default verbosity. Neither affects `error`/`fatal`, which always print. `logf("path", ...)` file sinks obey the same filter as `log`: a message hidden by `--verbosity` / `--verbosity-of` is written to neither stdout nor the file.
 
 **Behavioral semantics by severity:**
 
@@ -1631,7 +1798,7 @@ explicit modes (`drv : T active`) win over inherited ones at any depth.
 - `let drv : T mode` default-constructs the struct; the user assigns DUT pointers and other field values explicitly afterward (`drv.dut = dut`). The mode annotation (`active`/`passive`) selects which body halves get codegen-instantiated.
 - **Mode inheritance through agent and env composition.** A transactor field nested inside an `agent` or `env` (e.g. `agent A { drv : T }`) without an explicit mode inherits its mode from the parent's let-instantiation. Same agent declaration + `let act : A active` makes `act.drv` active; `let pas : A passive` makes it passive. Inheritance cascades through any number of nesting layers — `env E { ag : Agent { drv : T } }` flows mode from `let topenv : E passive` all the way down to `topenv.ag.drv`. A field-level explicit mode (e.g. `drv : T active`) wins over the inherited mode at any depth.
 - `const NAME : Ty = expr` lowers to a file-scope `static constexpr <c_type> NAME = <expr>;` — visible everywhere (main, hookable lambdas, on-handler closures, struct field defaults).
-- **`log` severity test-result semantics** (§7.7) are honored: `log(error, ...)` increments the failure counter so the test fails at end of run; `log(fatal, ...)` additionally aborts this test instance at end of the current cycle. `info` / `warn` / `debug` have no test-result effect. Verbosity filtering, component IDs, and per-component overrides remain deferred — the runtime currently prints all severities unconditionally.
+- **`log` severity test-result semantics** (§7.7) are honored: `log(error, ...)` increments the failure counter so the test fails at end of run; `log(fatal, ...)` additionally aborts this test instance at end of the current cycle. `info` / `warn` / `debug` have no test-result effect. Verbosity filtering is implemented: `--verbosity`, per-message `verbosity=`, and `--verbosity-of` keyed on an explicit `id=` (debug is hidden by default).
 - **`fail("...")` as a standalone statement** — unconditional failure marker. Same emission as the failure arm of `assert ... else fail(...)` (a `sim_log_line("FAIL", ...)` + `errors++;`) just without the surrounding `if (!cond)` guard. Useful when the failure trigger is control-flow-structural rather than expressible as a single boolean predicate (e.g. inside an `if`/`for` body where the condition has already been spelled out by the surrounding code). Supports `${expr}` interpolation in the message string identically to `log`.
 - **Wide bit-vector value type.** HARC unsigned integer and bit-vector values wider than 64 bits lower to `_harc_u128` for 65..128-bit arithmetic and to `harc_rt::HarcWide<N>` for wider value arithmetic, where `N = ceil(width / 32)`. `_harc_u128` uses native unsigned `__int128`; `HarcWide<N>` stores LSB-first 32-bit words and supports unsigned arithmetic, bitwise operations, logical shifts, comparisons, division, modulo, resize, and sign-extension helpers. FFI remains limited to `_harc_u128` for 65..128-bit scalar values; wider values should be passed in slices or through DUT signals.
 - **Bit-vector width-method intrinsics.** Four explicit width-changing operators are supported: `<expr>.trunc<N>()`, `<expr>.zext<N>()`, `<expr>.sext<N>()`, and `<expr>.resize<N>()`. Width `N` must be a positive constant integer literal. Widths up to 128 lower through `_harc_u128`; wider widths lower through `harc_rt::HarcWide<N>`. When the source width is statically known, the compiler rejects wrong-direction `.trunc`, `.zext`, and `.sext` calls and suggests the opposite-direction method. `.resize<N>()` remains direction-agnostic. These intrinsics co-exist with `as uint<N>` / `as sint<N>`; use `.zext<N>()` or `.trunc<N>()` when the source spelling needs explicit width-change semantics.
@@ -2293,7 +2460,11 @@ ISA-spec embedding: a Sail model compiles to a C library, exposed to HARC today 
 **v0 toolchain.** `harc sim --sv <dut.sv> <test.harc> --top <TopModule>` parses
 the HARC source, lowers it to a single `.cpp` testbench plus the runtime
 header, and chains through Verilator to produce a self-contained binary. Run
-the binary to see `ALL TESTS PASSED` or `N TESTS FAILED`.
+the binary to see `ALL TESTS PASSED` or `N TESTS FAILED`. With no `--test`
+(and no `HARC_TEST`), every test in the suite runs, each against a fresh DUT,
+and that banner covers all of them: `ALL TESTS PASSED` only when every test
+passed, otherwise `N TESTS FAILED` with `N` the number of failing tests.
+`--test <name>` runs just that test.
 
 ```mermaid
 flowchart TB

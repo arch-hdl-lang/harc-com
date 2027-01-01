@@ -14,11 +14,11 @@ tb-ir program
 
 fn fn0 run_TransactionBasicTest [kind=Run, owner=tb0]
   locals:
-    %0 total : unknown
+    %0 total : uint<32>
     %1 i : unknown
     %2 cmd : record(r0)
     %3 _anon : unknown
-    %4 __t0 : unknown
+    %4 __t0 : uint<8>
     %5 got : unknown
     %6 final_cmd : record(r0)
   entry = b0
@@ -44,19 +44,18 @@ fn fn0 run_TransactionBasicTest [kind=Run, owner=tb0]
     AssertCheck { cond: (%cmd.tag == 7), on_fail: "cmd[%lld]: default tag=%lld, expected 7", %i, %cmd.tag }
     AssertCheck { cond: (%cmd.expect == 0), on_fail: "cmd[%lld]: expect not re-zeroed (%lld)", %i, %cmd.expect }
     RecordFieldWrite(%cmd.ticks, (%cmd.ticks + %i))
-    Assign(%total, (%total + %cmd.ticks))
+    Assign(%total, (%total + %cmd.ticks).trunc<32 from 33>())
     RecordFieldWrite(%cmd.expect, %total)
     -> Branch(%cmd.flag, b7, b8)
 
   b4:
-    Assign(%i, (%i + 1))
-    -> Jump(b2)
+    -> Branch((%i == 2), b5, b15)
 
   b5:
     DutWrite(dut.en, 0)
     RecordInit(%final_cmd, r0)
     RecordFieldWrite(%final_cmd.expect, %total)
-    -> WaitCycles(2, b14)
+    -> WaitCycles(2, b16)
 
   b6:
     Assign(%_anon, 1)
@@ -77,8 +76,7 @@ fn fn0 run_TransactionBasicTest [kind=Run, owner=tb0]
     -> WaitCycles(1, b13)
 
   b11:
-    Assign(%_anon, (%_anon + 1))
-    -> Jump(b9)
+    -> Branch((%_anon == %__t0), b12, b14)
 
   b12:
     DutRead(%got, dut.count_out)
@@ -90,6 +88,14 @@ fn fn0 run_TransactionBasicTest [kind=Run, owner=tb0]
     -> Jump(b11)
 
   b14:
+    Assign(%_anon, (%_anon + 1))
+    -> Jump(b9)
+
+  b15:
+    Assign(%i, (%i + 1))
+    -> Jump(b2)
+
+  b16:
     AssertCheck { cond: (dut.count_out == %final_cmd.expect), on_fail: "hold: count_out=%lld, expected %lld", dut.count_out, %final_cmd.expect }
     Log(info, "PASS: 3 commands, total=%lld", %final_cmd.expect)
     -> Return

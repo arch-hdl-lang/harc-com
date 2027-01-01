@@ -19,15 +19,17 @@ pub(crate) use implementation::{
     decoded_scalar_ir_type, dotted_path, endpoint_label, event_payloads_agree_in_shape,
     field_scalar_width_ok,
     fixed_vec_elem_ir_type, fixed_vec_ir_type_with_records,
-    fixed_vec_ir_type_with_records_and_consts, fold_field_default, is_event_field,
+    fixed_vec_ir_type_with_records_and_consts, fold_field_default, fold_field_default_full,
+    is_event_field,
     lower_component_bodies, lower_component_schema, lower_event_payload, lower_queue_elem,
-    queue_fixed_vec_elem_ir_type, resolve_connects, resolve_testbench_connects,
+    queue_fixed_vec_elem_ir_type, reject_component_generic_args, resolve_connects,
+    resolve_testbench_connects,
     scalar_width, scoreboard_is_component, testbench_method_param_ir_type,
     testbench_method_schema_ir_type, transactor_has_mode_sensitive_analysis_surface,
     transactor_has_target_threads, transactor_is_always_on_dut_event_host,
     transactor_is_analysis_source, transactor_is_component, transactor_is_dut_poking_bfm,
     transactor_is_event_driven, transactor_is_function_library, transactor_is_passive_helper,
-    transactor_is_reactive_monitor, validate_mode_metadata, CompSource,
+    transactor_is_reactive_monitor, validate_mode_metadata, validate_owned_component_cycles, CompSource,
 };
 
 /// Return the bare self-event name subscribed by a non-periodic

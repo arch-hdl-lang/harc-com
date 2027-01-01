@@ -153,6 +153,11 @@ struct CoverWidths<'a> {
     hook_types: &'a HashMap<String, IrType>,
 }
 
+pub(crate) fn hook_field_key(param: &str, field: &str, indexed: bool) -> String {
+    let suffix = if indexed { "[]" } else { "" };
+    format!("{param}.{field}{suffix}")
+}
+
 fn cover_type_width(ty: &IrType) -> Option<u32> {
     match ty {
         // Widthless scalar types use the compiler's 64-bit host ABI.
@@ -180,9 +185,9 @@ fn cover_expr_width(e: &Expr, widths: &CoverWidths<'_>) -> Option<u32> {
                 .filter(|width| *width != u32::MAX),
         },
         Expr::CovHookArg { param } => widths.hook_types.get(param).and_then(cover_type_width),
-        Expr::CovHookParam { param, field, .. } => widths
+        Expr::CovHookParam { param, field, index } => widths
             .hook_types
-            .get(&format!("{param}.{field}"))
+            .get(&hook_field_key(param, field, index.is_some()))
             .and_then(cover_type_width),
         Expr::Unary(UnOp::Not, _) => Some(1),
         Expr::Unary(UnOp::BitNotHost, _) => None,
@@ -254,7 +259,16 @@ fn cover_expr_signed(e: &Expr, widths: &CoverWidths<'_>) -> bool {
         Expr::Ternary(_, then_expr, else_expr) => {
             cover_expr_signed(then_expr, widths) && cover_expr_signed(else_expr, widths)
         }
-        Expr::WidthCast { kind, .. } => matches!(kind, WidthCastKind::Sext),
+        Expr::WidthCast {
+            kind: WidthCastKind::Sext,
+            ..
+        } => true,
+        Expr::WidthCast {
+            kind,
+            src_width,
+            inner,
+            ..
+        } => late_signed_resize_source(*kind, *src_width, inner, widths).is_some(),
         Expr::Call(CallTarget::Helper { ret, .. } | CallTarget::ExternFn { ret, .. }, _) => {
             matches!(ret, IrType::SInt(_))
         }
@@ -262,12 +276,41 @@ fn cover_expr_signed(e: &Expr, widths: &CoverWidths<'_>) -> bool {
             .hook_types
             .get(param)
             .is_some_and(|ty| matches!(ty, IrType::SInt(_))),
-        Expr::CovHookParam { param, field, .. } => widths
+        Expr::CovHookParam { param, field, index } => widths
             .hook_types
-            .get(&format!("{param}.{field}"))
+            .get(&hook_field_key(param, field, index.is_some()))
             .is_some_and(|ty| matches!(ty, IrType::SInt(_))),
         _ => false,
     }
+}
+
+/// Use the same sampler shape in the source checker and the emitter.
+pub(crate) fn source_coverpoint_shape(
+    target: &Expr,
+    hook_types: &HashMap<String, IrType>,
+) -> Option<(u32, bool)> {
+    if coverpoint_reads_port(target) {
+        return None;
+    }
+    let widths = CoverWidths {
+        prog: &TbProgram::default(),
+        lanes: &HashMap::new(),
+        ports: &HashMap::new(),
+        dut_access: None,
+        hook_types,
+    };
+    Some((
+        cover_expr_width(target, &widths)?,
+        cover_expr_signed(target, &widths),
+    ))
+}
+
+fn coverpoint_reads_port(target: &Expr) -> bool {
+    let mut reads_port = false;
+    crate::ir::visit::walk_expr(target, &mut |expr| {
+        reads_port |= matches!(expr, Expr::Port(_) | Expr::PortSnapshotLane { .. });
+    });
+    reads_port
 }
 
 fn has_unresolved_arch_width(e: &Expr, widths: &CoverWidths<'_>) -> bool {
@@ -298,7 +341,7 @@ fn has_unresolved_arch_width(e: &Expr, widths: &CoverWidths<'_>) -> bool {
         // needing the source's parameter-dependent packed width. Other casts
         // (especially sign extension) still need that width.
         Expr::WidthCast {
-            kind: WidthCastKind::Trunc | WidthCastKind::Resize,
+            kind: WidthCastKind::Trunc | WidthCastKind::TruncMethod | WidthCastKind::Resize,
             ..
         }
         | Expr::BitSlice { .. } => false,
@@ -454,8 +497,16 @@ fn cover_binary_cpp(
         // and incorrectly perform an unshifted operation. v1 evaluates
         // <=64-bit cover shifts in its uint64_t/int64_t host carrier (so a
         // one-bit `en << 1` produces 2); wider values keep their HARC width.
+        // A shift keeps its left operand's declared width (spec §2). Below 64
+        // bits that width is used when it is exact — a cast, width method or
+        // slice; a DUT port read is width-erased and shifts in the 64-bit
+        // carrier, as in procedural code.
+        let narrow = matches!(lhs, Expr::WidthCast { .. } | Expr::BitSlice { .. })
+            .then_some(lhs_width)
+            .flatten()
+            .filter(|w| *w < 64);
         let lhs_width = lhs_width.unwrap_or(64);
-        let shift_width = lhs_width.max(64);
+        let shift_width = narrow.unwrap_or(lhs_width.max(64));
         let shift_count = match rhs_width {
             Some(width) if width > 128 => {
                 format!("harc_rt::harc_wide_shift_count(({rhs_cpp}), {shift_width})")
@@ -465,6 +516,18 @@ fn cover_binary_cpp(
             }
             _ => format!("harc_rt::harc_u64_shift_count((uint64_t)({rhs_cpp}), {shift_width})"),
         };
+        if let Some(width) = narrow {
+            let helper = match (op, lhs_signed) {
+                (BinOp::Shl, false) => "harc_shl_uw",
+                (BinOp::Shl, true) => "harc_shl_iw",
+                (_, false) => "harc_shr_uw",
+                (_, true) => "harc_ashr_iw",
+            };
+            let carrier = if lhs_signed { "int64_t" } else { "uint64_t" };
+            return Ok(format!(
+                "harc_rt::{helper}(({carrier})({lhs_cpp}), {shift_count}, {width})"
+            ));
+        }
         return Ok(match lhs_width {
             width if width > 128 => {
                 let lhs = cover_coerce_cpp(lhs_cpp, Some(width), width, lhs_signed);
@@ -521,16 +584,49 @@ fn cover_binary_cpp(
                 BinOp::Gt => less(&rhs_cpp, &lhs_cpp),
                 BinOp::Ge => format!("(!{})", less(&lhs_cpp, &rhs_cpp)),
                 BinOp::Div if width > 128 => {
-                    format!("harc_rt::harc_wide_sdiv({lhs_cpp}, {rhs_cpp}, {width})")
+                    format!("harc_rt::harc_wide_sdiv_checked({lhs_cpp}, {rhs_cpp}, {width})")
                 }
                 BinOp::Mod if width > 128 => {
-                    format!("harc_rt::harc_wide_smod({lhs_cpp}, {rhs_cpp}, {width})")
+                    format!("harc_rt::harc_wide_smod_checked({lhs_cpp}, {rhs_cpp}, {width})")
                 }
-                BinOp::Div => format!("harc_rt::harc_sdiv_u128({lhs_cpp}, {rhs_cpp}, {width})"),
-                BinOp::Mod => format!("harc_rt::harc_smod_u128({lhs_cpp}, {rhs_cpp}, {width})"),
+                BinOp::Div => format!("harc_rt::harc_sdiv_u128_checked({lhs_cpp}, {rhs_cpp}, {width})"),
+                BinOp::Mod => format!("harc_rt::harc_smod_u128_checked({lhs_cpp}, {rhs_cpp}, {width})"),
                 _ => format!("({lhs_cpp} {} {rhs_cpp})", cover_bin_op_cpp(op)),
             });
         }
+    }
+    // Division and modulo fault (zero divisor, signed MIN / -1) through the
+    // runtime's checked helpers, as in procedural code.
+    match op {
+        BinOp::Div | BinOp::Mod if common_signed => {
+            // The MIN / -1 width follows procedural code: the dividend's
+            // width when it is exact (a cast, width method or slice; a DUT
+            // port is width-erased), widened by an exact divisor's, else
+            // the 64-bit carrier. `cover_common_width` is NOT used here: it
+            // lets a known width stand in for an unknown one, which would
+            // fault on a width-erased dividend that merely equals the
+            // divisor width's MIN.
+            let exact = |e: &Expr, w: Option<u32>| {
+                matches!(e, Expr::WidthCast { .. } | Expr::BitSlice { .. })
+                    .then_some(w)
+                    .flatten()
+            };
+            let width = exact(lhs, lhs_width)
+                .map(|lw| lw.max(exact(rhs, rhs_width).unwrap_or(0)))
+                .unwrap_or(64)
+                .min(64);
+            let helper = if matches!(op, BinOp::Div) {
+                "harc_sdiv_i64"
+            } else {
+                "harc_smod_i64"
+            };
+            return Ok(format!(
+                "harc_rt::{helper}((int64_t)({lhs_cpp}), (int64_t)({rhs_cpp}), {width})"
+            ));
+        }
+        BinOp::Div => return Ok(format!("harc_rt::harc_checked_div({lhs_cpp}, {rhs_cpp})")),
+        BinOp::Mod => return Ok(format!("harc_rt::harc_checked_mod({lhs_cpp}, {rhs_cpp})")),
+        _ => {}
     }
     Ok(format!("({lhs_cpp} {} {rhs_cpp})", cover_bin_op_cpp(op)))
 }
@@ -575,6 +671,23 @@ fn cover_unary_cpp(op: UnOp, inner: &Expr, widths: &CoverWidths<'_>) -> Result<S
         }
         (UnOp::BitNot, Some(width)) if width > 64 => {
             format!("harc_rt::harc_trunc_u128(~((_harc_u128)({rendered})), {width})")
+        }
+        // `BitNot` (unlike `BitNotHost`) is the declared-width complement:
+        // `~u` on a `uint<8>` is the 8-bit value `0xFF - u`, not the 64-bit
+        // host complement. An unsigned result keeps only its `width` bits;
+        // a signed one is the `sint<width>` VALUE, sign-filled into the
+        // `int64_t` carrier from bit `width - 1` (correct whether the
+        // operand arrived sign-filled or as the raw `width`-bit pattern).
+        (UnOp::BitNot, Some(width)) if width < 64 => {
+            if cover_expr_signed(inner, widths) {
+                let shift = 64 - width;
+                format!("((int64_t)(((int64_t)((uint64_t)(~({rendered})) << {shift})) >> {shift}))")
+            } else {
+                format!(
+                    "((uint64_t)(((uint64_t)(~({rendered}))) & 0x{:X}ULL))",
+                    (1u64 << width) - 1
+                )
+            }
         }
         _ => format!("{}({rendered})", cover_un_op_cpp(op)),
     })
@@ -630,6 +743,9 @@ fn cover_expr_cpp(e: &Expr, widths: &CoverWidths<'_>) -> Result<String, EmitErro
                     }
                 }
             }
+        }
+        Expr::Binary(BinOp::Ashr, ..) => {
+            return Err(EmitError("`>>>` is outside the covergroup sampler subset".into()));
         }
         Expr::Binary(op, a, b) => cover_binary_cpp(*op, a, b, widths)?,
         Expr::Unary(op, a) => cover_unary_cpp(*op, a, widths)?,
@@ -800,6 +916,7 @@ fn cover_bin_op_cpp(op: BinOp) -> &'static str {
         BinOp::BitXor => "^",
         BinOp::Shl => "<<",
         BinOp::Shr => ">>",
+        BinOp::Ashr => ">>>",
     }
 }
 
@@ -811,6 +928,49 @@ fn cover_un_op_cpp(op: UnOp) -> &'static str {
     }
 }
 
+/// The source width of a coverpoint width cast. `src_width` is what
+/// lowering could read off the receiver. A hook parameter (`v`), its record
+/// field (`t.f`) or a DUT port has no type until the emitter binds it
+/// (`hook_types` / the DUT access plan), so fall back to the declared width
+/// the emitter can see — for those typed leaves only. A composite
+/// receiver's carrier width is an expression-typing question this sampler
+/// does not settle, so it keeps the unknown-source shapes. `as sint<N>`
+/// records `Some(N)` deliberately and is never overridden.
+fn cover_cast_source_width(
+    src_width: Option<u32>,
+    inner: &Expr,
+    widths: &CoverWidths<'_>,
+) -> Option<u32> {
+    src_width.or_else(|| match inner {
+        Expr::CovHookArg { .. } | Expr::CovHookParam { .. } | Expr::Port(_) => {
+            cover_expr_width(inner, widths)
+        }
+        _ => None,
+    })
+}
+
+/// `.resize<N>()` keeps a signed receiver's signedness, exactly as
+/// `lower_width_method` does procedurally. Lowering applies that rule
+/// itself (as a `Sext` shape) whenever it can see the receiver is signed;
+/// the receivers it cannot see — a `sint` hook parameter, a `sint` record
+/// field of one, a signed DUT port — reach the emitter as a `Resize` with
+/// no source width. `as uint<N>` / `as bits<N>` over an unknown source
+/// lower to `Trunc` (the same emitted shape), so `Resize { src_width: None }`
+/// is always the method. Returns the source width when the late signed
+/// shape applies.
+fn late_signed_resize_source(
+    kind: WidthCastKind,
+    src_width: Option<u32>,
+    inner: &Expr,
+    widths: &CoverWidths<'_>,
+) -> Option<u32> {
+    if kind != WidthCastKind::Resize || src_width.is_some() {
+        return None;
+    }
+    let sw = cover_cast_source_width(None, inner, widths)?;
+    cover_expr_signed(inner, widths).then_some(sw)
+}
+
 fn cover_width_cast_cpp(
     kind: WidthCastKind,
     width: u32,
@@ -818,10 +978,28 @@ fn cover_width_cast_cpp(
     inner: &Expr,
     widths: &CoverWidths<'_>,
 ) -> Result<String, EmitError> {
+    let effective_src = cover_cast_source_width(src_width, inner, widths);
+    if let Some(sw) = late_signed_resize_source(kind, src_width, inner, widths) {
+        let shaped = crate::ir::lower::covergroups::signed_resize(inner.clone(), width, sw);
+        return cover_expr_cpp(&shaped, widths);
+    }
+    // Lowering already checked known receiver widths. When the width is
+    // only available here, enforce the same rule for source width methods.
+    if let (None, Some(sw)) = (src_width, effective_src) {
+        if let Some(why) =
+            crate::ir::lower::covergroups::late_width_method_direction_violation(kind, width, sw)
+        {
+            return Err(EmitError(format!("covergroup coverpoint {why}")));
+        }
+    }
     let e = cover_expr_cpp(inner, widths)?;
+    let src_width = match kind {
+        WidthCastKind::Zext | WidthCastKind::Sext => effective_src,
+        WidthCastKind::Trunc | WidthCastKind::TruncMethod | WidthCastKind::Resize => src_width,
+    };
     if let Some(words) = super::wide_scalar_words(width) {
         return Ok(match kind {
-            WidthCastKind::Trunc => {
+            WidthCastKind::Trunc | WidthCastKind::TruncMethod => {
                 format!("harc_rt::harc_wide_trunc<{words}>({e}, {width})")
             }
             WidthCastKind::Zext => match src_width {
@@ -856,23 +1034,32 @@ fn cover_width_cast_cpp(
         }
     };
     let plain_cast = |e: &str| format!("(({c_unsigned})({e}))");
+    // Zero-extend from the SOURCE width, as procedural `width_cast_cpp`
+    // does: a signed source (`sint<8>` -1) lives sign-filled in an
+    // `int64_t` carrier, so a bare widening cast sampled 2^64-1, not 0xFF.
+    let zext_shape = |e: &str| match src_width {
+        Some(sw) => format!("(({c_unsigned})(harc_rt::harc_trunc_u128((_harc_u128)({e}), {sw})))"),
+        None => plain_cast(e),
+    };
     Ok(match kind {
-        WidthCastKind::Trunc => trunc_shape(&e),
-        WidthCastKind::Zext => plain_cast(&e),
+        WidthCastKind::Trunc | WidthCastKind::TruncMethod => trunc_shape(&e),
+        WidthCastKind::Zext => zext_shape(&e),
         WidthCastKind::Sext => match src_width {
-            Some(sw) if sw < width => {
+            // `sw == width` is the `as sint<W>` cast: take the low `W` bits
+            // and sign-extend from bit `W - 1` (a 64-bit tier value; the
+            // 65..128 tier masks to the declared width, which is the
+            // normalized representation every signed wide op reads).
+            Some(sw) if sw == width && width > 64 => {
+                format!("harc_rt::harc_trunc_u128((_harc_u128)({e}), {width})")
+            }
+            Some(sw) if sw <= width => {
                 if width > 64 {
                     format!("harc_rt::harc_sext_u128((_harc_u128)({e}), {sw}, {width})")
                 } else {
+                    // A sign-extended `sint<N>` value at every N ≤ 64, as
+                    // in procedural code (not the masked N-bit pattern).
                     let shift = 64 - sw;
-                    if width == 64 {
-                        format!("((int64_t)(((int64_t)((uint64_t)({e}) << {shift})) >> {shift}))")
-                    } else {
-                        format!(
-                            "((uint64_t)(((int64_t)((uint64_t)({e}) << {shift})) >> {shift}) & 0x{:X}ULL)",
-                            mask(width)
-                        )
-                    }
+                    format!("((int64_t)(((int64_t)((uint64_t)({e}) << {shift})) >> {shift}))")
                 }
             }
             _ if width <= 64 => format!("((int64_t)((uint64_t)({e})))"),
@@ -886,9 +1073,122 @@ fn cover_width_cast_cpp(
     })
 }
 
-fn bin_membership(values: &[CovBinValue], widths: &CoverWidths<'_>) -> Result<String, EmitError> {
+/// Bin membership for a sample wider than 128 bits. `_v` holds the
+/// canonical `target_width`-bit pattern (see `sample_body`). Each bound is
+/// brought to a common width — the wider of the target and the bound —
+/// as a masked `HarcWide` pattern, so only the runtime's homogeneous
+/// `HarcWide<N>` operators are used: `==` for exact values, unsigned `<`
+/// for an unsigned comparison, and `harc_wide_slt` at the common width
+/// when the sample and the bound are both signed (a signed sample against
+/// a decimal constant is a signed comparison, as at narrower widths).
+fn wide_bin_membership(
+    values: &[CovBinValue],
+    target: &Expr,
+    target_width: u32,
+    widths: &CoverWidths<'_>,
+) -> Result<String, EmitError> {
+    let target_signed = cover_expr_signed(target, widths);
+    // (lhs, rhs, common width, signed) for `_v` against one bound.
+    let operands = |b: &CovBinBound| -> Result<(String, String, u32, bool), EmitError> {
+        let (bound_width, bound_signed) = match b {
+            CovBinBound::Const(value) => (64, *value <= i64::MAX as u64),
+            CovBinBound::ConstSigned(_) => (64, true),
+            CovBinBound::Runtime(expr) => (
+                cover_expr_width(expr, widths).unwrap_or(64),
+                cover_expr_signed(expr, widths),
+            ),
+        };
+        let signed = target_signed && bound_signed;
+        let width = target_width.max(bound_width);
+        let words = width.div_ceil(32);
+        let masked = |value: String| format!("harc_rt::harc_wide_mask_bits({value}, {width})");
+        let lhs = if width == target_width {
+            "_v".to_string()
+        } else {
+            masked(cover_coerce_cpp(
+                "_v".to_string(),
+                Some(target_width),
+                width,
+                signed,
+            ))
+        };
+        let rhs = match b {
+            // The converting constructor zero-fills an unsigned operand and
+            // sign-fills a negative signed one across every word; masking
+            // to `width` then leaves the `width`-bit two's-complement
+            // pattern of the constant.
+            CovBinBound::Const(value) => {
+                masked(format!("harc_rt::HarcWide<{words}>((uint64_t){value}ULL)"))
+            }
+            CovBinBound::ConstSigned(value) if *value == i64::MIN => masked(format!(
+                "harc_rt::HarcWide<{words}>((int64_t)(-9223372036854775807LL - 1))"
+            )),
+            CovBinBound::ConstSigned(value) => {
+                masked(format!("harc_rt::HarcWide<{words}>((int64_t)({value}LL))"))
+            }
+            CovBinBound::Runtime(expr) => {
+                let rendered = cover_expr_cpp(expr, widths)?;
+                masked(cover_coerce_cpp(
+                    rendered,
+                    cover_expr_width(expr, widths),
+                    width,
+                    signed,
+                ))
+            }
+        };
+        Ok((lhs, rhs, width, signed))
+    };
+    let compare = |b: &CovBinBound, op: BinOp| -> Result<String, EmitError> {
+        let (lhs, rhs, width, signed) = operands(b)?;
+        Ok(match (op, signed) {
+            (BinOp::Eq, _) => format!("({lhs} == {rhs})"),
+            (BinOp::Lt, true) => format!("harc_rt::harc_wide_slt({lhs}, {rhs}, {width})"),
+            (BinOp::Lt, false) => format!("({lhs} < {rhs})"),
+            (BinOp::Ge, true) => format!("(!harc_rt::harc_wide_slt({lhs}, {rhs}, {width}))"),
+            (BinOp::Le, true) => format!("(!harc_rt::harc_wide_slt({rhs}, {lhs}, {width}))"),
+            (BinOp::Ge, false) => format!("({lhs} >= {rhs})"),
+            (BinOp::Le, false) => format!("({lhs} <= {rhs})"),
+            _ => unreachable!("bin membership compares with ==, >=, < or <="),
+        })
+    };
+    let mut parts = Vec::with_capacity(values.len());
+    for v in values {
+        parts.push(match v {
+            CovBinValue::Eq(x) => compare(x, BinOp::Eq)?,
+            CovBinValue::Range {
+                lo,
+                hi,
+                upper_exclusive,
+            } => {
+                let upper_op = if *upper_exclusive {
+                    BinOp::Lt
+                } else {
+                    BinOp::Le
+                };
+                match (lo, hi) {
+                    (Some(l), Some(h)) => {
+                        format!("({} && {})", compare(l, BinOp::Ge)?, compare(h, upper_op)?)
+                    }
+                    (Some(l), None) => compare(l, BinOp::Ge)?,
+                    (None, Some(h)) => compare(h, upper_op)?,
+                    (None, None) => "true".to_string(),
+                }
+            }
+        });
+    }
+    Ok(format!("({})", parts.join(" || ")))
+}
+
+fn bin_membership(
+    values: &[CovBinValue],
+    target: &Expr,
+    widths: &CoverWidths<'_>,
+) -> Result<String, EmitError> {
     if values.is_empty() {
         return Ok("(false)".to_string());
+    }
+    if let Some(width) = cover_expr_width(target, widths).filter(|width| *width > 128) {
+        return wide_bin_membership(values, target, width, widths);
     }
     // Render one bin bound — an exact value or a range end, which are
     // the same thing here. A constant folds inline; a runtime bound is
@@ -913,19 +1213,204 @@ fn bin_membership(values: &[CovBinValue], widths: &CoverWidths<'_>) -> Result<St
     let bound = |b: &CovBinBound| -> Result<String, EmitError> {
         match b {
             CovBinBound::Const(x) => Ok(x.to_string()),
+            CovBinBound::ConstSigned(x) if *x == i64::MIN => {
+                // A decimal i64::MIN literal is lexed as an unsigned C++
+                // literal before unary minus is applied. Keep the operand
+                // signed so comparisons against a signed sample stay signed.
+                Ok("(-9223372036854775807LL - 1)".to_string())
+            }
+            CovBinBound::ConstSigned(x) => Ok(x.to_string()),
             CovBinBound::Runtime(e) => cover_expr_cpp(e, widths),
+        }
+    };
+    // Runtime bounds are emitted as their native carriers (wide values use
+    // `_harc_u128`).  C++ would then apply the usual unsigned promotion when
+    // comparing them with `_v`, which reverses signed intervals such as
+    // `[-1..1]` for a signed 65-bit target.  Preserve HARC's common numeric
+    // type: when the sampled target and a runtime bound are both signed,
+    // sign-extend both to the widest operand before ordering them.
+    let signed_common_width = |b: &CovBinBound| {
+        let target_width = cover_expr_width(target, widths).unwrap_or(64);
+        let target_signed = cover_expr_signed(target, widths);
+        if !target_signed {
+            return None;
+        }
+        match b {
+            CovBinBound::ConstSigned(_) => Some(target_width.max(64)),
+            // Ordinary positive literals that fit the signed host carrier
+            // participate in a signed comparison with a signed sample. Keep
+            // larger unsigned constants on the unsigned path.
+            CovBinBound::Const(value) if *value <= i64::MAX as u64 => Some(target_width.max(64)),
+            CovBinBound::Runtime(expr) if cover_expr_signed(expr, widths) => {
+                Some(target_width.max(cover_expr_width(expr, widths).unwrap_or(64)))
+            }
+            _ => None,
+        }
+    };
+    let signed_operand =
+        |rendered: String, expr: Option<&Expr>, source_width: Option<u32>, width: u32| {
+            cover_coerce_cpp(
+                rendered,
+                source_width.or_else(|| expr.and_then(|e| cover_expr_width(e, widths))),
+                width,
+                true,
+            )
+        };
+    let compare = |lhs: String,
+                   rhs: String,
+                   rhs_expr: Option<&Expr>,
+                   rhs_source_width: Option<u32>,
+                   op: BinOp,
+                   width: Option<u32>| {
+        // Keep the established C++ spelling for narrow signed comparisons.
+        // The unsigned carrier only needs width-aware ordering once a common
+        // signed operand is wider than the host signed integer range.
+        if let Some(width) = width {
+            if width <= 64 {
+                return match op {
+                    BinOp::Eq => format!("({lhs} == {rhs})"),
+                    _ => format!("{lhs} {} {rhs}", cover_bin_op_cpp(op)),
+                };
+            }
+            if width > 128 {
+                return match op {
+                    BinOp::Eq => format!("({lhs} == {rhs})"),
+                    _ => format!("{lhs} {} {rhs}", cover_bin_op_cpp(op)),
+                };
+            }
+            let lhs = signed_operand(lhs, Some(target), None, width);
+            let rhs = signed_operand(rhs, rhs_expr, rhs_source_width, width);
+            let less = |a: &str, b: &str| {
+                format!("harc_rt::harc_slt_u128((_harc_u128)({a}), (_harc_u128)({b}), {width})")
+            };
+            return match op {
+                BinOp::Lt => less(&lhs, &rhs),
+                BinOp::Le => format!("(!{})", less(&rhs, &lhs)),
+                BinOp::Gt => less(&rhs, &lhs),
+                BinOp::Ge => format!("(!{})", less(&lhs, &rhs)),
+                BinOp::Eq => format!("(({lhs}) == ({rhs}))"),
+                _ => format!("({lhs} {} {rhs})", cover_bin_op_cpp(op)),
+            };
+        }
+        match op {
+            BinOp::Eq => format!("({lhs} == {rhs})"),
+            _ => format!("{lhs} {} {rhs}", cover_bin_op_cpp(op)),
         }
     };
     let mut parts = Vec::with_capacity(values.len());
     for v in values {
         let part = match v {
-            CovBinValue::Eq(x) => format!("(_v == {})", bound(x)?),
-            CovBinValue::Range { lo, hi } => match (lo, hi) {
-                (Some(l), Some(h)) => format!("(_v >= {} && _v <= {})", bound(l)?, bound(h)?),
-                (Some(l), None) => format!("(_v >= {})", bound(l)?),
-                (None, Some(h)) => format!("(_v <= {})", bound(h)?),
-                (None, None) => "(true)".to_string(),
-            },
+            CovBinValue::Eq(x) => {
+                let x_rendered = bound(x)?;
+                let width = signed_common_width(x);
+                format!(
+                    "{}",
+                    compare(
+                        "_v".to_string(),
+                        x_rendered,
+                        match x {
+                            CovBinBound::Runtime(expr) => Some(expr),
+                            CovBinBound::Const(_) | CovBinBound::ConstSigned(_) => None,
+                        },
+                        match x {
+                            CovBinBound::ConstSigned(_) => Some(64),
+                            CovBinBound::Const(value) if *value <= i64::MAX as u64 => Some(64),
+                            _ => None,
+                        },
+                        BinOp::Eq,
+                        width,
+                    )
+                )
+            }
+            CovBinValue::Range {
+                lo,
+                hi,
+                upper_exclusive,
+            } => {
+                let upper_op = if *upper_exclusive {
+                    BinOp::Lt
+                } else {
+                    BinOp::Le
+                };
+                match (lo, hi) {
+                    (Some(l), Some(h)) => {
+                        let lo = bound(l)?;
+                        let hi = bound(h)?;
+                        format!(
+                            "({} && {})",
+                            compare(
+                                "_v".to_string(),
+                                lo,
+                                match l {
+                                    CovBinBound::Runtime(expr) => Some(expr),
+                                    CovBinBound::Const(_) | CovBinBound::ConstSigned(_) => None,
+                                },
+                                match l {
+                                    CovBinBound::ConstSigned(_) => Some(64),
+                                    CovBinBound::Const(value) if *value <= i64::MAX as u64 =>
+                                        Some(64),
+                                    _ => None,
+                                },
+                                BinOp::Ge,
+                                signed_common_width(l),
+                            ),
+                            compare(
+                                "_v".to_string(),
+                                hi,
+                                match h {
+                                    CovBinBound::Runtime(expr) => Some(expr),
+                                    CovBinBound::Const(_) | CovBinBound::ConstSigned(_) => None,
+                                },
+                                match h {
+                                    CovBinBound::ConstSigned(_) => Some(64),
+                                    CovBinBound::Const(value) if *value <= i64::MAX as u64 =>
+                                        Some(64),
+                                    _ => None,
+                                },
+                                upper_op,
+                                signed_common_width(h),
+                            )
+                        )
+                    }
+                    (Some(l), None) => format!(
+                        "{}",
+                        compare(
+                            "_v".to_string(),
+                            bound(l)?,
+                            match l {
+                                CovBinBound::Runtime(expr) => Some(expr),
+                                CovBinBound::Const(_) | CovBinBound::ConstSigned(_) => None,
+                            },
+                            match l {
+                                CovBinBound::ConstSigned(_) => Some(64),
+                                CovBinBound::Const(value) if *value <= i64::MAX as u64 => Some(64),
+                                _ => None,
+                            },
+                            BinOp::Ge,
+                            signed_common_width(l),
+                        )
+                    ),
+                    (None, Some(h)) => format!(
+                        "{}",
+                        compare(
+                            "_v".to_string(),
+                            bound(h)?,
+                            match h {
+                                CovBinBound::Runtime(expr) => Some(expr),
+                                CovBinBound::Const(_) | CovBinBound::ConstSigned(_) => None,
+                            },
+                            match h {
+                                CovBinBound::ConstSigned(_) => Some(64),
+                                CovBinBound::Const(value) if *value <= i64::MAX as u64 => Some(64),
+                                _ => None,
+                            },
+                            upper_op,
+                            signed_common_width(h),
+                        )
+                    ),
+                    (None, None) => "(true)".to_string(),
+                }
+            }
         };
         parts.push(part);
     }
@@ -1214,14 +1699,65 @@ fn sample_body(
     for p in &schema.points {
         writeln!(out, "{pad2}{{").ok();
         let target = cover_expr_cpp(&p.target, widths)?;
-        let sample_type = if cover_expr_signed(&p.target, widths) {
-            "int64_t"
+        let target_width = cover_expr_width(&p.target, widths);
+        if let Some(words) = target_width.and_then(super::wide_scalar_words) {
+            // A sample wider than 128 bits is held at full width, as the
+            // canonical `width`-bit pattern (signed values are compared with
+            // `harc_wide_slt` against that same width in `bin_membership`).
+            // It used to be cast to a 64-bit scalar: an unsigned sample was
+            // silently reduced to its low 64 bits, and a signed one did not
+            // compile (`HarcWide` -> `int64_t` is ambiguous).
+            let width = target_width.expect("wide sample has a width");
+            let value = cover_coerce_cpp(target, Some(width), width, false);
+            writeln!(
+                out,
+                "{pad3}harc_rt::HarcWide<{words}> _v = harc_rt::harc_wide_mask_bits({value}, {width});"
+            )
+            .ok();
         } else {
-            "uint64_t"
-        };
-        writeln!(out, "{pad3}{sample_type} _v = ({sample_type})({target});").ok();
+            let sample_type = match (cover_expr_signed(&p.target, widths), target_width) {
+                (true, Some(width)) if width > 64 => "_harc_u128",
+                (true, _) => "int64_t",
+                (false, Some(width)) if width > 64 => "_harc_u128",
+                (false, _) => "uint64_t",
+            };
+            writeln!(out, "{pad3}{sample_type} _v = ({sample_type})({target});").ok();
+        }
+        // Strict fit: a constant bin value or range bound is compared with
+        // the sample, so on a coverpoint of known type it must fit that
+        // type (`[2..300]` or `{-1}` on a `uint<8>` point is an error).
+        // A bare DUT-port read is width-erased (its value can exceed its
+        // port width once composed, `(dut.en << 1)`), so only a point
+        // that reads no port has a declared type to judge against.
+        if let Some(width) = target_width.filter(|_| !coverpoint_reads_port(&p.target)) {
+            let signed = cover_expr_signed(&p.target, widths);
+            for b in &p.bins {
+                for value in &b.values {
+                    let bounds: Vec<&CovBinBound> = match value {
+                        CovBinValue::Eq(x) => vec![x],
+                        CovBinValue::Range { lo, hi, .. } => lo.iter().chain(hi.iter()).collect(),
+                    };
+                    for bound in bounds {
+                        let Some(exact) = crate::ir::lower::covergroups::constant_bin_bound(bound)
+                        else {
+                            continue;
+                        };
+                        if let Some(message) = crate::ir::lower::covergroups::bin_fit_error(
+                            &schema.name,
+                            &p.name,
+                            &b.name,
+                            &exact,
+                            width,
+                            signed,
+                        ) {
+                            return Err(EmitError(message));
+                        }
+                    }
+                }
+            }
+        }
         for (bin_idx, b) in p.bins.iter().enumerate() {
-            let membership = bin_membership(&b.values, widths)?;
+            let membership = bin_membership(&b.values, &p.target, widths)?;
             if !any_cross {
                 writeln!(
                     out,
@@ -1341,7 +1877,10 @@ pub(super) fn hook_sampler_registration(
         hook_types.insert(param.name.clone(), param.ty.clone());
         if let IrType::Record(record) = &param.ty {
             for field in &prog.records[record.index()].fields {
-                hook_types.insert(format!("{}.{}", param.name, field.name), field.ty.clone());
+                hook_types.insert(
+                    hook_field_key(&param.name, &field.name, field.vec_len.is_some()),
+                    field.ty.clone(),
+                );
             }
         }
     }

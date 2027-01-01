@@ -1,6 +1,7 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use miette::{IntoDiagnostic, NamedSource, Report, Result};
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -8,6 +9,9 @@ use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::time::Instant;
 
 mod trace_merge;
+mod probe_width;
+
+static WARN_BARE_RANGES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 #[derive(Parser, Debug)]
 #[command(
@@ -16,6 +20,9 @@ mod trace_merge;
     about = "HARC verification language compiler"
 )]
 struct Cli {
+    /// Suppress warnings about bare `..` numeric loop and constraint sum ranges.
+    #[arg(long, global = true)]
+    allow_bare_ranges: bool,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -48,6 +55,14 @@ enum CodegenKind {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+enum IntegerSemantics {
+    #[default]
+    Legacy,
+    /// Experimental supported SV scalar subset; unsupported expressions error.
+    Sv,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
 enum CppSplit {
     /// Preserve the current single generated C++ translation unit.
     #[default]
@@ -71,10 +86,10 @@ enum CppSplitLayout {
 
 #[derive(Subcommand, Debug)]
 enum Cmd {
-    /// Parse and type-check HARC source file(s). Exits 0 on success.
+    /// Check HARC names and user-call signatures. Exits 0 on success.
     ///
-    /// Today: parse plus selected backend/codegen limitation checks.
-    /// Type-checking lands with phase 1a elaboration.
+    /// Backend-independent source checks; does not emit or compile C++.
+    /// Full language type checking is still under development.
     /// Counterpart to `arch check`.
     Check {
         /// Input .harc file(s)
@@ -83,8 +98,11 @@ enum Cmd {
         /// Print the parsed AST in debug form.
         #[arg(long)]
         ast: bool,
+        /// Run experimental SV integral sizing diagnostics on supported expressions.
+        #[arg(long, value_enum, default_value_t = IntegerSemantics::Legacy)]
+        integer_semantics: IntegerSemantics,
     },
-    /// Pretty-print HARC source file(s) (round-trip-safe).
+    /// Pretty-print one HARC source file (round-trip-safe).
     Fmt {
         /// Input .harc file
         file: PathBuf,
@@ -148,21 +166,26 @@ enum Cmd {
         /// type of `let dut : <Type>` in the HARC source.
         #[arg(long)]
         top: Option<String>,
-        /// Pick a specific test by name (when input contains more than one).
+        /// Run only the named test. Without it (and without `HARC_TEST`),
+        /// every test in the suite runs and the pass/fail banner covers
+        /// all of them.
         #[arg(long)]
         test: Option<String>,
         /// Codegen scope. `suite` keeps the current build-once-run-many
         /// binary; `test` requires `--test` and compiles only that test.
         #[arg(long, value_enum, default_value_t = CompileScope::Suite)]
         compile_scope: CompileScope,
-        /// C++ emitter selection. Defaults to `tbir` for normal sim/build
-        /// and to `v1` for `--check-backends` until that mode supports
-        /// TB-IR. `v1` remains the legacy direct AST → C++ escape hatch.
-        /// `tbir` covers the MVP statement subset and rejects everything
-        /// else with a structured error. Not combinable with `--mt`,
-        /// `--cpp-split tests`, or `--check-backends`.
+        /// C++ emitter selection. Defaults to `tbir` everywhere, including
+        /// `--check-backends` (both legs use the selected codegen). `v1`
+        /// remains the deprecated direct AST → C++ escape hatch. `tbir`
+        /// covers the MVP statement subset and rejects everything else
+        /// with a structured error.
         #[arg(long, value_enum)]
         codegen: Option<CodegenKind>,
+        /// Integer expression semantics. SV mode is experimental and fails on
+        /// unsupported constructs; legacy preserves current behavior.
+        #[arg(long, value_enum, default_value_t = IntegerSemantics::Legacy)]
+        integer_semantics: IntegerSemantics,
         /// Split generated C++ output. `tests` writes one dispatcher plus
         /// grouped C++ translation units for the tests so Verilator can
         /// compile generated HARC test objects independently.
@@ -197,24 +220,25 @@ enum Cmd {
         /// Output directory for the generated C++ TB and arch_sim_build/
         #[arg(long)]
         outdir: Option<PathBuf>,
-        /// PRNG seed for randomize() calls. Default: env HARC_SEED, else 1.
+        /// PRNG seed for randomize() calls. Default: env HARC_SEED (decimal
+        /// or 0x-prefixed hex; an unparsable value is an error), else 1.
         /// The seed is logged to sim.log on every run for reproducibility.
         #[arg(long)]
         seed: Option<u64>,
-        /// Just emit the C++ TB; do not invoke `arch sim`.
+        /// Just emit the C++ TB; do not compile or run it (under
+        /// `--check-backends`, emit both legs and skip the diff).
         #[arg(long)]
         emit_only: bool,
         /// Path to the `arch` binary (default: search $PATH, fall back to
         /// `cargo run --bin arch --manifest-path ../arch-com/Cargo.toml`).
         #[arg(long)]
         arch_bin: Option<PathBuf>,
-        /// Run bound-driver/bound-monitor coroutine actors on dedicated
-        /// OS threads with dual-barrier sync (Phase 3a). Default is the
-        /// cooperative single-OS-thread model — typically faster on
-        /// real fixtures because per-cycle barrier overhead exceeds
-        /// per-cycle actor work. Use `--mt` for correctness validation
-        /// of the multi-actor model, or for fixtures with substantial
-        /// per-cycle compute that genuinely benefit from parallelism.
+        /// Run coroutine actors on a dedicated actor-phase OS worker with
+        /// dual-barrier synchronization. Actor schedulers retain deterministic
+        /// registration order because they share queues, trace state, and DUT
+        /// pins; this option validates threaded ownership and teardown rather
+        /// than executing actor bodies concurrently. The cooperative default
+        /// is typically faster because it avoids the per-cycle barriers.
         #[arg(long)]
         mt: bool,
         /// Enable DUT coverage collection. Works on both DUT paths:
@@ -344,7 +368,8 @@ enum Cmd {
         jobs: Option<u32>,
         /// Additional argument for the generated simulation binary
         /// (e.g. `+plusarg=value`). Repeatable. Forwarded verbatim
-        /// after the `--test` selector.
+        /// after the `--test` selector. Verilator (`--sv`) path only;
+        /// rejected on the ARCH backend (`--dut`).
         #[arg(long = "sim-arg")]
         sim_args: Vec<String>,
         /// Run the test under BOTH backends (Verilator from `--sv` and
@@ -363,6 +388,21 @@ enum Cmd {
         /// the same cycle) reports as divergence.
         #[arg(long)]
         check_backends: bool,
+        /// Log verbosity threshold (spec §7.7): LOW, MEDIUM, HIGH, DEBUG or
+        /// FULL (case-insensitive). Only messages whose verbosity is at or
+        /// below it print; `error`/`fatal` always print. Default MEDIUM:
+        /// `info` (MEDIUM) prints, `debug` (HIGH) is hidden until
+        /// `--verbosity HIGH` or above. Warnings always print. Suppressed
+        /// reports are omitted from traces. Forwarded to the simulation as
+        /// `HARC_VERBOSITY` (both legs under `--check-backends`).
+        #[arg(long, value_enum, ignore_case = true)]
+        verbosity: Option<Verbosity>,
+        /// Per-ID verbosity threshold, repeatable: `--verbosity-of
+        /// AXI_DRV=HIGH`. Applies to log calls carrying that exact
+        /// `id="..."` (spec §7.7) and replaces `--verbosity` for them.
+        /// Forwarded as `HARC_VERBOSITY_OF`.
+        #[arg(long = "verbosity-of", value_name = "ID=LEVEL")]
+        verbosity_of: Vec<String>,
     },
     /// Parse + merge HARC source file(s), lower to the typed TB-IR,
     /// verify it, and print the textual IR form. Exits 1 with a
@@ -375,7 +415,8 @@ enum Cmd {
         /// result after the regular IR dump. Available:
         /// `lower-coroutine` (CFG → tagged-FSM metadata),
         /// `placement` (per-block tier + timing class, capability-
-        /// checked against `--profile`).
+        /// checked against `--profile`), `sv-integer-sizing` (read-only
+        /// preview of effective SV widths and conversions).
         #[arg(long)]
         pass: Option<String>,
         /// Target profile for `--pass placement`. Built-ins:
@@ -589,8 +630,11 @@ enum GraphCmd {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    WARN_BARE_RANGES.store(!cli.allow_bare_ranges, AtomicOrdering::Relaxed);
     match cli.cmd {
-        Cmd::Check { files, ast } => learn_wrap(&files, || cmd_check(files.clone(), ast)),
+        Cmd::Check { files, ast, integer_semantics } => learn_wrap(&files, || {
+            cmd_check(files.clone(), ast, integer_semantics == IntegerSemantics::Sv)
+        }),
         Cmd::Fmt { file, write } => cmd_fmt(file, write),
         Cmd::ManifestSources {
             manifest,
@@ -608,6 +652,7 @@ fn main() -> Result<()> {
             test,
             compile_scope,
             codegen,
+            integer_semantics,
             cpp_split,
             cpp_split_group_size,
             emit_jobs,
@@ -637,6 +682,8 @@ fn main() -> Result<()> {
             sim_args,
             check_backends,
             cosim,
+            verbosity,
+            verbosity_of,
         } => {
             let captured = files.clone();
             learn_wrap(&captured, || {
@@ -651,6 +698,8 @@ fn main() -> Result<()> {
                     verilator_args: verilator_args.clone(),
                     jobs,
                     sim_args: sim_args.clone(),
+                    verbosity,
+                    verbosity_of: parse_verbosity_of(&verbosity_of)?,
                 };
                 let z3_opts = Z3PathOpts {
                     root: z3_root.clone(),
@@ -658,6 +707,27 @@ fn main() -> Result<()> {
                     lib_dir: z3_lib_dir.clone(),
                 };
                 let codegen = effective_codegen(codegen);
+                if integer_semantics == IntegerSemantics::Sv
+                    && (codegen != CodegenKind::Tbir || cpp_split != CppSplit::Off
+                        || check_backends || cosim.is_some() || mt)
+                {
+                    return Err(miette::miette!("--integer-semantics sv currently requires monolithic TB-IR emission without --mt, --cosim, or --check-backends"));
+                }
+                // Name the missing/unreadable path and its flag up front,
+                // instead of a bare OS error from deep inside the build.
+                for (flag, paths) in [
+                    (None, &files),
+                    (Some("--dut"), &dut),
+                    (Some("--sv"), &sv),
+                    (Some("--vlt"), &vlt),
+                    (Some("--ref-src"), &ref_src),
+                ] {
+                    for path in paths {
+                        require_input_file(path, flag)?;
+                    }
+                }
+                // One HARC_SEED parser for plain sim and --check-backends.
+                let seed = resolve_seed(seed, std::env::var_os("HARC_SEED").as_deref())?;
                 if check_backends && coverage_json.is_some() {
                     return Err(miette::miette!(
                         "--coverage-json is not supported with --check-backends"
@@ -677,8 +747,16 @@ fn main() -> Result<()> {
                         params.clone(),
                         top.clone(),
                         test.clone(),
+                        compile_scope,
+                        SplitOpts {
+                            mode: cpp_split,
+                            group_size: cpp_split_group_size,
+                            layout: cpp_split_layout,
+                            emit_jobs,
+                        },
                         outdir.clone(),
                         seed,
+                        emit_only,
                         arch_bin.clone(),
                         mt,
                         coverage,
@@ -686,6 +764,7 @@ fn main() -> Result<()> {
                         build_profile_input.clone(),
                         z3_opts,
                         rebuild,
+                        record_trace.clone(),
                         wave_opts,
                         codegen,
                     )
@@ -724,6 +803,7 @@ fn main() -> Result<()> {
                         dut.clone(),
                         Vec::new(),
                         cosim.clone(),
+                        integer_semantics == IntegerSemantics::Sv,
                     )
                 }
             })
@@ -921,6 +1001,58 @@ struct WaveOpts {
     verilator_args: Vec<String>,
     jobs: Option<u32>,
     sim_args: Vec<String>,
+    /// `--verbosity`: forwarded to the simulation as `HARC_VERBOSITY`.
+    verbosity: Option<Verbosity>,
+    /// `--verbosity-of`, canonical `id=LEVEL,...`; forwarded as
+    /// `HARC_VERBOSITY_OF`.
+    verbosity_of: Option<String>,
+}
+
+/// Validate `--verbosity-of ID=LEVEL` entries and join them into the
+/// canonical `HARC_VERBOSITY_OF` form (`id=LEVEL,id=LEVEL`).
+fn parse_verbosity_of(entries: &[String]) -> Result<Option<String>> {
+    use clap::ValueEnum;
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    let mut out = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let parsed = entry.rsplit_once('=').and_then(|(id, level)| {
+            let level = Verbosity::from_str(level, true).ok()?;
+            (!id.is_empty() && !id.contains(',')).then(|| format!("{id}={}", level.as_env()))
+        });
+        out.push(parsed.ok_or_else(|| {
+            miette::miette!(
+                "--verbosity-of `{entry}`: expected ID=LEVEL with a non-empty ID (no `,`) and \
+                 LEVEL one of LOW, MEDIUM, HIGH, DEBUG, FULL"
+            )
+        })?);
+    }
+    Ok(Some(out.join(",")))
+}
+
+/// Log verbosity threshold (spec §7.7). Only messages whose verbosity is
+/// at or below the threshold print; `error` and `fatal` always print.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+#[value(rename_all = "UPPER")]
+enum Verbosity {
+    Low,
+    Medium,
+    High,
+    Debug,
+    Full,
+}
+
+impl Verbosity {
+    fn as_env(self) -> &'static str {
+        match self {
+            Verbosity::Low => "LOW",
+            Verbosity::Medium => "MEDIUM",
+            Verbosity::High => "HIGH",
+            Verbosity::Debug => "DEBUG",
+            Verbosity::Full => "FULL",
+        }
+    }
 }
 
 /// Split-C++-emission options carried through `cmd_sim`. Groups the
@@ -1329,152 +1461,123 @@ fn cmd_learn_bootstrap(path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-/// Resolve `use Name;` items in the parsed test files against a small
-/// set of search paths and return any extra parsed `SourceFile`s
-/// containing the imported items (currently `bus` decls). Search
-/// order:
-///
-/// 1. `$HARC_LIB_PATH` (colon-separated, like `PATH`).
-/// 2. The repo's own `stdlib/` directory (relative to the first
-///    input file, then to the working directory).
-/// 3. Sibling `../arch-com/stdlib/` and `../arch-com/examples/`
-///    (relative to the input file's directory).
-///
-/// Each resolved file is parsed; only `Item::Bus` items survive (the
-/// rest are dropped — HARC isn't a full ARCH compiler). Unresolved
-/// `use` paths silently no-op so existing fixtures with
-/// `use arc.stdlib.BusAxi4` lines that don't yet match anything keep
-/// parsing.
+/// Resolve source imports strictly, preserving each importing file's context.
 fn resolve_use_imports(
     files: &[harc::ast::SourceFile],
-    first_input: Option<&PathBuf>,
-) -> Vec<harc::ast::SourceFile> {
-    use harc::ast::Item;
+    _first_input: Option<&PathBuf>,
+) -> Result<Vec<harc::ast::SourceFile>> {
+    harc::imports::resolve(files)
+}
 
-    let mut wanted: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for f in files {
-        for it in &f.items {
-            if let Item::Use(u) = it {
-                if let Some(last) = u.path.segments.last() {
-                    wanted.insert(last.name.clone());
-                }
-            }
-        }
-    }
-    if wanted.is_empty() {
-        return Vec::new();
-    }
-
-    // Build search-path list.
-    let mut search: Vec<PathBuf> = Vec::new();
-    if let Ok(envp) = std::env::var("HARC_LIB_PATH") {
-        for p in envp.split(':') {
-            if !p.is_empty() {
-                search.push(PathBuf::from(p));
-            }
-        }
-    }
-    let input_dir = first_input
-        .and_then(|p| p.parent().map(|p| p.to_path_buf()))
-        .unwrap_or_else(|| PathBuf::from("."));
-    search.push(input_dir.join("stdlib"));
-    search.push(PathBuf::from("stdlib"));
-    search.push(input_dir.join("../arch-com/stdlib"));
-    search.push(input_dir.join("../arch-com/examples"));
-    search.push(PathBuf::from("../arch-com/stdlib"));
-    search.push(PathBuf::from("../arch-com/examples"));
-
-    let mut imported: Vec<harc::ast::SourceFile> = Vec::new();
-    let mut already: std::collections::HashSet<String> = files
-        .iter()
-        .flat_map(|f| {
-            f.items.iter().filter_map(|it| match it {
-                Item::Bus(b) => Some(b.name.name.clone()),
-                _ => None,
-            })
-        })
-        .collect();
-
-    for name in &wanted {
-        if already.contains(name) {
-            continue;
-        }
-        let mut found_path: Option<PathBuf> = None;
-        for dir in &search {
-            for ext in &["arch", "harc"] {
-                let candidate = dir.join(format!("{name}.{ext}"));
-                if candidate.exists() {
-                    found_path = Some(candidate);
-                    break;
-                }
-            }
-            if found_path.is_some() {
-                break;
-            }
-        }
-        let Some(path) = found_path else {
-            continue;
+/// Read a source/input file, naming the path (and the CLI flag that
+/// supplied it, when there is one) in the error instead of surfacing a
+/// bare OS error like "No such file or directory".
+fn read_source_file(path: &std::path::Path, flag: Option<&str>) -> Result<String> {
+    fs::read_to_string(path).map_err(|e| {
+        let what = match flag {
+            Some(flag) => format!("{flag} file"),
+            None => "file".to_string(),
         };
+        miette::miette!("cannot read {what} `{}`: {e}", path.display())
+    })
+}
 
-        let src = match fs::read_to_string(&path) {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
-        let parsed = match harc::parser::parse_source_named(path.display().to_string(), &src) {
-            Ok(p) => p,
-            Err(_) => continue, // skip files we can't parse
-        };
-        let harc::ast::SourceFile {
-            items: parsed_items,
-            item_sources: parsed_item_sources,
-            sources: parsed_sources,
-            ..
-        } = parsed;
-        let mut bus_only = Vec::new();
-        let mut item_sources = Vec::new();
-        assert_eq!(parsed_items.len(), parsed_item_sources.len());
-        for (item, source_id) in parsed_items.into_iter().zip(parsed_item_sources) {
-            if matches!(item, Item::Bus(_)) {
-                bus_only.push(item);
-                item_sources.push(source_id);
-            }
-        }
-        if !bus_only.is_empty() {
-            for it in &bus_only {
-                if let Item::Bus(b) = it {
-                    already.insert(b.name.name.clone());
-                }
-            }
-            imported.push(harc::ast::SourceFile {
-                items: bus_only,
-                item_sources,
-                sources: parsed_sources,
-                inner_doc: None,
-                frontmatter: None,
-            });
-        }
+/// Fail early, naming the path and flag, when a CLI input file is missing,
+/// unreadable, or not a regular file.
+fn require_input_file(path: &std::path::Path, flag: Option<&str>) -> Result<()> {
+    let what = match flag {
+        Some(flag) => format!("{flag} file"),
+        None => "input file".to_string(),
+    };
+    match fs::metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(()),
+        Ok(_) => Err(miette::miette!(
+            "{what} `{}` is not a regular file",
+            path.display()
+        )),
+        Err(e) => Err(miette::miette!("cannot read {what} `{}`: {e}", path.display())),
     }
-    imported
 }
 
 fn parse_file(path: &PathBuf) -> Result<harc::ast::SourceFile> {
-    let src = fs::read_to_string(path).into_diagnostic()?;
-    harc::parser::parse_source_named(path.display().to_string(), &src).map_err(|e| {
-        Report::new(e).with_source_code(NamedSource::new(path.display().to_string(), src))
-    })
+    let src = read_source_file(path, None)?;
+    parse_file_source(path, &src)
 }
 
 fn parse_file_source(path: &PathBuf, src: &str) -> Result<harc::ast::SourceFile> {
-    harc::parser::parse_source_named(path.display().to_string(), src).map_err(|e| {
-        Report::new(e).with_source_code(NamedSource::new(
-            path.display().to_string(),
-            src.to_string(),
-        ))
-    })
+    let (file, loops, sums) = harc::parser::parse_source_with_range_diagnostics(path.display().to_string(), src).map_err(|e| {
+        Report::new(e).with_source_code(NamedSource::new(path.display().to_string(), src.to_string()))
+    })?;
+    if WARN_BARE_RANGES.load(AtomicOrdering::Relaxed) {
+        for (span, sum) in loops.into_iter().map(|s| (s, false)).chain(sums.into_iter().map(|s| (s, true))) {
+            let prefix = &src[..span.start as usize];
+            let line = prefix.bytes().filter(|b| *b == b'\n').count() + 1;
+            let column = prefix.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+            if sum {
+                eprintln!("{}:{line}:{column}: warning[bare-range]: bare `..` in a constraint sum now includes the upper endpoint. Use `..=` for the current inclusive sum or `..<` for the previous half-open sum. Suppress with --allow-bare-ranges.", path.display());
+                continue;
+            }
+            eprintln!("{}:{line}:{column}: warning[bare-range]: `..` includes the upper bound (changed from half-open in June 2026); replace `..` with `..=` to preserve endpoint inclusion, or use `..<` to exclude the upper bound. Suppress with --allow-bare-ranges.", path.display());
+        }
+    }
+    Ok(file)
+}
+
+fn validate_semantics_mode(file: &harc::ast::SourceFile, sv_integer_locals: bool) -> Result<()> {
+    let diagnostics = if sv_integer_locals {
+        harc::semantic::check_sv_integer_locals(std::slice::from_ref(file))
+    } else {
+        harc::semantic::check(std::slice::from_ref(file))
+    };
+    if diagnostics.is_empty() {
+        return Ok(());
+    }
+    let errors = diagnostics
+        .into_iter()
+        .map(|error| {
+            let source = file
+                .source_for_id(error.site.source_id)
+                .expect("semantic diagnostic source is retained");
+            let help = error.declaration.and_then(|site| {
+                file.source_for_id(site.source_id).map(|source| {
+                    let prefix = &source.text[..site.span.start_usize()];
+                    let line = prefix.bytes().filter(|b| *b == b'\n').count() + 1;
+                    let column = prefix.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+                    format!("callable declared at {}:{line}:{column}", source.name)
+                })
+            });
+            harc::diagnostics::SemanticError {
+                message: format!("{}: {}", error.code, error.message),
+                source_code: NamedSource::new(source.name.to_string(), source.text.to_string()),
+                span: harc::diagnostics::span_to_source_span(error.site.span),
+                help,
+            }
+        })
+        .collect::<Vec<_>>();
+    Err(Report::new(harc::diagnostics::SemanticErrors {
+        count: errors.len(),
+        errors,
+    }))
 }
 
 fn lower_tbir(file: &harc::ast::SourceFile) -> Result<harc::ir::TbProgram> {
-    harc::ir::lower::lower_program_diagnostic(file).map_err(|error| {
+    lower_tbir_mode(file, false)
+}
+
+fn lower_tbir_mode(file: &harc::ast::SourceFile, sv: bool) -> Result<harc::ir::TbProgram> {
+    let result = if sv {
+        harc::ir::lower::lower_program_sv_diagnostic(file)
+    } else {
+        harc::ir::lower::lower_program_diagnostic(file)
+    };
+    report_lowering(file, result)
+}
+
+fn report_lowering(
+    file: &harc::ast::SourceFile,
+    result: std::result::Result<harc::ir::TbProgram, harc::ir::lower::LowerDiagnostic>,
+) -> Result<harc::ir::TbProgram> {
+    result.map_err(|error| {
         let source_id = error.source_id();
         let report = Report::new(error);
         match file.source_for_id(source_id) {
@@ -1580,16 +1683,123 @@ fn validate_check_backend_codegen_limitations(path: &PathBuf, src: &str) -> Resu
     Ok(())
 }
 
-fn cmd_check(files: Vec<PathBuf>, ast: bool) -> Result<()> {
+fn report_component_copy_warnings(files: &[harc::ast::SourceFile]) {
+    for warning in harc::component_copies::warnings(files) {
+        let source = files.iter().find_map(|f| f.source_for_id(warning.source));
+        let location = source.map(|s| {
+            let offset = warning.span.start_usize().min(s.text.len());
+            let prefix = &s.text.as_bytes()[..offset];
+            let line = prefix.iter().filter(|&&b| b == b'\n').count() + 1;
+            let col = prefix.iter().rposition(|&b| b == b'\n').map_or(offset + 1, |i| offset - i);
+            format!("{}:{line}:{col}", s.name)
+        }).unwrap_or_else(|| "<unknown source>".into());
+        eprintln!("{location}: warning: implicit value copy of `{}` ({}) creates independent state; use `copy(...)` to acknowledge or a `ref` field to share state", warning.component, warning.reason);
+    }
+}
+
+fn validate_sv_constraints(
+    file: &harc::ast::SourceFile,
+    report: &harc::ir::passes::sv_integer_sizing::SizingReport,
+) -> Result<()> {
+    for row in &report.constraints {
+        if let Err((span, error)) = &row.result {
+            if row.capture_type_unresolved() {
+                continue;
+            }
+            let diagnostic = miette::miette!(
+                labels = vec![miette::LabeledSpan::underline(harc::diagnostics::span_to_source_span(*span))],
+                "SV randomize constraint: {error}"
+            );
+            return Err(match file.source_for_id(row.source_id) {
+                Some(source) => diagnostic.with_source_code(NamedSource::new(
+                    source.name.to_string(), source.text.to_string(),
+                )),
+                None => diagnostic,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_component_bindings(file: &harc::ast::SourceFile) -> Result<()> {
+    // Binding analysis uses resolved component paths and the same CFG as
+    // simulation. Check only its diagnostic here: check also accepts
+    // declarations and constructs outside the simulator subset.
+    fn declares_component_ref(item: &harc::ast::Item) -> bool {
+        use harc::ast::{ComponentItem, ExtendBody, Item};
+        let is_ref = |item: &ComponentItem| matches!(item, ComponentItem::Field(f) if f.is_ref);
+        match item {
+            Item::Agent(c) | Item::Env(c) | Item::Scoreboard(c) | Item::Sequencer(c) => c.items.iter().any(is_ref),
+            Item::Transactor(c) => c.items.iter().any(is_ref) || c.when_active.as_ref().is_some_and(|items| items.iter().any(is_ref)),
+            Item::Package(p) => p.items.iter().any(declares_component_ref),
+            Item::Extend(e) => matches!(&e.body, ExtendBody::Component(items) if items.iter().any(is_ref)),
+            _ => false,
+        }
+    }
+    if file.items.iter().any(declares_component_ref) && file.items.iter().any(|i| matches!(i, harc::ast::Item::Test(_))) {
+        if let Err(harc::ir::lower::LowerError::UnboundComponentRef(message)) =
+            harc::ir::lower::lower_program(file)
+        {
+            return Err(miette::miette!("{message}"));
+        }
+    }
+    Ok(())
+}
+
+fn cmd_check(files: Vec<PathBuf>, ast: bool, sv_sizing: bool) -> Result<()> {
     let mut total_items = 0;
+    let mut parsed_files = Vec::with_capacity(files.len());
     for file in &files {
-        let src = fs::read_to_string(file).into_diagnostic()?;
+        let src = read_source_file(file, None)?;
         let parsed = parse_file_source(file, &src)?;
         validate_check_backend_codegen_limitations(file, &src)?;
         total_items += parsed.items.len();
         if ast {
             println!("// {}", file.display());
             println!("{:#?}", parsed);
+        }
+        parsed_files.push(parsed);
+    }
+    let extra = resolve_use_imports(&parsed_files, files.first())?;
+    parsed_files.extend(extra);
+    // Resolve qualified extends against explicit and strictly imported sources.
+    let all: Vec<&harc::ast::SourceFile> = parsed_files.iter().collect();
+    if let Err(e) = harc::codegen::merge::validate_extend_targets(&all) {
+        let source = all.iter().find_map(|f| f.source_for_id(e.source)).cloned();
+        let report = Report::new(e.error);
+        return Err(match source {
+            Some(s) => {
+                report.with_source_code(NamedSource::new(s.name.to_string(), s.text.to_string()))
+            }
+            None => report,
+        });
+    }
+    report_component_copy_warnings(&parsed_files);
+    let merged =
+        harc::codegen::merge::merge_for_check(parsed_files).map_err(|e| miette::miette!("{e}"))?;
+    validate_semantics_mode(&merged, sv_sizing)?;
+    validate_component_bindings(&merged)?;
+    if sv_sizing {
+        let program = report_lowering(&merged, harc::ir::lower::lower_program_sv_preview(&merged))?;
+        let report = harc::ir::passes::sv_integer_sizing::run(&program);
+        validate_sv_constraints(&merged, &report)?;
+        let unresolved_constraints = report.constraints.iter().filter(|row| row.result.is_err()).count();
+        for warning in report.warnings {
+            let location = merged.source_for_id(warning.source_id)
+                .map(|source| {
+                    let offset = warning.span.start_usize().min(source.text.len());
+                    let prefix = &source.text.as_bytes()[..offset];
+                    let line = prefix.iter().filter(|&&b| b == b'\n').count() + 1;
+                    let col = prefix.iter().rposition(|&b| b == b'\n').map_or(offset + 1, |i| offset - i);
+                    format!("{}:{line}:{col}", source.name)
+                }).unwrap_or_else(|| "<unknown source>".into());
+            eprintln!("{location}: warning [{}]: {}", warning.code, warning.message);
+        }
+        let unresolved = report.assignments.iter().filter(|row| row.result.is_err()).count()
+            + report.expressions.iter().filter(|row| row.result.is_err()).count()
+            + unresolved_constraints;
+        if unresolved != 0 {
+            eprintln!("note: SV sizing could not resolve {unresolved} IR site(s); use dump-ir --pass sv-integer-sizing to inspect them");
         }
     }
     if !ast {
@@ -1613,14 +1823,16 @@ fn cmd_dump_ir(files: Vec<PathBuf>, pass: Option<String>, profile: Option<String
         None,
         LowerCoroutine,
         Placement,
+        SvIntegerSizing,
     }
     let dump_pass = match pass.as_deref() {
         None => DumpPass::None,
         Some("lower-coroutine") | Some("lower_coroutine") => DumpPass::LowerCoroutine,
         Some("placement") => DumpPass::Placement,
+        Some("sv-integer-sizing") => DumpPass::SvIntegerSizing,
         Some(other) => {
             return Err(miette::miette!(
-                "unknown pass `{other}` (available: lower-coroutine, placement)"
+                "unknown pass `{other}` (available: lower-coroutine, placement, sv-integer-sizing)"
             ));
         }
     };
@@ -1640,12 +1852,22 @@ fn cmd_dump_ir(files: Vec<PathBuf>, pass: Option<String>, profile: Option<String
     for f in &files {
         parsed_files.push(parse_file(f)?);
     }
-    let extra_files = resolve_use_imports(&parsed_files, files.first());
+    let extra_files = resolve_use_imports(&parsed_files, files.first())?;
     let mut all_files = parsed_files;
     all_files.extend(extra_files);
-    let merged = harc::codegen::merge::merge_for_sim(all_files, None)
-        .map_err(|e| miette::miette!("{}", e))?;
-    let prog = lower_tbir(&merged)?;
+    report_component_copy_warnings(&all_files);
+    let sv_sizing = matches!(dump_pass, DumpPass::SvIntegerSizing);
+    let merged = if sv_sizing {
+        harc::codegen::merge::merge_for_check(all_files)
+    } else {
+        harc::codegen::merge::merge_for_analysis(all_files, None)
+    }.map_err(|e| miette::miette!("{e}"))?;
+    validate_semantics_mode(&merged, sv_sizing)?;
+    let prog = if sv_sizing {
+        report_lowering(&merged, harc::ir::lower::lower_program_sv_preview(&merged))?
+    } else {
+        lower_tbir(&merged)?
+    };
     harc::ir::verify::verify_program(&prog).map_err(|errs| {
         let lines: Vec<String> = errs.iter().map(|e| format!("  - {e}")).collect();
         miette::miette!(
@@ -1666,6 +1888,32 @@ fn cmd_dump_ir(files: Vec<PathBuf>, pass: Option<String>, profile: Option<String
             let table = harc::ir::passes::placement::run(&prog, &target_profile);
             println!();
             print!("{}", table.display(&prog, &target_profile));
+        }
+        DumpPass::SvIntegerSizing => {
+            println!();
+            let report = harc::ir::passes::sv_integer_sizing::run(&prog);
+            validate_sv_constraints(&merged, &report)?;
+            print!("{report}");
+            for row in report.constraints {
+                let index = row.site.0;
+                let record = &prog.constraint_sites[row.site.index()].record;
+                match row.result {
+                    Ok(sv) => {
+                        let fields = sv.fields.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>();
+                        println!("  constraint c{index} {record} fields=[{}]", fields.join(", "));
+                        for (capture, binding) in sv.captures.iter().enumerate() {
+                            println!("    capture %{} {}:{:?}", sv.fields.len() + capture, binding.name, binding.ty);
+                        }
+                        for (index, value) in sv.relation_values.iter().enumerate() {
+                            println!("    relation value %{} = {value}", u32::MAX - index as u32);
+                        }
+                        for clause in &sv.clauses {
+                            println!("    {clause}");
+                        }
+                    }
+                    Err((_, error)) => println!("  constraint c{index} {record} UNRESOLVED: {error}"),
+                }
+            }
         }
     }
     Ok(())
@@ -2304,6 +2552,25 @@ fn absolutize_trace_path(path: &Path) -> Result<PathBuf> {
     Ok(std::env::current_dir().into_diagnostic()?.join(path))
 }
 
+fn prepare_trace_output_path(path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).into_diagnostic()?;
+    }
+    match fs::metadata(path) {
+        Ok(metadata) if metadata.is_dir() => Err(miette::miette!(
+            "semantic trace output path is a directory: {}",
+            path.display()
+        )),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(miette::miette!(
+            "cannot access semantic trace output path {}: {}",
+            path.display(),
+            error
+        )),
+    }
+}
+
 fn prepare_native_build_directory(mdir: &Path, rebuild: bool, build_identity: &str) -> Result<()> {
     let identity_path = mdir.join(".harc_build_identity");
     let expected = format!("{build_identity}\n");
@@ -2588,6 +2855,12 @@ fn run_verilator(
     if let Some(s) = seed {
         cmd.env("HARC_SEED", s.to_string());
     }
+    if let Some(v) = waves.verbosity {
+        cmd.env("HARC_VERBOSITY", v.as_env());
+    }
+    if let Some(v) = &waves.verbosity_of {
+        cmd.env("HARC_VERBOSITY_OF", v);
+    }
     // Per-test selection at runtime (Phase 1b of
     // docs/separate-compilation-plan.md). The binary now contains
     // every test in the source as a separate `run_<TestName>`
@@ -2686,6 +2959,7 @@ fn cmd_sim(
     catalog_sv: Vec<PathBuf>,
     // `--cosim dpi`: simulator-owned-time DPI-C co-sim (spec §10).
     cosim: Option<String>,
+    sv_integer_semantics: bool,
 ) -> Result<()> {
     validate_param_overrides(&params)?;
 
@@ -2746,6 +3020,9 @@ fn cmd_sim(
              (use --check-backends to run under both backends)"
         ));
     }
+    if sv.is_empty() {
+        reject_arch_backend_sim_args(&waves.sim_args)?;
+    }
     if !dut.is_empty() && split.mode == CppSplit::Tests {
         return Err(miette::miette!(
             "--cpp-split tests is currently supported only with --sv / Verilator builds"
@@ -2791,26 +3068,39 @@ fn cmd_sim(
         parsed_files.push(parse_file(f)?);
     }
     let parse_elapsed = parse_started.elapsed();
-    // Resolve `use Name` declarations against the search path. For each
-    // unresolved `use`, look for `<Name>.arch` (or `<Name>.harc`) in
-    // a small set of conventional locations, parse it, and append any
-    // `bus` items it declares to the synthetic file list. Unresolved
-    // uses silently no-op (back-compat — many existing fixtures
-    // include `use arc.stdlib.X` lines that don't resolve to anything
-    // yet).
-    // `resolve_use_imports` probes the search path and PARSES whatever it
-    // resolves, so it is timed with parse rather than merge — folding it
-    // into "merge" hid an imported file's parse cost under the wrong label.
+    // Import parsing is timed with parsing, before declaration composition.
     let imports_started = Instant::now();
-    let extra_files = resolve_use_imports(&parsed_files, files.first());
+    let extra_files = resolve_use_imports(&parsed_files, files.first())?;
     let mut all_files = parsed_files;
     all_files.extend(extra_files);
+    report_component_copy_warnings(&all_files);
     let parse_elapsed = parse_elapsed + imports_started.elapsed();
 
     let merge_started = Instant::now();
-    let merged = harc::codegen::merge::merge_for_sim(all_files, test.as_deref())
+    let merged = harc::codegen::merge::merge_for_analysis(all_files, test.as_deref())
         .map_err(|e| miette::miette!("{}", e))?;
+    validate_semantics_mode(&merged, sv_integer_semantics)?;
     let merge_elapsed = merge_started.elapsed();
+    // An ambient `HARC_TEST` selects the test at runtime exactly as
+    // `--test` does, so it counts as a selection here too.
+    if cosim.is_some() && test.is_none() && std::env::var_os("HARC_TEST").is_none() {
+        let names: Vec<&str> = merged
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                harc::ast::Item::Test(t) => Some(t.name.name.as_str()),
+                _ => None,
+            })
+            .collect();
+        if names.len() > 1 {
+            return Err(miette::miette!(
+                "--cosim dpi runs one test per simulation, and this suite has {} tests ({}); \
+                 select one with --test <name> (or HARC_TEST)",
+                names.len(),
+                names.join(", ")
+            ));
+        }
+    }
     // Suite scope hands the merged file straight to codegen. It used to
     // `.clone()` here, which on a large suite is a deep copy of the whole
     // merged AST — 9.4s of a 46s frontend on the 352-test benchmark — and
@@ -2982,6 +3272,9 @@ fn cmd_sim(
         .collect::<Vec<_>>();
     build_profile_inputs.push(format!("harc_version={}", env!("CARGO_PKG_VERSION")));
     build_profile_inputs.push(format!("backend={codegen_identity}"));
+    if sv_integer_semantics {
+        build_profile_inputs.push("integer_semantics=sv-scalar-v1".to_string());
+    }
     build_profile_inputs.push(format!("layout={layout_identity}"));
     build_profile_inputs.push(format!(
         "top={}",
@@ -3057,6 +3350,7 @@ fn cmd_sim(
     let mut native_build_identity =
         harc::codegen::common_artifacts::build_profile_fingerprint(mt, &build_profile_inputs);
     let emit_opts = harc::codegen::emission::EmitOpts {
+        sv_integer_semantics,
         mt,
         vec_lane_widths,
         dut_port_widths,
@@ -3068,6 +3362,11 @@ fn cmd_sim(
         dut_bus_port_overrides,
         cosim: cosim_opts.clone(),
     };
+    // The legacy emitter does not lower through TB-IR itself. Apply the
+    // shared binding check before either legacy layout emits code.
+    if matches!(codegen, CodegenKind::V1) {
+        validate_component_bindings(&codegen_source)?;
+    }
     let mut cpp_paths = Vec::new();
     let mut probe_stub_path = None;
     let mut runtime_headers_published = false;
@@ -3079,7 +3378,7 @@ fn cmd_sim(
                         .map_err(|e| miette::miette!("{}", e))?
                 }
                 CodegenKind::Tbir => {
-                    let prog = lower_tbir(&codegen_source)?;
+                    let prog = lower_tbir_mode(&codegen_source, sv_integer_semantics)?;
                     uses_solver |= !prog.constraint_sites.is_empty();
                     harc::ir::verify::verify_program(&prog).map_err(|errs| {
                         let lines: Vec<String> = errs.iter().map(|e| format!("  - {e}")).collect();
@@ -3629,6 +3928,9 @@ fn cmd_sim(
         .as_ref()
         .map(|p| absolutize_trace_path(p))
         .transpose()?;
+    if let Some(path) = &trace_abs {
+        prepare_trace_output_path(path)?;
+    }
     let coverage_json_abs = coverage_json
         .as_ref()
         .map(|p| absolutize_trace_path(p))
@@ -3682,6 +3984,16 @@ fn cmd_sim(
         for r in &ref_src {
             ref_src_abs.push(fs::canonicalize(r).into_diagnostic()?);
         }
+        if probe_stub_path.is_some() {
+            let (dut, probes) = harc::codegen::probe_catalog::dut_probes(&codegen_source)
+                .map_err(|error| miette::miette!("probe catalog validation failed: {error}"))?
+                .ok_or_else(|| miette::miette!("probe stub exists without a probe catalog"))?;
+            probe_width::check(
+                if cosim_harness_path.is_some() { "HarcCosimTop" } else { &top_name },
+                &sv_abs, &vlt_abs, &outdir_abs, &params, &waves.verilator_args,
+                cosim_harness_path.is_some(), &dut, &probes,
+            )?;
+        }
         return run_verilator(
             if cosim_harness_path.is_some() {
                 "HarcCosimTop"
@@ -3714,34 +4026,12 @@ fn cmd_sim(
         dut_abs.push(fs::canonicalize(d).into_diagnostic()?);
     }
 
-    let (program, mut prefix_args, working_dir) = match &arch_bin {
-        Some(p) => (
-            p.clone(),
-            Vec::<String>::new(),
-            std::env::current_dir().into_diagnostic()?,
-        ),
-        None => {
-            // Default: invoke arch via cargo against the sibling arch-com checkout.
-            // Working dir = the arch-com root so its relative paths (runtime/, etc.) resolve.
-            let arch_root = std::env::current_dir()
-                .into_diagnostic()?
-                .join("..")
-                .join("arch-com");
-            (
-                PathBuf::from("cargo"),
-                vec![
-                    "run".into(),
-                    "--quiet".into(),
-                    "--manifest-path".into(),
-                    arch_root.join("Cargo.toml").display().to_string(),
-                    "--bin".into(),
-                    "arch".into(),
-                    "--".into(),
-                ],
-                arch_root,
-            )
-        }
-    };
+    let current_dir = std::env::current_dir().into_diagnostic()?;
+    let (program, mut prefix_args, working_dir) = resolve_arch_invocation(
+        arch_bin.as_deref(),
+        &current_dir,
+        std::env::var_os("PATH").as_deref(),
+    );
     prefix_args.push("sim".into());
     for d in &dut_abs {
         prefix_args.push(d.display().to_string());
@@ -3796,6 +4086,13 @@ fn cmd_sim(
     if let Some(s) = seed {
         cmd.env("HARC_SEED", s.to_string());
     }
+    if let Some(v) = waves.verbosity {
+        cmd.env("HARC_VERBOSITY", v.as_env());
+    }
+    if let Some(v) = &waves.verbosity_of {
+        cmd.env("HARC_VERBOSITY_OF", v);
+    }
+    forward_arch_test_selection(&mut cmd, test.as_deref());
     // `arch sim` compiles the generated C++ testbench itself. When the TB
     // uses the runtime constraint solver it `#include`s `harc_z3_rt.h`
     // (→ `<z3++.h>`) and must link libz3 — but `arch sim` has no -I/-L
@@ -3858,8 +4155,11 @@ fn cmd_sim_check_backends(
     params: Vec<String>,
     top: Option<String>,
     test: Option<String>,
+    compile_scope: CompileScope,
+    split: SplitOpts,
     outdir: Option<PathBuf>,
     seed: Option<u64>,
+    emit_only: bool,
     arch_bin: Option<PathBuf>,
     mt: bool,
     coverage: bool,
@@ -3867,6 +4167,7 @@ fn cmd_sim_check_backends(
     external_build_profile_inputs: Vec<String>,
     z3_opts: Z3PathOpts,
     rebuild: bool,
+    record_trace: Option<PathBuf>,
     waves: WaveOpts,
     codegen: CodegenKind,
 ) -> Result<()> {
@@ -3875,6 +4176,27 @@ fn cmd_sim_check_backends(
             "--check-backends requires BOTH --dut <file.arch> and --sv <file.sv>"
         ));
     }
+    // Options that cannot mean anything under a dual-backend run are
+    // rejected rather than silently dropped. `--emit-only` and
+    // `--compile-scope` are forwarded to both legs below.
+    if record_trace.is_some() {
+        return Err(miette::miette!(
+            "--record-trace is not supported with --check-backends: the run records one trace \
+             per backend, always at <outdir>/trace_arch.jsonl and <outdir>/trace_sv.jsonl"
+        ));
+    }
+    if split.mode == CppSplit::Tests || split.layout == CppSplitLayout::Common {
+        return Err(miette::miette!(
+            "--cpp-split tests / --cpp-split-layout common are not supported with \
+             --check-backends: the ARCH (--dut) backend has no split C++ build"
+        ));
+    }
+    if compile_scope == CompileScope::Test && test.is_none() {
+        return Err(miette::miette!("--compile-scope test requires --test <name>"));
+    }
+    // The ARCH leg cannot forward --sim-arg; refuse before creating any
+    // output directory (its inner `cmd_sim` would refuse only afterwards).
+    reject_arch_backend_sim_args(&waves.sim_args)?;
     // Both backends emit the testbench through the SAME codegen so the diff
     // isolates DUT-backend divergence (ARCH sim vs Verilator), not emitter
     // differences. Defaults to the global default (tbir); `--codegen v1`
@@ -3898,9 +4220,8 @@ fn cmd_sim_check_backends(
 
     // Same seed for both runs — randomize() output must match for the
     // diff to be meaningful. Default matches cmd_sim's default.
-    let resolved_seed = seed
-        .or_else(|| std::env::var("HARC_SEED").ok().and_then(|v| v.parse().ok()))
-        .or(Some(1));
+    // `seed` already folds in `$HARC_SEED` (see `resolve_seed`).
+    let resolved_seed = seed.or(Some(1));
 
     eprintln!("--check-backends: running ARCH (`arch sim`) backend...");
     cmd_sim(
@@ -3911,12 +4232,12 @@ fn cmd_sim_check_backends(
         params.clone(),
         top.clone(),
         test.clone(),
-        CompileScope::Suite,
+        compile_scope,
         codegen,
-        SplitOpts::default(),
+        split,
         Some(arch_outdir.clone()),
         resolved_seed,
-        false,
+        emit_only,
         arch_bin.clone(),
         mt,
         coverage,
@@ -3930,6 +4251,7 @@ fn cmd_sim_check_backends(
         dut.clone(),
         sv.clone(),
         None,
+        false,
     )?;
 
     eprintln!("--check-backends: running Verilator (`--sv`) backend...");
@@ -3941,12 +4263,12 @@ fn cmd_sim_check_backends(
         params.clone(),
         top.clone(),
         test.clone(),
-        CompileScope::Suite,
+        compile_scope,
         codegen,
-        SplitOpts::default(),
+        split,
         Some(sv_outdir.clone()),
         resolved_seed,
-        false,
+        emit_only,
         arch_bin.clone(),
         mt,
         coverage,
@@ -3963,7 +4285,18 @@ fn cmd_sim_check_backends(
         dut.clone(),
         Vec::new(),
         None,
+        false,
     )?;
+
+    if emit_only {
+        eprintln!(
+            "--check-backends: --emit-only: emitted both backends' testbenches under {} and {}; \
+             nothing was compiled or run, so there are no traces to diff",
+            arch_outdir.display(),
+            sv_outdir.display()
+        );
+        return Ok(());
+    }
 
     eprintln!(
         "--check-backends: diffing {} against {}...",
@@ -3988,11 +4321,163 @@ fn cmd_sim_check_backends(
     }
 }
 
+/// Parse a `HARC_SEED` value: decimal (`42`) or `0x`/`0X`-prefixed hex
+/// (`0x2a`), as an unsigned 64-bit value. A single `_` may separate two
+/// digits (`1_000`, `0xdead_beef`); a leading, trailing or doubled `_`, a
+/// sign, or any other character is an error rather than a silent fallback.
+fn parse_harc_seed(raw: &str) -> std::result::Result<u64, String> {
+    let (body, radix) = match raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        Some(hex) => (hex, 16),
+        None => (raw, 10),
+    };
+    let well_formed = !body.is_empty()
+        && !body.starts_with('_')
+        && !body.ends_with('_')
+        && !body.contains("__")
+        && body.chars().all(|c| c == '_' || c.is_digit(radix));
+    let parsed = if well_formed {
+        u64::from_str_radix(&body.replace('_', ""), radix).ok()
+    } else {
+        None
+    };
+    parsed.ok_or_else(|| {
+        format!(
+            "HARC_SEED=`{raw}` is not a valid seed: expected an unsigned 64-bit decimal \
+             (e.g. 42) or 0x-prefixed hex (e.g. 0x2a) value"
+        )
+    })
+}
+
+/// Resolve the effective seed for `harc sim`: `--seed` wins, then a
+/// non-empty `$HARC_SEED` (parsed by `parse_harc_seed`, an unparsable value
+/// is an error), else `None` (the runtime default of 1). The resolved
+/// value is always handed to the simulation as decimal, so every backend
+/// sees the same number.
+fn resolve_seed(
+    flag: Option<u64>,
+    env: Option<&std::ffi::OsStr>,
+) -> Result<Option<u64>> {
+    if flag.is_some() {
+        return Ok(flag);
+    }
+    let Some(raw) = env else {
+        return Ok(None);
+    };
+    let raw = raw
+        .to_str()
+        .ok_or_else(|| miette::miette!("HARC_SEED is not valid UTF-8"))?;
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    parse_harc_seed(raw).map(Some).map_err(|e| miette::miette!("{e}"))
+}
+
 fn effective_codegen(codegen: Option<CodegenKind>) -> CodegenKind {
     // Every path — including `--check-backends`, which used to force v1 —
     // now defaults to the TB-IR backend. An explicit `--codegen v1` still
     // selects v1 for A/B during the v1 deprecation soak.
     codegen.unwrap_or_default()
+}
+
+/// Resolve the ARCH launcher for an `--dut` simulation.
+///
+/// An explicit `--arch-bin` is always honored. Otherwise prefer an ARCH
+/// executable on PATH, while skipping the macOS/Linux `arch` architecture
+/// selection utility. The sibling checkout remains the last-resort fallback.
+fn resolve_arch_invocation(
+    arch_bin: Option<&Path>,
+    current_dir: &Path,
+    path_var: Option<&OsStr>,
+) -> (PathBuf, Vec<String>, PathBuf) {
+    if let Some(path) = arch_bin {
+        return (path.to_path_buf(), Vec::new(), current_dir.to_path_buf());
+    }
+
+    if let Some(path_var) = path_var {
+        for directory in std::env::split_paths(path_var) {
+            let directory = if directory.as_os_str().is_empty() {
+                current_dir.to_path_buf()
+            } else if directory.is_relative() {
+                current_dir.join(directory)
+            } else {
+                directory
+            };
+            let candidate = directory.join("arch");
+            if !is_executable_file(&candidate) || is_system_arch_utility(&candidate) {
+                continue;
+            }
+            let candidate = fs::canonicalize(&candidate).unwrap_or(candidate);
+            return (candidate, Vec::new(), current_dir.to_path_buf());
+        }
+    }
+
+    let arch_root = current_dir.join("..").join("arch-com");
+    (
+        PathBuf::from("cargo"),
+        vec![
+            "run".into(),
+            "--quiet".into(),
+            "--manifest-path".into(),
+            arch_root.join("Cargo.toml").display().to_string(),
+            "--bin".into(),
+            "arch".into(),
+            "--".into(),
+        ],
+        arch_root,
+    )
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn is_system_arch_utility(path: &Path) -> bool {
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    canonical == Path::new("/usr/bin/arch") || canonical == Path::new("/bin/arch")
+}
+
+/// `--sim-arg` is forwarded to the simulation binary only on the Verilator
+/// (`--sv`) path. On the ARCH backend `arch sim` owns the binary's argv, so
+/// the arguments would be silently dropped; refuse them before anything is
+/// emitted or launched.
+fn reject_arch_backend_sim_args(sim_args: &[String]) -> Result<()> {
+    if sim_args.is_empty() {
+        return Ok(());
+    }
+    Err(miette::miette!(
+        "--sim-arg is not supported on the ARCH backend (`--dut`): `arch sim` \
+         owns the simulation binary's command line, so {} would be dropped. \
+         To select a test, use --test <name>; to pass simulator arguments, \
+         run on the Verilator path (--sv)",
+        sim_args
+            .iter()
+            .map(|arg| format!("`{arg}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    ))
+}
+
+/// `arch sim` owns the binary's argv, so the suite dispatcher learns the
+/// selected test from `HARC_TEST` (as on the co-sim path). Without it a
+/// suite-scope build silently runs the alphabetically-first test.
+fn forward_arch_test_selection(cmd: &mut Command, test: Option<&str>) {
+    if let Some(t) = test {
+        cmd.env("HARC_TEST", t);
+    }
 }
 
 fn arch_opt_with_solver_z3(base: &str, inc: &Path, lib: &Path, force_no_as_needed: bool) -> String {
@@ -4012,6 +4497,29 @@ fn arch_opt_with_solver_z3(base: &str, inc: &Path, lib: &Path, force_no_as_neede
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn harc_seed_accepts_decimal_and_hex_and_rejects_the_rest() {
+        assert_eq!(parse_harc_seed("42"), Ok(42));
+        assert_eq!(parse_harc_seed("010"), Ok(10));
+        assert_eq!(parse_harc_seed("0x10"), Ok(16));
+        assert_eq!(parse_harc_seed("0XfF"), Ok(255));
+        assert_eq!(parse_harc_seed("1_000"), Ok(1000));
+        assert_eq!(parse_harc_seed("18446744073709551615"), Ok(u64::MAX));
+        assert_eq!(parse_harc_seed("0xdead_beef"), Ok(0xdead_beef));
+        for bad in [
+            "banana", "-1", "+5", "0x+5", "0x-1", "1__0", "_1", "1_", "0x_1", "0x", "",
+            "18446744073709551616", " 1", "1 ", "1.5", "0b1",
+        ] {
+            assert!(parse_harc_seed(bad).is_err(), "{bad} accepted");
+        }
+        let flag = resolve_seed(Some(7), Some(std::ffi::OsStr::new("banana"))).unwrap();
+        assert_eq!(flag, Some(7), "--seed wins over HARC_SEED");
+        assert_eq!(resolve_seed(None, Some(std::ffi::OsStr::new(""))).unwrap(), None);
+        assert!(resolve_seed(None, Some(std::ffi::OsStr::new("banana"))).is_err());
+    }
 
     /// Regression guard for the `--check-backends` self-poisoning bug:
     /// both backends used to share one outdir, so the ARCH-sim stub
@@ -4576,6 +5084,97 @@ mod tests {
     }
 
     #[test]
+    fn arch_invocation_prefers_arch_on_path_and_preserves_cwd() {
+        let base = temp_dir("arch-path-selection");
+        let bin_dir = base.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let arch = bin_dir.join("arch");
+        fs::write(&arch, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&arch, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = std::env::join_paths([&bin_dir]).unwrap();
+        let cwd = base.join("caller");
+        fs::create_dir_all(&cwd).unwrap();
+
+        let (program, args, working_dir) = resolve_arch_invocation(None, &cwd, Some(&path));
+        assert_eq!(program, fs::canonicalize(&arch).unwrap());
+        assert!(args.is_empty());
+        assert_eq!(working_dir, cwd);
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn arch_invocation_resolves_relative_and_empty_path_entries_against_cwd() {
+        let base = temp_dir("arch-relative-path-selection");
+        let cwd = base.join("caller");
+        let relative_bin = cwd.join("bin");
+        fs::create_dir_all(&relative_bin).unwrap();
+        let relative_arch = relative_bin.join("arch");
+        fs::write(&relative_arch, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&relative_arch, fs::Permissions::from_mode(0o755)).unwrap();
+        let relative_path = std::ffi::OsString::from("bin");
+        let (program, _, _) = resolve_arch_invocation(None, &cwd, Some(&relative_path));
+        assert_eq!(program, fs::canonicalize(&relative_arch).unwrap());
+
+        let empty_arch = cwd.join("arch");
+        fs::write(&empty_arch, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&empty_arch, fs::Permissions::from_mode(0o755)).unwrap();
+        let (program, _, _) = resolve_arch_invocation(
+            None,
+            &cwd,
+            Some(std::ffi::OsStr::new("")),
+        );
+        assert_eq!(program, fs::canonicalize(&empty_arch).unwrap());
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn arch_invocation_explicit_override_wins_over_path() {
+        let base = temp_dir("arch-explicit-selection");
+        let explicit = base.join("custom-arch");
+        fs::write(&explicit, "mock").unwrap();
+        let path = std::env::join_paths([base.as_path()]).unwrap();
+        let (program, args, working_dir) = resolve_arch_invocation(
+            Some(&explicit),
+            &base,
+            Some(&path),
+        );
+        assert_eq!(program, explicit);
+        assert!(args.is_empty());
+        assert_eq!(working_dir, base);
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn arch_invocation_falls_back_to_sibling_when_path_has_no_arch() {
+        let base = temp_dir("arch-sibling-fallback");
+        let empty = base.join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        let path = std::env::join_paths([empty.as_path()]).unwrap();
+        let (program, args, working_dir) = resolve_arch_invocation(None, &base, Some(&path));
+        assert_eq!(program, PathBuf::from("cargo"));
+        assert_eq!(working_dir, base.join("..").join("arch-com"));
+        assert_eq!(args.last().map(String::as_str), Some("--"));
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn arch_invocation_skips_system_arch_utility() {
+        let base = temp_dir("arch-system-utility");
+        let bin_dir = base.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        std::os::unix::fs::symlink("/usr/bin/arch", bin_dir.join("arch")).unwrap();
+        let path = std::env::join_paths([bin_dir.as_path()]).unwrap();
+        let (program, args, _) = resolve_arch_invocation(None, &base, Some(&path));
+        assert_eq!(program, PathBuf::from("cargo"));
+        assert_eq!(args.last().map(String::as_str), Some("--"));
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
     fn arch_opt_solver_flags_force_live_z3_when_requested() {
         let inc = Path::new("/opt/z3/include");
         let lib = Path::new("/opt/z3/lib");
@@ -4593,5 +5192,36 @@ mod tests {
         let flags = arch_opt_with_solver_z3("-O2 -flto", inc, lib, false);
         assert!(flags.ends_with(" -lz3"));
         assert!(!flags.contains("--no-as-needed"));
+    }
+
+    #[test]
+    fn arch_sim_forwards_the_selected_test() {
+        let harc_test = |cmd: &Command| {
+            cmd.get_envs()
+                .find(|(key, _)| *key == "HARC_TEST")
+                .and_then(|(_, value)| value)
+                .map(|value| value.to_string_lossy().into_owned())
+        };
+        let mut selected = Command::new("arch");
+        forward_arch_test_selection(&mut selected, Some("B_second"));
+        assert_eq!(harc_test(&selected).as_deref(), Some("B_second"));
+
+        let mut unselected = Command::new("arch");
+        forward_arch_test_selection(&mut unselected, None);
+        assert_eq!(harc_test(&unselected), None);
+    }
+
+    #[test]
+    fn arch_sim_rejects_sim_args_instead_of_dropping_them() {
+        assert!(reject_arch_backend_sim_args(&[]).is_ok());
+        let err = reject_arch_backend_sim_args(&["+TEST=B_second".to_string()])
+            .expect_err("ARCH backend cannot forward --sim-arg");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("--sim-arg is not supported on the ARCH backend")
+                && msg.contains("`+TEST=B_second`")
+                && msg.contains("--test <name>"),
+            "{msg}"
+        );
     }
 }

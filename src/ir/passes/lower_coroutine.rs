@@ -489,6 +489,13 @@ mod tests {
                 testbench_record_locals: Vec::new(),
                 ret: None,
                 implicit_returns: vec![],
+            assignment_sources: Vec::new(),
+            sv_assignments: None,
+            condition_sources: Vec::new(),
+            sv_conditions: None,
+            write_sources: Vec::new(),
+            port_snapshots: std::collections::BTreeSet::new(),
+            sv_writes: None,
             }],
             ..Default::default()
         }
@@ -675,6 +682,13 @@ mod tests {
             testbench_record_locals: Vec::new(),
             ret: None,
             implicit_returns: vec![],
+            assignment_sources: Vec::new(),
+            sv_assignments: None,
+            condition_sources: Vec::new(),
+            sv_conditions: None,
+            write_sources: Vec::new(),
+            port_snapshots: std::collections::BTreeSet::new(),
+            sv_writes: None,
         });
         let meta = run(&prog).expect("tags");
         assert!(meta.state_enum.contains_key(&FunctionId(0)));
@@ -695,6 +709,7 @@ mod tests {
                             fmt: "boom".to_string(),
                             args: vec![],
                         },
+                        attrs: Default::default(),
                     }],
                     Terminator::Fatal(crate::ir::FmtArgs {
                         fmt: "boom".to_string(),

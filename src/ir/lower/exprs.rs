@@ -7,6 +7,7 @@ use super::{not_implemented, FuncBuilder, LowerError, V1Status};
 use crate::ast::{
     BinaryOp, BuiltinTy, CallArg, Expr as AstExpr, ExprKind, TypeArg, TypeExpr, UnaryOp,
 };
+use crate::exact_int::ExactInt;
 use crate::ir::{
     BinOp, Expr, IrType, LocalId, PortAccess, PortRef, RecordId, Stmt, Terminator, UnOp,
     WidthCastKind,
@@ -98,6 +99,304 @@ fn fixed_vec_element_abi_compatible(lhs: &IrType, rhs: &IrType) -> bool {
             };
             crate::ir::value_abi_class(rhs) == Some(lhs)
         }
+    }
+}
+
+/// Static ARCH-width shape of an expression (see `arch_result_width`).
+#[derive(Debug, Clone, Copy)]
+enum ArchShape {
+    /// A declared-width scalar.
+    Typed { width: u32, signed: bool },
+    /// An untyped literal value of this many bits; adapts to its peer.
+    Literal(u32),
+    /// Rests on a leaf with no declared width; not judged.
+    Widthless,
+    /// Not a scalar (bool, record, unknown).
+    Other,
+}
+
+/// Is `e` built only from untyped literal values — an ordinary integer
+/// literal, a wide literal, an untyped file-scope constant or enum
+/// variant (substituted as a `Literal` with no declared width), and
+/// arithmetic/unary combinations of those? Such a value has no declared
+/// signedness or width of its own: it adapts to the other operand.
+pub(crate) fn expr_is_untyped_literal(e: &Expr) -> bool {
+    match e {
+        Expr::Literal {
+            ty: IrType::Unknown | IrType::UInt(None) | IrType::SInt(None),
+            ..
+        }
+        | Expr::WideLiteral(_) => true,
+        Expr::Unary(crate::ir::UnOp::Not, _) => false,
+        Expr::Unary(_, inner) => expr_is_untyped_literal(inner),
+        Expr::Binary(
+            BinOp::Eq
+            | BinOp::Ne
+            | BinOp::Lt
+            | BinOp::Le
+            | BinOp::Gt
+            | BinOp::Ge
+            | BinOp::And
+            | BinOp::Or,
+            _,
+            _,
+        ) => false,
+        Expr::Binary(_, a, b) | Expr::Ternary(_, a, b) => {
+            expr_is_untyped_literal(a) && expr_is_untyped_literal(b)
+        }
+        _ => false,
+    }
+}
+
+/// The exact value of an untyped literal tree (see
+/// `expr_is_untyped_literal`), evaluated as a constant initializer
+/// evaluates it: literals and untyped constants, `-`, `~`, and the
+/// arithmetic, bitwise and shift operators over them. `Ok(None)` for a
+/// conditional (its value depends on the condition) or a tree that is not
+/// a literal; `Err` for an evaluation a constant would reject (a zero
+/// divisor, a shift amount out of range), with the constant folder's
+/// diagnostic.
+pub(crate) fn untyped_literal_eval(e: &Expr) -> Result<Option<ExactInt>, String> {
+    Ok(Some(match e {
+        Expr::Literal {
+            value,
+            ty: IrType::SInt(None),
+        } => ExactInt::from_bits(*value, true),
+        Expr::Literal {
+            value,
+            ty: IrType::Unknown,
+        } => ExactInt::from_bits(*value, *value <= i64::MAX as u64),
+        Expr::Literal {
+            value,
+            ty: IrType::UInt(None),
+        } => ExactInt::from_bits(*value, false),
+        Expr::WideLiteral(words) => ExactInt::from_words(words),
+        Expr::Unary(crate::ir::UnOp::Neg, inner) => match untyped_literal_eval(inner)? {
+            Some(v) => v.neg(),
+            None => return Ok(None),
+        },
+        Expr::Unary(crate::ir::UnOp::BitNot | crate::ir::UnOp::BitNotHost, inner) => {
+            match untyped_literal_eval(inner)? {
+                Some(v) => v.not(),
+                None => return Ok(None),
+            }
+        }
+        Expr::Binary(op, a, b) => {
+            let (Some(x), Some(y)) = (untyped_literal_eval(a)?, untyped_literal_eval(b)?) else {
+                return Ok(None);
+            };
+            let label = if matches!(op, BinOp::Div) {
+                "division"
+            } else {
+                "modulo"
+            };
+            let shift = |y: &ExactInt| {
+                if y.is_negative() {
+                    return Err(format!("negative shift amount ({y})"));
+                }
+                y.to_u32()
+                    .filter(|n| *n <= crate::MAX_WIDTH_METHOD_BITS)
+                    .ok_or_else(|| {
+                        format!(
+                            "shift amount {y} is out of range (shift amounts must be 0..={})",
+                            crate::MAX_WIDTH_METHOD_BITS
+                        )
+                    })
+            };
+            match op {
+                BinOp::Add => x.add(&y),
+                BinOp::Sub => x.sub(&y),
+                BinOp::Mul => x.mul(&y),
+                BinOp::Div | BinOp::Mod => {
+                    let (q, r) = x.div_rem(&y).ok_or_else(|| format!("{label} by zero"))?;
+                    if matches!(op, BinOp::Div) {
+                        q
+                    } else {
+                        r
+                    }
+                }
+                BinOp::BitAnd => x.and(&y),
+                BinOp::BitOr => x.or(&y),
+                BinOp::BitXor => x.xor(&y),
+                // A literal-only shift is exact (`3 << 63` is 3 * 2**63);
+                // strict fit then judges it against its destination.
+                BinOp::Shl => x.shl(shift(&y)?),
+                BinOp::Shr => x.shr(shift(&y)?),
+                _ => return Ok(None),
+            }
+        }
+        _ => return Ok(None),
+    }))
+}
+
+/// `untyped_literal_eval`, with an invalid evaluation read as "no value".
+pub(crate) fn untyped_literal_exact(e: &Expr) -> Option<ExactInt> {
+    untyped_literal_eval(e).ok().flatten()
+}
+
+/// An exact untyped value as an untyped IR literal: an ordinary literal when
+/// it fits the 64-bit carrier (a negative one as the signed untyped form),
+/// a wide literal (negated, when negative) beyond it.
+pub(crate) fn untyped_literal_expr(v: &ExactInt) -> Expr {
+    if v.is_negative() && v.fits_i64() {
+        return Expr::Literal {
+            value: v.low_u64(),
+            ty: IrType::SInt(None),
+        };
+    }
+    if !v.is_negative() && v.fits_u64() {
+        return Expr::Literal {
+            value: v.low_u64(),
+            ty: IrType::Unknown,
+        };
+    }
+    let magnitude = if v.is_negative() { v.neg() } else { v.clone() };
+    let words = magnitude.pattern_words(magnitude.magnitude_bits().max(65));
+    let wide = Expr::WideLiteral(words);
+    if v.is_negative() {
+        Expr::Unary(crate::ir::UnOp::Neg, Box::new(wide))
+    } else {
+        wide
+    }
+}
+
+/// `untyped_literal_exact` as an `i128`, when it fits.
+pub(crate) fn untyped_literal_value(e: &Expr) -> Option<i128> {
+    untyped_literal_exact(e)?.to_i128()
+}
+
+/// Strict fit (owner decision, R16 review): an untyped literal value — a
+/// literal, an untyped constant, or a literal tree such as `~0` — is
+/// evaluated exactly and must fit the type it meets, whether a typed
+/// destination or a typed operand it adapts to. `None` when it fits (or
+/// is not an untyped literal); otherwise the exact value.
+pub(crate) fn untyped_literal_misfit(
+    e: &Expr,
+    width: u32,
+    signed: bool,
+) -> Result<Option<ExactInt>, String> {
+    if !expr_is_untyped_literal(e) {
+        return Ok(None);
+    }
+    if let Expr::Ternary(_, t, f) = e {
+        return Ok(match untyped_literal_misfit(t, width, signed)? {
+            Some(v) => Some(v),
+            None => untyped_literal_misfit(f, width, signed)?,
+        });
+    }
+    // An untyped literal tree that cannot be evaluated is an error wherever
+    // it is judged, not a value that "fits".
+    let Some(v) = untyped_literal_eval(e)? else {
+        return Ok(None);
+    };
+    Ok((!v.fits(width, signed)).then_some(v))
+}
+
+/// "a 9-bit value" / "a signed 2-bit value" for a strict-fit diagnostic.
+pub(crate) fn literal_width_spelling(v: &ExactInt) -> String {
+    if v.is_negative() {
+        format!("a signed {}-bit value", v.literal_width())
+    } else {
+        format!("a {}-bit value", v.literal_width())
+    }
+}
+
+/// `uint<W>` / `sint<W>` and its range, for strict-fit diagnostics.
+pub(crate) fn scalar_range_spelling(width: u32, signed: bool) -> String {
+    let one = ExactInt::from_i128(1);
+    if signed {
+        format!(
+            "`sint<{width}>` (range {}..={})",
+            ExactInt::pow2(width - 1).neg(),
+            ExactInt::pow2(width - 1).sub(&one)
+        )
+    } else {
+        format!(
+            "`uint<{width}>` (range 0..={})",
+            ExactInt::pow2(width).sub(&one)
+        )
+    }
+}
+
+/// Is `e` an untyped literal-only expression: integer literals (not sized
+/// ones, which declare a width) and untyped constants, combined with
+/// parentheses, `-`, `~`, the arithmetic/bitwise/shift operators or a
+/// conditional's arms?
+pub(crate) fn ast_is_untyped_literal_expr(
+    e: &AstExpr,
+    consts: &std::collections::HashMap<String, super::ConstVal>,
+) -> bool {
+    use crate::ast::BinaryOp as B;
+    match &*e.kind {
+        ExprKind::Int(text) => !text.contains('\''),
+        ExprKind::Ident(id) => consts
+            .get(&id.name)
+            .is_some_and(|c| matches!(c.provenance, super::ConstProvenance::Untyped)),
+        ExprKind::Paren(inner) => ast_is_untyped_literal_expr(inner, consts),
+        ExprKind::Unary {
+            op: UnaryOp::Neg | UnaryOp::BitNot,
+            expr,
+        } => ast_is_untyped_literal_expr(expr, consts),
+        ExprKind::Binary { op, lhs, rhs } => {
+            matches!(
+                op,
+                B::Add
+                    | B::Sub
+                    | B::Mul
+                    | B::Div
+                    | B::Mod
+                    | B::BitAnd
+                    | B::BitOr
+                    | B::BitXor
+                    | B::Shl
+                    | B::Shr
+            ) && ast_is_untyped_literal_expr(lhs, consts)
+                && ast_is_untyped_literal_expr(rhs, consts)
+        }
+        ExprKind::Ternary {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            ast_is_untyped_literal_expr(then_branch, consts)
+                && ast_is_untyped_literal_expr(else_branch, consts)
+        }
+        _ => false,
+    }
+}
+
+/// `let x = <integer literal or literal-only expression>` without a type
+/// annotation is an error (owner decision, R16 review): it has no declared
+/// width or signedness to infer (`let x = 1 + 299`, `let n = ~0` and
+/// `let s = 1 << 3` included), so the declaration must name one.
+pub(crate) fn reject_untyped_literal_let(
+    l: &crate::ast::LetStmt,
+    consts: &std::collections::HashMap<String, super::ConstVal>,
+) -> Result<(), LowerError> {
+    if l.ty.is_none()
+        && l.value
+            .as_ref()
+            .is_some_and(|v| ast_is_untyped_literal_expr(v, consts))
+    {
+        return Err(LowerError::Invalid(format!(
+            "`let {}` is initialized from an untyped integer literal or literal-only \
+             expression and has no type; a literal has no width or signedness to infer. \
+             Declare the type, e.g. `let {} : uint<32> = ...` or `let {} : sint<32> = ...`.",
+            l.name.name, l.name.name, l.name.name
+        )));
+    }
+    Ok(())
+}
+
+/// `uint<8>` / `sint<8>` / `uint` spelling of a scalar type for diagnostics.
+pub(crate) fn scalar_type_spelling(ty: &IrType) -> String {
+    match ty {
+        IrType::UInt(Some(w)) => format!("uint<{w}>"),
+        IrType::SInt(Some(w)) => format!("sint<{w}>"),
+        IrType::UInt(None) => "uint".to_string(),
+        IrType::SInt(None) => "sint".to_string(),
+        IrType::Bool => "bool".to_string(),
+        other => format!("{other:?}"),
     }
 }
 
@@ -1157,7 +1456,7 @@ impl FuncBuilder<'_> {
                 .expr_value_prelude_summary(cond)
                 .merge(self.expr_value_prelude_summary(then_branch))
                 .merge(self.expr_value_prelude_summary(else_branch)),
-            ExprKind::RangeLit { lo, hi } => {
+            ExprKind::RangeLit { lo, hi, .. } => {
                 let lo = lo
                     .as_ref()
                     .map(|value| self.expr_value_prelude_summary(value))
@@ -1344,6 +1643,9 @@ impl FuncBuilder<'_> {
             }
         }
         match &*e.kind {
+            ExprKind::Ref(_) => {
+                return Err(LowerError::Invalid("`ref` is only valid when binding a component or scoreboard ref field".into()));
+            }
             ExprKind::Int(s) => {
                 if let Some(value) = parse_int_literal(s) {
                     return Ok(Expr::Literal {
@@ -1429,10 +1731,7 @@ impl FuncBuilder<'_> {
                     )));
                 }
                 if let Some(v) = self.ctx.consts.get(&id.name) {
-                    return Ok(Expr::Literal {
-                        value: v.bits,
-                        ty: v.value_type(),
-                    });
+                    return Ok(const_value_expr(v));
                 }
                 // The framework cycle counter (`cycle_count`), conventionally
                 // referenced from `${cycle_count}` in a watchdog/log
@@ -1525,11 +1824,7 @@ impl FuncBuilder<'_> {
                 // v1 has no rejection for an unresolved name: it emits
                 // the identifier verbatim (`int64_t x = nosuchthing;`),
                 // which the C++ compiler rejects as undeclared.
-                Err(not_implemented(
-                    &format!("the unresolved name `{}`", id.name),
-                    "",
-                    V1Status::EmitsUncompilable,
-                ))
+                Err(LowerError::Invalid(format!("unknown identifier `{}`", id.name)))
             }
             ExprKind::Field { target, name } => {
                 self.reject_inactive_target_state_root(target)?;
@@ -1817,6 +2112,11 @@ impl FuncBuilder<'_> {
                 {
                     return self.lower_effectful_short_circuit(*op, lhs, rhs);
                 }
+                if *op == BinaryOp::Ashr && !self.ctx.sv_semantics {
+                    return Err(LowerError::Invalid(
+                        "`>>>` requires --integer-semantics sv".into(),
+                    ));
+                }
                 let ir_op = lower_bin_op(*op)?;
                 // `==`/`!=` is the one landing a whole-`Vec` read works
                 // in — see `vec_read_ok`. It is set for BOTH operands
@@ -1895,9 +2195,58 @@ impl FuncBuilder<'_> {
                         "binary operator `{op:?}` is not defined for `String` values"
                     )));
                 }
+                if ir_op == BinOp::Ashr {
+                    // SV preparation resolves this from source. Do not
+                    // fold or coerce its operands with the legacy rules.
+                    return Ok(Expr::Binary(ir_op, Box::new(l), Box::new(r)));
+                }
+                self.reject_mixed_signedness(*op, ir_op, &l, &r)?;
                 let (l, r) = self.zext_mixed_width_unsigned_operands(ir_op, l, r);
                 self.reject_unbuildable_wide_operator(*op, ir_op, &l, &r)?;
                 let inner = Expr::Binary(ir_op, Box::new(l), Box::new(r));
+                if let Expr::Binary(BinOp::Shl | BinOp::Shr, lhs_ir, rhs_ir) = &inner {
+                    if expr_is_untyped_literal(lhs_ir) {
+                        // An untyped literal has no width, so a shift of one
+                        // by a non-constant amount has no defined result
+                        // width (owner decision, R16 review).
+                        let count = match &**rhs_ir {
+                            Expr::Literal { value, .. } => Some(ExactInt::from_bits(*value, false)),
+                            other if expr_is_untyped_literal(other) => {
+                                untyped_literal_eval(other).map_err(LowerError::Invalid)?
+                            }
+                            _ => None,
+                        };
+                        let Some(count) = count else {
+                            let sym = if matches!(ir_op, BinOp::Shl) {
+                                "<<"
+                            } else {
+                                ">>"
+                            };
+                            return Err(LowerError::Invalid(format!(
+                                "an untyped literal shifted by a non-constant amount has no \
+                                 width: give it one with a cast, e.g. `({} as uint<16>) {sym} \
+                                 ...`.",
+                                {
+                                    let mut text = String::new();
+                                    crate::pretty::print_expr(&mut text, lhs);
+                                    text
+                                }
+                            )));
+                        };
+                        // A literal-only shift is folded to its exact value:
+                        // the runtime carrier would otherwise drop or
+                        // sign-flip bits past 64 (`3 << 63`), where a
+                        // `const` keeps them.
+                        let lit = Expr::Binary(
+                            ir_op,
+                            lhs_ir.clone(),
+                            Box::new(untyped_literal_expr(&count)),
+                        );
+                        if let Some(v) = untyped_literal_eval(&lit).map_err(LowerError::Invalid)? {
+                            return Ok(untyped_literal_expr(&v));
+                        }
+                    }
+                }
                 // Wrapping arithmetic `+% -% *%` (harc#473): mask the result
                 // to `max(W(lhs), W(rhs))` bits, matching ARCH's
                 // `AddWrap/SubWrap/MulWrap` (result width = wider operand, no
@@ -1959,6 +2308,7 @@ impl FuncBuilder<'_> {
                         "ternary branches cannot mix `String` and non-`String` values".to_string(),
                     ));
                 }
+                self.reject_mixed_signedness_arms(&t, &e)?;
                 Ok(Expr::Ternary(Box::new(c), Box::new(t), Box::new(e)))
             }
             ExprKind::Call { callee, args } => {
@@ -2173,34 +2523,33 @@ impl FuncBuilder<'_> {
                 V1Status::Rejects,
             )),
             ExprKind::Cast { expr, ty } => {
-                // `e as uint<W>` / `as sint<W>` / `as bits<W>` (W ≤ 64)
-                // is a width relabel: v1 emits `((uint64_t)(e))` (the
-                // C type for every width ≤ 64 is the same 64-bit
-                // integer), so the value is unchanged in the IR's
-                // uint64 local model. The annotation still feeds the
-                // width-method receiver inference (done on the AST at
-                // the call site). Anything else stays rejected.
+                // `e as uint<W>` / `as sint<W>` / `as bits<W>` produces the
+                // `W`-bit value of `e`'s two's-complement bit pattern, at
+                // every width and in every direction: `as uint<W>` keeps the
+                // low `W` bits (a mask), `as sint<W>` keeps the low `W` bits
+                // and sign-extends from bit `W - 1`. So `sint<8>(-1) as
+                // uint<16>` is 65535 and `uint<8>(0xFC) as sint<8>` is -4 —
+                // the same value a declared `uint<W>` / `sint<W>` local
+                // holding that bit pattern has. (This used to be a carrier
+                // relabel that left the 64-bit host value unchanged, so the
+                // result compared, printed and assigned with the source's
+                // sign instead of the target's.)
                 if cast_relabel_width(ty).is_some() {
                     let width = cast_relabel_width(ty).expect("checked above");
-                    let kind = match ty {
+                    let signed = matches!(
+                        ty,
                         TypeExpr::Builtin {
                             name: BuiltinTy::SInt | BuiltinTy::SIntCap,
                             ..
-                        } => WidthCastKind::Sext,
-                        _ => WidthCastKind::Zext,
-                    };
-                    // An explicit `as sint<W>` is a signedness relabel, not
-                    // a sign extension: it must preserve the 64-bit value
-                    // even when the source expression has a narrower
-                    // declared width. Keep the target width as the source
-                    // width metadata so TBIR can select signed operators
-                    // without applying a value-changing extension.
-                    let src_width = if matches!(kind, WidthCastKind::Sext) {
-                        Some(width)
+                        }
+                    );
+                    // `Sext` from a `W`-bit source to `W` bits is exactly
+                    // "take the low W bits, sign-extend from bit W - 1";
+                    // `Trunc` to `W` is the unsigned mask.
+                    let (kind, src_width) = if signed {
+                        (WidthCastKind::Sext, Some(width))
                     } else {
-                        // `Some(0)` (a `uint<0>` receiver) is not usable
-                        // emission metadata — see `infer_expr_width`.
-                        self.infer_expr_width(expr).filter(|w| *w > 0)
+                        (WidthCastKind::Trunc, None)
                     };
                     let inner = self.lower_expr(expr)?;
                     if matches!(self.expr_type(&inner), Some(IrType::FixedVec { .. })) {
@@ -3365,12 +3714,13 @@ impl FuncBuilder<'_> {
                 };
                 self.resolve_component_recv(head_cid, rest).ok()
             }
-            // `ComponentBase::Local` (a component-typed method
-            // parameter) is built only by `as_component_method_call`,
-            // for a CALL receiver. No `Expr::ComponentField` carries
-            // one, so there is nothing here to resolve.
-            crate::ir::ComponentBase::Local(_) => None,
-            crate::ir::ComponentBase::LocalPath { .. } => None,
+            // A component local (run-local instance, by-value copy or
+            // component-typed parameter), optionally through `Sub` fields.
+            crate::ir::ComponentBase::Local(local) => self.component_of_local(*local),
+            crate::ir::ComponentBase::LocalPath { local, path } => {
+                let head = self.component_of_local(*local)?;
+                self.resolve_component_recv(head, path).ok()
+            }
         }
     }
 
@@ -3456,6 +3806,7 @@ impl FuncBuilder<'_> {
                 } else if exact_untyped_ports {
                     self.set_local_type(t, IrType::PortSnapshot);
                 }
+                self.port_snapshots.insert(t);
                 self.push(Stmt::DutRead(t, p));
                 Expr::Local(t)
             }
@@ -3731,7 +4082,7 @@ impl FuncBuilder<'_> {
                 | BinOp::Ge
                 | BinOp::And
                 | BinOp::Or => Some(IrType::Bool),
-                BinOp::Shl | BinOp::Shr => self.expr_type(a),
+                BinOp::Shl | BinOp::Shr | BinOp::Ashr => self.expr_type(a),
                 _ => common_expr_type(self.expr_type(a), self.expr_type(b)),
             },
             Expr::Unary(crate::ir::UnOp::Not, _) => Some(IrType::Bool),
@@ -4000,7 +4351,7 @@ impl FuncBuilder<'_> {
                 };
                 narrowest_scalar_type(bounded(lhs), bounded(rhs))
             }
-            Expr::Binary(BinOp::Shl | BinOp::Shr, lhs, _) => self.scalar_assignment_type(lhs),
+            Expr::Binary(BinOp::Shl | BinOp::Shr | BinOp::Ashr, lhs, _) => self.scalar_assignment_type(lhs),
             Expr::Binary(
                 BinOp::Eq
                 | BinOp::Ne
@@ -4036,6 +4387,393 @@ impl FuncBuilder<'_> {
             // `host_state_scalar_type`.
             _ => self.host_state_scalar_type(e),
         }
+    }
+
+    /// ARCH-style static result width of `e` (owner decision D2, R16
+    /// hunt 1; ARCH spec §3.2 width table): `a + b`/`a - b` is
+    /// `max(W(a), W(b)) + 1`, `a * b` is `W(a) + W(b)`, `/ % << >>` keep
+    /// the left operand's width, `| ^` the wider operand's, `&` the
+    /// narrower unsigned operand's (a literal mask bounds it), and the
+    /// wrapping operators and `.trunc/.zext/.sext<N>()` the width they
+    /// name. An untyped literal operand contributes the bits of its value.
+    ///
+    /// `None` when the width is not statically determinable: the
+    /// expression is itself an untyped literal, it rests on a widthless
+    /// leaf (`UInt(None)`, a dynamic slice, an unsized port), or it is not
+    /// a scalar. Callers judge narrowing only on `Some`.
+    ///
+    /// Static checking only: emission carriers still come from
+    /// `expr_type`/`scalar_assignment_type`.
+    /// `(width, signed)` of a COMPOSED expression's ARCH static type; `None`
+    /// for a leaf or an undeterminable width. A composed value's operand-
+    /// level type (`scalar_assignment_type`) is a carrier view, so the
+    /// narrowing checks judge composed values by this instead: an untyped
+    /// constant contributes its value's bits (`a + K` with `const K = 3` on
+    /// a `uint<8>` `a` is 9 bits, not 64).
+    pub(crate) fn arch_composed_type(&self, e: &Expr) -> Option<(u32, bool)> {
+        if !matches!(e, Expr::Binary(..) | Expr::Unary(..) | Expr::Ternary(..)) {
+            return None;
+        }
+        match self.arch_shape(e) {
+            ArchShape::Typed { width, signed } => Some((width, signed)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn arch_result_width(&self, e: &Expr) -> Option<u32> {
+        match self.arch_shape(e) {
+            ArchShape::Typed { width, .. } => Some(width),
+            _ => None,
+        }
+    }
+
+    /// The ARCH-style static type of a COMPOSED scalar expression (an
+    /// arithmetic/bitwise operator, a unary `-`/`~`, or a ternary), for
+    /// inferring an untyped `let` (owner decision D2: `let c = a + 1` on a
+    /// `uint<8>` `a` is `uint<9>`). `None` for a bare leaf (a plain copy
+    /// keeps its existing inference), an untyped literal, or a widthless
+    /// operand. A result that crosses a C++ carrier tier its operands do not
+    /// (`u64 + 1` is 65 bits) infers the wide type: the emitter computes such
+    /// an operation in the result's carrier, so the carry is exact.
+    pub(crate) fn arch_inferred_type(&self, e: &Expr) -> Option<IrType> {
+        let composed = match e {
+            Expr::Binary(op, _, _) => !matches!(
+                op,
+                BinOp::Eq
+                    | BinOp::Ne
+                    | BinOp::Lt
+                    | BinOp::Le
+                    | BinOp::Gt
+                    | BinOp::Ge
+                    | BinOp::And
+                    | BinOp::Or
+            ),
+            Expr::Unary(crate::ir::UnOp::Neg | crate::ir::UnOp::BitNot, _) => true,
+            Expr::Ternary(..) => true,
+            _ => false,
+        };
+        if !composed || expr_is_untyped_literal(e) {
+            return None;
+        }
+        let ArchShape::Typed { width, signed } = self.arch_shape(e) else {
+            return None;
+        };
+        // Never infer narrower than the operand-level type the ordinary
+        // narrowing check judges the initializer by (`a % (b as uint<64>)`
+        // is `W(a)` under ARCH but a 64-bit operand expression there);
+        // such an initializer keeps its previous inference.
+        if let Some(IrType::UInt(Some(old)) | IrType::SInt(Some(old))) =
+            self.scalar_assignment_type(e)
+        {
+            if old > width {
+                return None;
+            }
+        }
+        Some(if signed {
+            IrType::SInt(Some(width))
+        } else {
+            IrType::UInt(Some(width))
+        })
+    }
+
+    fn arch_shape(&self, e: &Expr) -> ArchShape {
+        let value_bits = |v: u64| (64 - v.leading_zeros()).max(1);
+        match e {
+            Expr::Literal {
+                value,
+                ty: IrType::Unknown | IrType::UInt(None),
+            } => ArchShape::Literal(value_bits(*value)),
+            Expr::Literal {
+                value,
+                ty: IrType::SInt(None),
+            } => {
+                let v = *value as i64;
+                if v < 0 {
+                    ArchShape::Literal(65 - (!*value).leading_zeros().min(64))
+                } else {
+                    ArchShape::Literal(value_bits(*value))
+                }
+            }
+            Expr::WideLiteral(words) => ArchShape::Literal(wide_literal_bits(words)),
+            Expr::Binary(
+                BinOp::Eq
+                | BinOp::Ne
+                | BinOp::Lt
+                | BinOp::Le
+                | BinOp::Gt
+                | BinOp::Ge
+                | BinOp::And
+                | BinOp::Or,
+                _,
+                _,
+            )
+            | Expr::Unary(crate::ir::UnOp::Not, _) => ArchShape::Other,
+            Expr::Unary(crate::ir::UnOp::Neg | crate::ir::UnOp::BitNot, inner) => {
+                self.arch_shape(inner)
+            }
+            Expr::Binary(op, a, b) => {
+                let (a, b) = (self.arch_shape(a), self.arch_shape(b));
+                let operand = |s: &ArchShape| match s {
+                    ArchShape::Typed { width, signed } => Some((*width, Some(*signed))),
+                    ArchShape::Literal(width) => Some((*width, None)),
+                    _ => None,
+                };
+                let (Some((lw, ls)), Some((rw, rs))) = (operand(&a), operand(&b)) else {
+                    return match (a, b) {
+                        (ArchShape::Widthless, _) | (_, ArchShape::Widthless) => {
+                            ArchShape::Widthless
+                        }
+                        _ => ArchShape::Other,
+                    };
+                };
+                let width = match op {
+                    BinOp::Add | BinOp::Sub => lw.max(rw) + 1,
+                    BinOp::Mul => lw + rw,
+                    BinOp::Div | BinOp::Mod | BinOp::Shl | BinOp::Shr | BinOp::Ashr => lw,
+                    BinOp::BitOr | BinOp::BitXor => lw.max(rw),
+                    // The narrower UNSIGNED operand bounds an `&`
+                    // (an untyped literal mask is unsigned), mirroring
+                    // `narrowest_scalar_type`.
+                    BinOp::BitAnd => {
+                        let l_unsigned = ls != Some(true);
+                        let r_unsigned = rs != Some(true);
+                        if lw < rw && l_unsigned {
+                            lw
+                        } else if rw < lw && r_unsigned {
+                            rw
+                        } else {
+                            lw.max(rw)
+                        }
+                    }
+                    _ => return ArchShape::Other,
+                };
+                if matches!(op, BinOp::Shl | BinOp::Shr | BinOp::Ashr) {
+                    return match ls {
+                        Some(signed) => ArchShape::Typed { width, signed },
+                        None => ArchShape::Literal(width),
+                    };
+                }
+                // A narrower unsigned mask makes an `&` unsigned (a
+                // literal mask included), as `narrowest_scalar_type` does.
+                if matches!(op, BinOp::BitAnd)
+                    && ((lw < rw && ls != Some(true)) || (rw < lw && rs != Some(true)))
+                    && (ls.is_some() || rs.is_some())
+                {
+                    return ArchShape::Typed {
+                        width,
+                        signed: false,
+                    };
+                }
+                match (ls, rs) {
+                    (None, None) => ArchShape::Literal(width),
+                    (Some(s), None) | (None, Some(s)) => ArchShape::Typed { width, signed: s },
+                    (Some(l), Some(r)) => ArchShape::Typed {
+                        width,
+                        signed: l && r,
+                    },
+                }
+            }
+            Expr::Ternary(_, t, f) => match (self.arch_shape(t), self.arch_shape(f)) {
+                (ArchShape::Widthless, _) | (_, ArchShape::Widthless) => ArchShape::Widthless,
+                (
+                    ArchShape::Typed {
+                        width: a,
+                        signed: sa,
+                    },
+                    ArchShape::Typed {
+                        width: b,
+                        signed: sb,
+                    },
+                ) => ArchShape::Typed {
+                    width: a.max(b),
+                    signed: sa && sb,
+                },
+                (ArchShape::Typed { width, signed }, ArchShape::Literal(l))
+                | (ArchShape::Literal(l), ArchShape::Typed { width, signed }) => ArchShape::Typed {
+                    width: width.max(l),
+                    signed,
+                },
+                (ArchShape::Literal(a), ArchShape::Literal(b)) => ArchShape::Literal(a.max(b)),
+                _ => ArchShape::Other,
+            },
+            _ => match self.scalar_assignment_type(e) {
+                Some(IrType::UInt(Some(width))) => ArchShape::Typed {
+                    width,
+                    signed: false,
+                },
+                Some(IrType::SInt(Some(width))) => ArchShape::Typed {
+                    width,
+                    signed: true,
+                },
+                Some(IrType::UInt(None) | IrType::SInt(None)) => ArchShape::Widthless,
+                _ => ArchShape::Other,
+            },
+        }
+    }
+
+    /// The declared signedness of a binary-operator operand, for the
+    /// mixed-signedness rule. `None` when the operand has no declared
+    /// signedness: an untyped literal tree (see `expr_is_untyped_literal`),
+    /// a `bool`, a widthless value (an enum value, a list size, an unsized
+    /// port read), or a value this context cannot type.
+    fn declared_operand_signedness(&self, e: &Expr) -> Option<(bool, IrType)> {
+        if expr_is_untyped_literal(e) {
+            // A non-negative untyped literal or constant adapts to its
+            // peer; a NEGATIVE one is a signed value (owner decision, R16
+            // review), so `a < -1` on a `uint` `a` is a mix.
+            return untyped_literal_value(e)
+                .is_some_and(|v| v < 0)
+                .then_some((true, IrType::SInt(None)));
+        }
+        match self.scalar_assignment_type(e) {
+            Some(ty @ IrType::UInt(Some(_))) => Some((false, ty)),
+            Some(ty @ IrType::SInt(Some(_))) => Some((true, ty)),
+            _ => None,
+        }
+    }
+
+    /// Reject a binary operator whose two operands have declared,
+    /// DIFFERENT signedness (owner decision D1, R16 hunt 1). Comparison,
+    /// equality, arithmetic and bitwise operators all qualify; a shift
+    /// count and the logical `&&`/`||` do not. The user converts one side
+    /// explicitly with `as`.
+    pub(super) fn reject_mixed_signedness(
+        &self,
+        op: BinaryOp,
+        ir_op: BinOp,
+        l: &Expr,
+        r: &Expr,
+    ) -> Result<(), LowerError> {
+        if !matches!(
+            ir_op,
+            BinOp::Add
+                | BinOp::Sub
+                | BinOp::Mul
+                | BinOp::Div
+                | BinOp::Mod
+                | BinOp::Eq
+                | BinOp::Ne
+                | BinOp::Lt
+                | BinOp::Le
+                | BinOp::Gt
+                | BinOp::Ge
+                | BinOp::BitAnd
+                | BinOp::BitOr
+                | BinOp::BitXor
+        ) {
+            return Ok(());
+        }
+        let (ld, rd) = (
+            self.declared_operand_signedness(l),
+            self.declared_operand_signedness(r),
+        );
+        let (Some((ls, lt)), Some((rs, rt))) = (ld.clone(), rd.clone()) else {
+            return self.reject_literal_misfit_peer(
+                &format!("operator `{}`", crate::pretty::binary_op_str(op)),
+                l,
+                r,
+            );
+        };
+        if ls == rs {
+            return self.reject_literal_misfit_peer(
+                &format!("operator `{}`", crate::pretty::binary_op_str(op)),
+                l,
+                r,
+            );
+        }
+        Err(LowerError::Invalid(format!(
+            "operator `{}` mixes signed and unsigned operands (left is `{}`, right is \
+                 `{}`). Signed and unsigned values never combine implicitly — convert one \
+                 operand explicitly with `as sint<N>` or `as uint<N>`.",
+            crate::pretty::binary_op_str(op),
+            scalar_type_spelling(&lt),
+            scalar_type_spelling(&rt),
+        )))
+    }
+
+    /// Strict fit (owner decision, R16 review): an untyped literal operand
+    /// adapts to a typed peer only when its exact value fits the peer's
+    /// type, so `s < 0x8000000000000000` on a `sint<64>` `s`, or `a == 300`
+    /// on a `uint<8>` `a`, is a compile-time error rather than a silent
+    /// reinterpretation in the peer's carrier.
+    /// Comparisons, equality and `& | ^` require the fit. `+ - *` (and the
+    /// wraps) widen per ARCH and the literal contributes its own value bits
+    /// (`uint<8> + 256` is a 10-bit value, `s64 + 0x8000000000000000` a
+    /// 65-bit one), so there it need only match the peer's signedness (D1).
+    pub(super) fn reject_literal_misfit_peer(
+        &self,
+        what: &str,
+        l: &Expr,
+        r: &Expr,
+    ) -> Result<(), LowerError> {
+        // SV literals retain their own width and signedness; the mandatory
+        // source resolver validates this expression before executable emission.
+        if self.ctx.sv_semantics {
+            return Ok(());
+        }
+        for (lit, peer) in [(l, r), (r, l)] {
+            if !expr_is_untyped_literal(lit) {
+                continue;
+            }
+            // An untyped literal tree must be evaluable wherever it appears.
+            if let Err(detail) = untyped_literal_eval(lit) {
+                return Err(LowerError::Invalid(format!("{what}: {detail}")));
+            }
+            if expr_is_untyped_literal(peer) {
+                continue;
+            }
+            let Some((signed, IrType::UInt(Some(w)) | IrType::SInt(Some(w)))) =
+                self.declared_operand_signedness(peer)
+            else {
+                continue;
+            };
+            // A composed peer's type is its ARCH result type (`u * u` on
+            // two `uint<64>` is a `uint<128>`).
+            let w = match self.arch_composed_type(peer) {
+                Some((aw, s)) if s == signed => aw,
+                _ => w,
+            };
+            // `+ - *` (and the wraps) widen per ARCH: the literal
+            // contributes its own value bits and need only match the peer's
+            // signedness, which D1 judges.
+            if ["`+`", "`-`", "`*`", "`+%`", "`-%`", "`*%`"]
+                .iter()
+                .any(|op| what == format!("operator {op}"))
+            {
+                continue;
+            }
+            if let Some(v) = untyped_literal_misfit(lit, w, signed).map_err(LowerError::Invalid)? {
+                return Err(LowerError::Invalid(format!(
+                    "{what}: the untyped literal value {v} does not fit its operand's type {}. \
+                     An untyped literal adapts to its peer only when its value fits — write a \
+                     value that fits, or convert explicitly with `as sint<N>` / `as uint<N>`.",
+                    scalar_range_spelling(w, signed)
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The two arms of a conditional must agree on declared signedness
+    /// (owner decision, R16 review), under the same exemptions as a binary
+    /// operator's operands.
+    fn reject_mixed_signedness_arms(&self, t: &Expr, e: &Expr) -> Result<(), LowerError> {
+        let (Some((ts, tt)), Some((es, et))) = (
+            self.declared_operand_signedness(t),
+            self.declared_operand_signedness(e),
+        ) else {
+            return self.reject_literal_misfit_peer("a conditional `? :`", t, e);
+        };
+        if ts == es {
+            return self.reject_literal_misfit_peer("a conditional `? :`", t, e);
+        }
+        Err(LowerError::Invalid(format!(
+            "the arms of a conditional `? :` mix signed and unsigned values (then is `{}`, \
+             else is `{}`). Signed and unsigned values never combine implicitly — convert \
+             one arm explicitly with `as sint<N>` or `as uint<N>`.",
+            scalar_type_spelling(&tt),
+            scalar_type_spelling(&et),
+        )))
     }
 
     /// Does the composed width of `e` rest on a genuinely-WIDTHLESS
@@ -4084,7 +4822,7 @@ impl FuncBuilder<'_> {
             // contribute. `&` narrows to the narrower operand, and a
             // sized-literal mask bounds it — but a widthless leaf on
             // either side still manufactures, so recurse both.
-            Expr::Binary(BinOp::Shl | BinOp::Shr, lhs, _) => self.rhs_width_manufactured(lhs),
+            Expr::Binary(BinOp::Shl | BinOp::Shr | BinOp::Ashr, lhs, _) => self.rhs_width_manufactured(lhs),
             Expr::Binary(_, lhs, rhs) => {
                 self.rhs_width_manufactured(lhs) || self.rhs_width_manufactured(rhs)
             }
@@ -4281,6 +5019,30 @@ impl FuncBuilder<'_> {
                     field,
                     index: Box::new(index),
                     inner_index,
+                }
+            }
+            // Record-field vector selectors can contain transactor calls in
+            // either the intermediate record selections or the leaf index.
+            // Visit both collections in source order so every call reaches
+            // the statement-level seam before the record read is evaluated.
+            Expr::RecordField {
+                local,
+                field,
+                path,
+                mid_indices,
+                index,
+            } => {
+                let mid_indices = mid_indices
+                    .into_iter()
+                    .map(|(p, idx)| (p, self.hoist_transactor_calls(idx)))
+                    .collect();
+                let index = index.map(|idx| Box::new(self.hoist_transactor_calls(*idx)));
+                Expr::RecordField {
+                    local,
+                    field,
+                    path,
+                    mid_indices,
+                    index,
                 }
             }
             Expr::TransactorStateRecordField {
@@ -5193,7 +5955,12 @@ impl FuncBuilder<'_> {
         //     impl-for desugaring prepends `_tb`), so the instance name
         //     is the middle segment.
         let instance = match &*target.kind {
-            ExprKind::Ident(root) => root.name.clone(),
+            ExprKind::Ident(root) => {
+                if self.lookup(&root.name).is_some() {
+                    return None;
+                }
+                root.name.clone()
+            }
             ExprKind::Field {
                 target: inner,
                 name: mid,
@@ -5291,7 +6058,12 @@ impl FuncBuilder<'_> {
             return None;
         };
         let instance = match &*target.kind {
-            ExprKind::Ident(root) => root.name.clone(),
+            ExprKind::Ident(root) => {
+                if self.lookup(&root.name).is_some() {
+                    return None;
+                }
+                root.name.clone()
+            }
             ExprKind::Field {
                 target: inner,
                 name: mid,
@@ -5598,6 +6370,21 @@ impl FuncBuilder<'_> {
         let Some(mut port) = self.as_port_ref(target)? else {
             return Ok(None);
         };
+        if self.ctx.sv_semantics {
+            let bindings = self.source_bindings(index);
+            let ports = self.source_ports(index);
+            let value = self.lower_expr_no_ports(index)?;
+            let local = self.fresh_temp();
+            self.assignment_sources.push(crate::ir::AssignmentSource {
+                source_id: self.current_source_id,
+                block: crate::ir::BlockId(self.current as u32),
+                statement: self.blocks[self.current].stmts.len(), destination: local,
+                expression: Some(index.clone()), bindings, ports, declaration: Some(false),
+            });
+            self.push(Stmt::Assign(local, value));
+            port.lane = Some(crate::ir::LaneIndex::Var(Box::new(Expr::Local(local))));
+            return Ok(Some(port));
+        }
         port.lane = Some(match self.const_eval_index(index) {
             Some(lane) => crate::ir::LaneIndex::Const(lane),
             None => {
@@ -5648,20 +6435,44 @@ impl FuncBuilder<'_> {
                 "`.{kind_name}<N>()` requires a constant integer width"
             )));
         };
-        // Best-effort receiver-width inference (v1's
-        // `infer_expr_width_best_effort`) for the direction check and
-        // the sext shift-fill shape.
-        let src_width = self.infer_expr_width(target);
-        if let Some(why) = width_method_violation(kind_name, width, src_width) {
+        // Preserve AST inference as a fallback, but prefer the lowered
+        // expression's scalar type. Lowering is authoritative for shapes
+        // whose width is established by a compound expression or by an
+        // inferred local whose RHS has a typed scalar result.
+        let ast_src_width = self.infer_expr_width(target);
+        let inner = self.lower_expr(target)?;
+        let src_width = self
+            .expr_type(&inner)
+            .and_then(|ty| scalar_ir_width(&ty))
+            .or_else(|| {
+                self.scalar_assignment_type(&inner)
+                    .and_then(|ty| scalar_ir_width(&ty))
+            })
+            .or(ast_src_width);
+        // The direction check judges the receiver's ARCH-style result
+        // width (owner decision D2): `(a + 1).trunc<8>()` on a `uint<8>`
+        // `a` narrows a 9-bit sum, which is exactly the spelling the
+        // narrowing diagnostic prescribes.
+        let checked_width = match (src_width, self.arch_result_width(&inner)) {
+            (Some(s), Some(a)) => Some(s.max(a)),
+            (s, a) => s.or(a),
+        };
+        if let Some(why) = width_method_violation(kind_name, width, if self.ctx.sv_semantics { None } else { checked_width }) {
             return Err(LowerError::Invalid(why));
         }
+        // Use the composed value's ARCH width, as for an inferred local.
+        // TBIR computes wide signed arithmetic at the result width, so a
+        // cast must preserve the carry above the operand width (#1018).
+        let src_width = match self.arch_inferred_type(&inner) {
+            Some(IrType::UInt(Some(w)) | IrType::SInt(Some(w))) => Some(w),
+            _ => src_width,
+        };
         // The direction check above wants the raw inferred width (a
         // zero-width receiver is still a wrong-direction `.trunc<N>()`),
         // but a zero width is not usable *emission* metadata: it would
         // reach the sext shift-fill as `64 - 0` (UB). Record it as
         // unknown, which selects the plain-cast shape instead.
         let src_width = src_width.filter(|w| *w > 0);
-        let inner = self.lower_expr(target)?;
         if matches!(self.expr_type(&inner), Some(IrType::FixedVec { .. })) {
             return Err(not_implemented(
                 "a scalar width method applied to a fixed-vector local",
@@ -5680,6 +6491,55 @@ impl FuncBuilder<'_> {
             return Err(LowerError::Invalid(format!(
                 "`.{kind_name}<N>()` is not defined for `String` values"
             )));
+        }
+        // `.resize<N>()` keeps the receiver's signedness (ARCH emits
+        // `N'($signed(x))` for a signed base type): a signed source
+        // sign-extends when widening and the result is `sint<N>`. Reuse
+        // the `Sext` node so every width class (≤64, 65..128, >128) takes
+        // the one sign-extension emission. An equal-width `Sext` is the
+        // signed identity; a narrowing one truncates first and then
+        // reinterprets the low `N` bits as a `sint<N>` value. Unsigned sources and
+        // sources of unknown width keep the zero-extend / truncate
+        // `Resize` node.
+        if kind == WidthCastKind::Resize {
+            let source_signed = matches!(
+                self.expr_type(&inner)
+                    .or_else(|| self.scalar_assignment_type(&inner)),
+                Some(IrType::SInt(_))
+            );
+            if let (true, Some(sw)) = (source_signed, src_width) {
+                let inner = if width < sw {
+                    let low = Expr::WidthCast {
+                        kind: WidthCastKind::Trunc,
+                        width,
+                        src_width: Some(sw),
+                        inner: Box::new(inner),
+                    };
+                    // Below 64 bits the kept `N` bits must be sign-filled
+                    // into the `int64_t` carrier (a 64-bit `Sext` from
+                    // `N`) before the `sint<N>` relabel, so
+                    // `sint<16>(0x0180).resize<8>()` is -128. At 65+ bits
+                    // the masked pattern already is the `sint<N>` value.
+                    if width < 64 {
+                        Expr::WidthCast {
+                            kind: WidthCastKind::Sext,
+                            width: 64,
+                            src_width: Some(width),
+                            inner: Box::new(low),
+                        }
+                    } else {
+                        low
+                    }
+                } else {
+                    inner
+                };
+                return Ok(Expr::WidthCast {
+                    kind: WidthCastKind::Sext,
+                    width,
+                    src_width: Some(sw.min(width)),
+                    inner: Box::new(inner),
+                });
+            }
         }
         Ok(Expr::WidthCast {
             kind,
@@ -6150,8 +7010,24 @@ impl FuncBuilder<'_> {
             BinaryOp::MulWrap => "*%",
             _ => "+%",
         };
-        let wl = self.infer_wrap_operand_width(lhs);
-        let wr = self.infer_wrap_operand_width(rhs);
+        // The AST inference knows locals, casts, literals and ports; the
+        // lowered operands also know host-state fields (component,
+        // testbench, transactor-state, scoreboard, record leaves), whose
+        // declared width is just as static.
+        let ir_width = |e: Option<&Expr>| match e.map(|e| self.arch_shape(e)) {
+            Some(ArchShape::Typed { width, .. } | ArchShape::Literal(width)) => Some(width),
+            _ => None,
+        };
+        let (ir_l, ir_r) = match &inner {
+            Expr::Binary(_, a, b) => (Some(&**a), Some(&**b)),
+            _ => (None, None),
+        };
+        let wl = self
+            .infer_wrap_operand_width(lhs)
+            .or_else(|| ir_width(ir_l));
+        let wr = self
+            .infer_wrap_operand_width(rhs)
+            .or_else(|| ir_width(ir_r));
         let (Some(wl), Some(wr)) = (wl, wr) else {
             return Err(LowerError::Invalid(format!(
                 "wrapping operator `{sym}` needs both operands to have a statically \
@@ -6320,7 +7196,7 @@ pub(crate) fn cast_relabel_width(ty: &TypeExpr) -> Option<u32> {
 
 /// Constant width argument of a width method (v1's `eval_const_width`:
 /// integer literal, possibly parenthesized).
-fn const_eval_width(e: &AstExpr) -> Option<u32> {
+pub(crate) fn const_eval_width(e: &AstExpr) -> Option<u32> {
     match &*e.kind {
         ExprKind::Paren(inner) => const_eval_width(inner),
         ExprKind::Int(s) => parse_int_literal(s).and_then(|v| u32::try_from(v).ok()),
@@ -6348,6 +7224,7 @@ pub(crate) fn lower_bin_op(op: BinaryOp) -> Result<BinOp, LowerError> {
         BinaryOp::BitXor => BinOp::BitXor,
         BinaryOp::Shl => BinOp::Shl,
         BinaryOp::Shr => BinOp::Shr,
+        BinaryOp::Ashr => BinOp::Ashr,
         // `|->` / `|=>` shape a concurrent check, and
         // `lower_property_check` destructures the TOP-LEVEL one into a
         // `PropertyShape` before any operand reaches here. Reaching this
@@ -6411,6 +7288,78 @@ fn membership_value_error() -> LowerError {
 /// a `_harc_u128` composite; the tbir emitter reconstructs the same
 /// composite from the words). Returns `None` for non-hex or ≤ 64-bit
 /// literals (those take the plain `Expr::Literal` path).
+/// Any integer literal spelling (plain or sized; hex, binary or decimal; any
+/// width) as LSB-first 32-bit words with no trailing zero words (zero is
+/// `[0]`). `None` when `s` is not an integer literal.
+pub(crate) fn parse_int_literal_words(s: &str) -> Option<Vec<u32>> {
+    let words = if let Some(v) = parse_int_literal(s).or_else(|| parse_sized_int_literal(s)) {
+        vec![v as u32, (v >> 32) as u32]
+    } else {
+        parse_wide_hex_literal(s)
+            .or_else(|| parse_wide_binary_literal(s))
+            .or_else(|| parse_wide_decimal_literal(s))
+            .or_else(|| parse_wide_sized_hex_literal(s))
+            .or_else(|| parse_wide_sized_binary_literal(s))
+            .or_else(|| parse_wide_sized_decimal_literal(s))?
+    };
+    let mut words = words;
+    while words.len() > 1 && words.last() == Some(&0) {
+        words.pop();
+    }
+    if words.is_empty() {
+        words.push(0);
+    }
+    Some(words)
+}
+
+/// Any wider-than-64-bit integer literal spelling, as LSB-first words.
+pub(crate) fn parse_wide_int_literal(s: &str) -> Option<Vec<u32>> {
+    parse_wide_hex_literal(s)
+        .or_else(|| parse_wide_binary_literal(s))
+        .or_else(|| parse_wide_decimal_literal(s))
+        .or_else(|| parse_wide_sized_binary_literal(s))
+        .or_else(|| parse_wide_sized_decimal_literal(s))
+        .or_else(|| parse_wide_sized_hex_literal(s))
+}
+
+/// A folded constant as an IR value. A value that fits its 64-bit carrier
+/// is the ordinary literal; a wider one (constants are exact at their ARCH
+/// width, so `A * B` of two `uint<64>` constants can be 128 bits) is its
+/// two's-complement pattern at its width, as the cast `(<pattern> as
+/// uint<W>)` / `as sint<W>`.
+pub(crate) fn const_value_expr(v: &super::ConstVal) -> Expr {
+    let ty = v.value_type();
+    let fits = match &ty {
+        IrType::SInt(_) => v.exact.fits_i64(),
+        IrType::Bool => true,
+        _ => v.exact.fits_u64(),
+    };
+    if fits {
+        return Expr::Literal { value: v.bits, ty };
+    }
+    // An untyped constant stays an untyped literal value, judged by strict
+    // fit wherever it is used; only a typed constant carries its type.
+    if matches!(
+        v.provenance,
+        super::ConstProvenance::Untyped | super::ConstProvenance::EnumVariant
+    ) {
+        return untyped_literal_expr(&v.exact);
+    }
+    let width = v.width.unwrap_or(0).max(v.exact.literal_width()).max(65);
+    let signed = v.exact.is_negative() || matches!(ty, IrType::SInt(_));
+    let (kind, src_width) = if signed {
+        (WidthCastKind::Sext, Some(width))
+    } else {
+        (WidthCastKind::Trunc, None)
+    };
+    Expr::WidthCast {
+        kind,
+        width,
+        src_width,
+        inner: Box::new(Expr::WideLiteral(v.exact.pattern_words(width))),
+    }
+}
+
 pub(crate) fn parse_wide_hex_literal(s: &str) -> Option<Vec<u32>> {
     let t = s.replace('_', "");
     let hex = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X"))?;
@@ -6651,10 +7600,59 @@ pub(crate) fn check_literal_vec_index_bounds(
         return Ok(());
     }
     Err(LowerError::Invalid(format!(
-        "element index {value} is out of range for `Vec` record field \
-         `{dotted}` of length {len} (valid indices are 0..={})",
+        "element index {value} is out of range for `Vec` `{dotted}` of length {len} \
+         (valid indices are 0..={})",
         len.saturating_sub(1)
     )))
+}
+
+/// Source-level spelling of a fixed-vector (or scalar) type, for
+/// diagnostics: `Vec<uint<8>, 2>`.
+pub(crate) fn fixed_vec_type_spelling(ty: &IrType) -> String {
+    match ty {
+        IrType::UInt(Some(w)) => format!("uint<{w}>"),
+        IrType::SInt(Some(w)) => format!("sint<{w}>"),
+        IrType::Bool => "bool".to_string(),
+        IrType::FixedVec { elem, len } => {
+            format!("Vec<{}, {len}>", fixed_vec_type_spelling(elem))
+        }
+        other => crate::ir::display::ir_type_str(other),
+    }
+}
+
+/// `declared Vec<uint<8>, 2> but <source> is Vec<uint<16>, 2> (element
+/// types differ: uint<8> vs uint<16>)` — names the actual source and says
+/// what differs, outermost first.
+pub(crate) fn fixed_vec_mismatch_detail(declared: &IrType, actual: &IrType, source: &str) -> String {
+    fn difference(declared: &IrType, actual: &IrType) -> Option<String> {
+        match (declared, actual) {
+            (
+                IrType::FixedVec { elem: de, len: dl },
+                IrType::FixedVec { elem: ae, len: al },
+            ) => {
+                if dl != al {
+                    Some(format!("lengths differ: {dl} vs {al}"))
+                } else {
+                    difference(de, ae)
+                }
+            }
+            (d, a) if d != a => Some(format!(
+                "element types differ: {} vs {}",
+                fixed_vec_type_spelling(d),
+                fixed_vec_type_spelling(a)
+            )),
+            _ => None,
+        }
+    }
+    let mut out = format!(
+        "declared `{}` but {source} is `{}`",
+        fixed_vec_type_spelling(declared),
+        fixed_vec_type_spelling(actual)
+    );
+    if let Some(diff) = difference(declared, actual) {
+        out.push_str(&format!(" ({diff})"));
+    }
+    out
 }
 
 pub(crate) fn check_literal_tb_vec_index_bounds(

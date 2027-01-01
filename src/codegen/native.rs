@@ -27,9 +27,10 @@
 //!     - `fatal` increments + sets `_fatal`, and the main simulation loop
 //!       exits at end of the current cycle (this test instance aborts).
 //!     - `warn` / `info` / `debug` have no test-result effect.
-//!   Verbosity flags, component IDs, and per-component overrides are
-//!   spec'd in §7.7 but deferred — the runtime currently prints all
-//!   severities unconditionally.
+//!   The `--verbosity` threshold is applied by the shared runtime
+//!   (`harc_log_enabled` in runtime/harc_log_rt.h; debug is hidden by
+//!   default). Per-message `verbosity=` / `id=` are carried only
+//!   by TB-IR (this deprecated v1 emitter ignores them).
 //!
 //! Out of scope here:
 //! - `tseq`, randomization, properties, coverage groups, fork/join, env/
@@ -100,11 +101,12 @@ pub use crate::codegen::runtime_support::{
     common_runtime_abi_fingerprint, COSIM_RT_HEADER, LOG_RT_HEADER, QUEUE_RT_HEADER,
     RANDOM_RT_HEADER, RUNTIME_HEADERS, THREAD_RT_HEADER, TRACE_RT_HEADER, Z3_RT_HEADER,
 };
+use crate::codegen::solver_preferences::solver_bv_value_call;
 use crate::codegen::source_transform::{
     and_join, collect_record_keeps, collect_temporal_occurrences, const_usize_expr,
     expr_source_str, fixed_vec_type_args, is_concurrent_assertion, is_list_type,
     list_elem_random_kind, list_elem_type, list_type_args, normalize_vec_record_elem_fields,
-    prefix_record_keep_expr, process_interp, property_label, record_type_name,
+    process_interp, property_label, record_type_name,
     string_value_literal_cpp, txn_all_fields, txn_direct_fields, type_arg_const_usize, InterpCap,
     ScalarLeafKind,
 };
@@ -263,6 +265,18 @@ pub fn emit_common_split(
     file_prefix: &str,
     profile_extra: &[String],
 ) -> Result<CommonSplitOutput, EmitError> {
+    let mut prepared = file.clone();
+    if let Err(error) = crate::component_namespace::normalize(std::slice::from_mut(&mut prepared)) {
+        return Err(EmitError(error.render(std::slice::from_ref(file))));
+    }
+    if let Err(error) = crate::component_privacy::validate(std::slice::from_ref(&prepared)) {
+        return Err(EmitError(error.render(std::slice::from_ref(&prepared))));
+    }
+    crate::component_namespace::fold_associated(&mut prepared);
+    if let Err(error) = crate::component_namespace::specialize_component_aspects(&mut prepared, true) {
+        return Err(EmitError(error.render(std::slice::from_ref(&prepared))));
+    }
+    let file = &prepared;
     let desugared = desugar_impl_for_test_in_file(file);
     let normalized = normalize_vec_record_elem_fields(&desugared);
     let prep = prepare_suite(&normalized, &opts, None)?;
@@ -646,8 +660,8 @@ fn emit_runtime_decls(
     writeln!(o, "#endif").ok();
     writeln!(o, "{INDENT}uint64_t _trace_time = 0;").ok();
     writeln!(o, "{INDENT}int errors = 0;").ok();
-    writeln!(o, "{INDENT}bool _fatal = false;").ok();
-    writeln!(o, "{INDENT}int cycle_count = 0;").ok();
+    writeln!(o, "{INDENT}harc_rt::FatalFlag _fatal = false;").ok();
+    writeln!(o, "{INDENT}uint64_t cycle_count = 0;").ok();
     writeln!(o, "{INDENT}harc_rt::trace::HarcTraceWriter trace;").ok();
     writeln!(o, "{INDENT}harc_rt::log::HarcLogContext log_ctx;").ok();
     writeln!(o, "{INDENT}std::vector<std::function<void()>> _checkers;").ok();
@@ -735,9 +749,9 @@ fn emit_runtime_decls(
     writeln!(o, "{INDENT}HarcSuiteRuntime& ctx;").ok();
     writeln!(o, "{INDENT}V{dut}*& dut;", dut = dut).ok();
     writeln!(o, "{INDENT}harc_rt::random::HarcRng& harc_rng;").ok();
-    writeln!(o, "{INDENT}int& cycle_count;").ok();
+    writeln!(o, "{INDENT}uint64_t& cycle_count;").ok();
     writeln!(o, "{INDENT}int& errors;").ok();
-    writeln!(o, "{INDENT}bool& _fatal;").ok();
+    writeln!(o, "{INDENT}harc_rt::FatalFlag& _fatal;").ok();
     writeln!(o, "{INDENT}uint64_t& _trace_time;").ok();
     writeln!(o, "#if HARC_TRACE_ENABLED").ok();
     writeln!(o, "{INDENT}HarcTraceC*& tfp;").ok();
@@ -860,10 +874,11 @@ fn emit_runtime_decls(
         let ret = hook_registry_ret_ty(e, prep, reg);
         writeln!(
             o,
-            "{INDENT}{ret} {ty}_{m}({ty}& self{csv});",
+            "{INDENT}{ret} {ty}_{m}({receiver}{ty}& self{csv});",
             ret = ret,
             ty = reg.comp_ty,
             m = reg.method,
+            receiver = if reg.readonly { "const " } else { "" },
             csv = if args.is_empty() {
                 String::new()
             } else {
@@ -1285,7 +1300,7 @@ fn emit_glue_definitions(e: &mut Emitter, prep: &SuitePrep) -> Result<(), EmitEr
     .ok();
     writeln!(
         o,
-        "{INDENT}{INDENT}if (_primary_rising) {{ for (auto& _svc : _post_eval_services) _svc(); if (!_post_eval_services.empty()) ctx.dut->eval(); }}"
+        "{INDENT}{INDENT}if (_primary_rising) {{ for (auto& _svc : _post_eval_services) {{ _svc(); harc_rt::cancellation_point(); }} if (!_post_eval_services.empty()) ctx.dut->eval(); }}"
     )
     .ok();
     writeln!(
@@ -1296,7 +1311,7 @@ fn emit_glue_definitions(e: &mut Emitter, prep: &SuitePrep) -> Result<(), EmitEr
     writeln!(o, "{INDENT}}}").ok();
     writeln!(o, "}}").ok();
     writeln!(o, "").ok();
-    writeln!(o, "void HarcSuiteGlue::tick() {{").ok();
+    writeln!(o, "void HarcSuiteGlue::tick() {{ harc_rt::cancellation_point();").ok();
     writeln!(o, "{INDENT}if (clocks_.empty()) {{").ok();
     writeln!(o, "{INDENT}{INDENT}// Single-clock / combinational path.").ok();
     writeln!(o, "{INDENT}{INDENT}_harc_eval_negedge(ctx.dut);").ok();
@@ -1314,7 +1329,7 @@ fn emit_glue_definitions(e: &mut Emitter, prep: &SuitePrep) -> Result<(), EmitEr
     writeln!(o, "{INDENT}{INDENT}cycle_count++;").ok();
     writeln!(
         o,
-        "{INDENT}{INDENT}for (auto& _svc : _post_eval_services) _svc();"
+        "{INDENT}{INDENT}for (auto& _svc : _post_eval_services) {{ _svc(); harc_rt::cancellation_point(); }}"
     )
     .ok();
     writeln!(
@@ -1323,7 +1338,7 @@ fn emit_glue_definitions(e: &mut Emitter, prep: &SuitePrep) -> Result<(), EmitEr
     )
     .ok();
     writeln!(o, "{INDENT}{INDENT}if (!_post_eval_services.empty()) _harc_trace_dump_next(\"clk\", (uint64_t)cycle_count);").ok();
-    writeln!(o, "{INDENT}{INDENT}for (auto& _c : _checkers) _c();").ok();
+    writeln!(o, "{INDENT}{INDENT}for (auto& _c : _checkers) {{ _c(); harc_rt::cancellation_point(); }}").ok();
     writeln!(o, "{INDENT}}} else {{").ok();
     writeln!(
         o,
@@ -1336,7 +1351,7 @@ fn emit_glue_definitions(e: &mut Emitter, prep: &SuitePrep) -> Result<(), EmitEr
     )
     .ok();
     writeln!(o, "{INDENT}{INDENT}eval_clocks_until(target);").ok();
-    writeln!(o, "{INDENT}{INDENT}for (auto& _c : _checkers) _c();").ok();
+    writeln!(o, "{INDENT}{INDENT}for (auto& _c : _checkers) {{ _c(); harc_rt::cancellation_point(); }}").ok();
     writeln!(o, "{INDENT}}}").ok();
     writeln!(o, "}}").ok();
     writeln!(o, "").ok();
@@ -1434,6 +1449,18 @@ pub fn emit_split_tests_with_file_prefix(
     file_prefix: &str,
     group_size: usize,
 ) -> Result<SplitCppOutput, EmitError> {
+    let mut prepared = file.clone();
+    if let Err(error) = crate::component_namespace::normalize(std::slice::from_mut(&mut prepared)) {
+        return Err(EmitError(error.render(std::slice::from_ref(file))));
+    }
+    if let Err(error) = crate::component_privacy::validate(std::slice::from_ref(&prepared)) {
+        return Err(EmitError(error.render(std::slice::from_ref(&prepared))));
+    }
+    crate::component_namespace::fold_associated(&mut prepared);
+    if let Err(error) = crate::component_namespace::specialize_component_aspects(&mut prepared, true) {
+        return Err(EmitError(error.render(std::slice::from_ref(&prepared))));
+    }
+    let file = &prepared;
     let group_size = group_size.max(1);
     let lowered = desugar_impl_for_test_in_file(file);
     let test_names: Vec<String> = lowered
@@ -1697,17 +1724,17 @@ fn stable_component_randomize_site_id(
 
 fn component_randomize_site_owners(
     file: &SourceFile,
-) -> std::collections::HashMap<SourceSite, String> {
-    crate::solver::problem_table::build_component_scope_problem_table(file)
+) -> std::collections::HashMap<SourceSite, (String, u64)> {
+    // Lists and other compatibility-rendered shapes may fail typed lowering.
+    // Their semantic IDs still exist and must not fall back to source spans.
+    crate::solver::problem_table::build_typed_solver_problem_table(file)
         .entries
         .into_iter()
+        .chain(crate::solver::problem_table::build_component_scope_problem_table(file).entries)
         .filter_map(|entry| match entry.source {
             crate::solver::problem_table::TypedSolverProblemSource::RandomizeSite {
-                context,
-                source_id,
-                span,
-                ..
-            } => Some((SourceSite::new(source_id, span), context)),
+                context, source_id, span, ..
+            } => Some((SourceSite::new(source_id, span), (context, entry.problem_id.0))),
             _ => None,
         })
         .collect()
@@ -1829,6 +1856,31 @@ fn prepare_suite<'a>(
     opts: &EmitOpts,
     suite_probe_catalog: Option<&crate::codegen::sv_stub::DutProbeCatalog>,
 ) -> Result<SuitePrep<'a>, EmitError> {
+    if opts.sv_integer_semantics {
+        return Err(EmitError("SV integer semantics requires the TB-IR backend".into()));
+    }
+    fn has_ref(items: &[ComponentItem]) -> bool {
+        items.iter().any(|item| match item {
+            ComponentItem::Field(field) => field.is_ref,
+            _ => false,
+        })
+    }
+    fn item_has_ref(item: &Item) -> bool {
+        match item {
+            Item::Agent(c) | Item::Env(c) | Item::Scoreboard(c) | Item::Sequencer(c) => {
+                has_ref(&c.items)
+            }
+            Item::Transactor(c) => {
+                has_ref(&c.items) || c.when_active.as_deref().is_some_and(has_ref)
+            }
+            Item::Package(package) => package.items.iter().any(item_has_ref),
+            Item::Extend(extension) => matches!(&extension.body, ExtendBody::Component(items) if has_ref(items)),
+            _ => false,
+        }
+    }
+    if file.items.iter().any(item_has_ref) {
+        return Err(EmitError("component refs require --codegen tbir".into()));
+    }
     // Desugar `impl <name> for <TbType>` tests into the classic
     // `test <name>` form before any other emission work runs. The
     // testbench-bound form (docs/test-ergonomics.md §3.3) folds a
@@ -2089,12 +2141,7 @@ fn prepare_suite<'a>(
         std::collections::HashMap::new();
     let const_widths: std::collections::HashMap<String, u32> = consts
         .iter()
-        .filter_map(|(name, constant)| {
-            constant
-                .width
-                .or_else(|| literal_operand_bit_width(&constant.literal))
-                .map(|width| (name.clone(), width))
-        })
+        .map(|(name, constant)| (name.clone(), constant.operand_width()))
         .collect();
     for it in &file.items {
         match it {
@@ -2332,7 +2379,7 @@ struct EmitterSeed {
     addrmaps: std::collections::HashMap<String, AddrmapDecl>,
     runtime_randomize_problem_ids: std::collections::HashMap<SourceSite, u64>,
     source_identities: std::collections::HashMap<SourceId, StableSourceIdentity>,
-    randomize_site_owners: std::collections::HashMap<SourceSite, String>,
+    randomize_site_owners: std::collections::HashMap<SourceSite, (String, u64)>,
 }
 
 fn empty_emitter_seed() -> EmitterSeed {
@@ -2376,6 +2423,7 @@ pub(crate) struct HookRegistryDesc {
     pub comp_ty: String,
     pub method: String,
     pub watchdog: bool,
+    readonly: bool,
     pub pre: bool,
 }
 impl HookRegistryDesc {
@@ -2411,6 +2459,7 @@ fn collect_hook_registries(file: &SourceFile, component_order: &[usize]) -> Vec<
                                 comp_ty: c.name.name.clone(),
                                 method: h.name.name.clone(),
                                 watchdog: false,
+                                readonly: h.is_readonly,
                                 pre,
                             });
                         }
@@ -2424,6 +2473,7 @@ fn collect_hook_registries(file: &SourceFile, component_order: &[usize]) -> Vec<
                                 comp_ty: c.name.name.clone(),
                                 method: String::new(),
                                 watchdog: true,
+                                readonly: false,
                                 pre,
                             });
                         }
@@ -2439,6 +2489,7 @@ fn collect_hook_registries(file: &SourceFile, component_order: &[usize]) -> Vec<
                                 comp_ty: synth.name.name.clone(),
                                 method: h.name.name.clone(),
                                 watchdog: false,
+                                readonly: h.is_readonly,
                                 pre,
                             });
                         }
@@ -2452,6 +2503,7 @@ fn collect_hook_registries(file: &SourceFile, component_order: &[usize]) -> Vec<
                                 comp_ty: synth.name.name.clone(),
                                 method: String::new(),
                                 watchdog: true,
+                                readonly: false,
                                 pre,
                             });
                         }
@@ -2469,6 +2521,7 @@ fn emitter_from_seed(seed: EmitterSeed) -> Emitter {
         out: String::new(),
         errors: Vec::new(),
         declared_value_names: Default::default(),
+        internal_reserved_names: Default::default(),
         pointer_vars: std::collections::HashSet::new(),
         let_types: std::collections::HashMap::new(),
         let_widths: std::collections::HashMap::new(),
@@ -2539,6 +2592,9 @@ fn emitter_from_seed(seed: EmitterSeed) -> Emitter {
 }
 
 pub fn emit_with_opts(file: &SourceFile, opts: EmitOpts) -> Result<String, EmitError> {
+    if opts.sv_integer_semantics {
+        return Err(EmitError("SV integer semantics requires the TB-IR backend".into()));
+    }
     emit_with_opts_and_probe_catalog(file, opts, None)
 }
 
@@ -2547,6 +2603,18 @@ fn emit_with_opts_and_probe_catalog(
     opts: EmitOpts,
     suite_probe_catalog: Option<&crate::codegen::sv_stub::DutProbeCatalog>,
 ) -> Result<String, EmitError> {
+    let mut prepared = file.clone();
+    if let Err(error) = crate::component_namespace::normalize(std::slice::from_mut(&mut prepared)) {
+        return Err(EmitError(error.render(std::slice::from_ref(file))));
+    }
+    if let Err(error) = crate::component_privacy::validate(std::slice::from_ref(&prepared)) {
+        return Err(EmitError(error.render(std::slice::from_ref(&prepared))));
+    }
+    crate::component_namespace::fold_associated(&mut prepared);
+    if let Err(error) = crate::component_namespace::specialize_component_aspects(&mut prepared, true) {
+        return Err(EmitError(error.render(std::slice::from_ref(&prepared))));
+    }
+    let file = &prepared;
     // Desugar `impl <name> for <TbType>` tests into the classic
     // `test <name>` form before any other emission work runs. The
     // testbench-bound form (docs/test-ergonomics.md §3.3) folds a
@@ -2694,125 +2762,210 @@ fn type_simple_name(t: Option<&TypeExpr>) -> Option<&str> {
 /// `topo_sort_component_indices` to discover cross-component
 /// hookable calls that don't go through a field-typed receiver — see
 /// arch-com#447 §8.
-fn collect_called_method_names(block: &Block, out: &mut std::collections::HashSet<String>) {
-    fn visit_expr(e: &Expr, out: &mut std::collections::HashSet<String>) {
-        if let ExprKind::Call { callee, args } = &*e.kind {
-            if let ExprKind::Field { name, .. } = &*callee.kind {
-                out.insert(name.name.clone());
+pub(crate) fn collect_called_method_names(
+    block: &Block,
+    out: &mut std::collections::HashSet<String>,
+    include_bare: bool,
+) {
+    fn visit_count(count: &HashCount, out: &mut std::collections::HashSet<String>, include_bare: bool) {
+        match count {
+            HashCount::Const(expr) => visit_expr(expr, out, include_bare),
+            HashCount::Range { lo, hi } => {
+                visit_expr(lo, out, include_bare);
+                visit_expr(hi, out, include_bare);
             }
-            visit_expr(callee, out);
+        }
+    }
+
+    fn visit_expr(e: &Expr, out: &mut std::collections::HashSet<String>, include_bare: bool) {
+        if let ExprKind::Call { callee, args } = &*e.kind {
+            if let ExprKind::Field { name, target } = &*callee.kind {
+                if !include_bare
+                    || matches!(&*target.kind, ExprKind::Ident(id) if id.name == "self")
+                {
+                    out.insert(name.name.clone());
+                }
+            }
+            if include_bare {
+                if let ExprKind::Ident(name) = &*callee.kind {
+                    out.insert(name.name.clone());
+                }
+            }
+            visit_expr(callee, out, include_bare);
             for a in args {
                 let arg_expr = match a {
                     CallArg::Expr(ex) => ex,
                     CallArg::Named { value, .. } => value,
                 };
-                visit_expr(arg_expr, out);
+                visit_expr(arg_expr, out, include_bare);
             }
             return;
         }
         match &*e.kind {
+            ExprKind::String(value) if include_bare => {
+                for capture in crate::codegen::source_transform::process_interp(value).1 {
+                    if let Ok(expr) = crate::parser::parse_expr_fragment_complete(&capture.expr) {
+                        visit_expr(&expr, out, include_bare);
+                    }
+                }
+            }
             ExprKind::Field { target, .. }
             | ExprKind::Cast { expr: target, .. }
             | ExprKind::Unary { expr: target, .. }
-            | ExprKind::HashHash { expr: target, .. }
-            | ExprKind::SeqRepeat { expr: target, .. }
+            | ExprKind::Ref(target)
+            | ExprKind::Paren(target)
+            | ExprKind::NamedArg { value: target, .. }
             | ExprKind::ForkCall { call: target } => {
-                visit_expr(target, out);
+                visit_expr(target, out, include_bare);
             }
-            ExprKind::Index { target, index } => {
-                visit_expr(target, out);
-                visit_expr(index, out);
+            ExprKind::HashHash { count, expr } | ExprKind::SeqRepeat { count, expr } => {
+                visit_count(count, out, include_bare);
+                visit_expr(expr, out, include_bare);
+            }
+            ExprKind::CoverArrow { lhs, rhs, count } => {
+                visit_expr(lhs, out, include_bare);
+                visit_expr(rhs, out, include_bare);
+                if let Some(count) = count {
+                    visit_count(count, out, include_bare);
+                }
+            }
+            ExprKind::Index { target, index }
+            | ExprKind::Membership { expr: target, set: index } => {
+                visit_expr(target, out, include_bare);
+                visit_expr(index, out, include_bare);
             }
             ExprKind::BitSlice { target, hi, lo } => {
-                visit_expr(target, out);
-                visit_expr(hi, out);
-                visit_expr(lo, out);
+                visit_expr(target, out, include_bare);
+                visit_expr(hi, out, include_bare);
+                visit_expr(lo, out, include_bare);
             }
             ExprKind::Send { target, value } => {
-                visit_expr(target, out);
-                visit_expr(value, out);
+                visit_expr(target, out, include_bare);
+                visit_expr(value, out, include_bare);
             }
             ExprKind::Binary { lhs, rhs, .. } => {
-                visit_expr(lhs, out);
-                visit_expr(rhs, out);
+                visit_expr(lhs, out, include_bare);
+                visit_expr(rhs, out, include_bare);
             }
             ExprKind::Ternary {
                 cond,
                 then_branch,
                 else_branch,
             } => {
-                visit_expr(cond, out);
-                visit_expr(then_branch, out);
-                visit_expr(else_branch, out);
+                visit_expr(cond, out, include_bare);
+                visit_expr(then_branch, out, include_bare);
+                visit_expr(else_branch, out, include_bare);
             }
-            ExprKind::RangeLit { lo, hi } => {
+            ExprKind::RangeLit { lo, hi, .. } => {
                 if let Some(e) = lo {
-                    visit_expr(e, out);
+                    visit_expr(e, out, include_bare);
                 }
                 if let Some(e) = hi {
-                    visit_expr(e, out);
+                    visit_expr(e, out, include_bare);
                 }
             }
-            // Leaf / unsupported-for-our-purposes kinds — no nested
-            // `Expr` children that could host a call we'd care about,
-            // or non-call shapes (literals, idents, etc.).
-            _ => {}
+            ExprKind::SetLit(exprs)
+            | ExprKind::SystemCall { args: exprs, .. }
+            | ExprKind::SolveOrder { args: exprs } => {
+                for expr in exprs {
+                    visit_expr(expr, out, include_bare);
+                }
+            }
+            ExprKind::Randomize { target, with_body, .. }
+            | ExprKind::ForEachConstraint { iter: target, body: with_body, .. } => {
+                visit_expr(target, out, include_bare);
+                for expr in with_body {
+                    visit_expr(expr, out, include_bare);
+                }
+            }
+            ExprKind::SoftConstraint(c) => {
+                visit_expr(&c.expr, out, include_bare);
+                if let Some(weight) = &c.weight {
+                    visit_expr(weight, out, include_bare);
+                }
+            }
+            ExprKind::DistDirective { target, entries } => {
+                visit_expr(target, out, include_bare);
+                for entry in entries {
+                    visit_expr(&entry.value, out, include_bare);
+                    visit_expr(&entry.weight, out, include_bare);
+                }
+            }
+            ExprKind::DistLit(entries) => {
+                for entry in entries {
+                    visit_expr(&entry.value, out, include_bare);
+                    visit_expr(&entry.weight, out, include_bare);
+                }
+            }
+            ExprKind::StructLit { fields, .. } => {
+                for field in fields {
+                    visit_expr(&field.value, out, include_bare);
+                }
+            }
+            ExprKind::Call { .. } => unreachable!("handled above"),
+            ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::Time(_)
+            | ExprKind::String(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Ident(_)
+            | ExprKind::ImplicitSelf => {}
         }
     }
-    fn visit_block(b: &Block, out: &mut std::collections::HashSet<String>) {
+    fn visit_block(b: &Block, out: &mut std::collections::HashSet<String>, include_bare: bool) {
         for s in &b.stmts {
-            visit_stmt(s, out);
+            visit_stmt(s, out, include_bare);
         }
     }
-    fn visit_stmt(s: &Stmt, out: &mut std::collections::HashSet<String>) {
+    fn visit_stmt(s: &Stmt, out: &mut std::collections::HashSet<String>, include_bare: bool) {
         match &s.kind {
             StmtKind::Let(l) => {
                 if let Some(e) = &l.value {
-                    visit_expr(e, out);
+                    visit_expr(e, out, include_bare);
                 }
             }
             StmtKind::Assign { target, value } | StmtKind::Send { target, value } => {
-                visit_expr(target, out);
-                visit_expr(value, out);
+                visit_expr(target, out, include_bare);
+                visit_expr(value, out, include_bare);
             }
             StmtKind::For(f) => {
-                visit_expr(&f.iter, out);
-                visit_block(&f.body, out);
+                visit_expr(&f.iter, out, include_bare);
+                visit_block(&f.body, out, include_bare);
             }
             StmtKind::Repeat(r) => {
-                visit_expr(&r.count, out);
-                visit_block(&r.body, out);
+                visit_expr(&r.count, out, include_bare);
+                visit_block(&r.body, out, include_bare);
             }
-            StmtKind::Loop(b) => visit_block(b, out),
+            StmtKind::Loop(b) => visit_block(b, out, include_bare),
             StmtKind::While { cond, body, .. } => {
-                visit_expr(cond, out);
-                visit_block(body, out);
+                visit_expr(cond, out, include_bare);
+                visit_block(body, out, include_bare);
             }
             StmtKind::If(i) => {
-                visit_expr(&i.cond, out);
-                visit_block(&i.then_block, out);
+                visit_expr(&i.cond, out, include_bare);
+                visit_block(&i.then_block, out, include_bare);
                 for (c, b) in &i.elsifs {
-                    visit_expr(c, out);
-                    visit_block(b, out);
+                    visit_expr(c, out, include_bare);
+                    visit_block(b, out, include_bare);
                 }
                 if let Some(b) = &i.else_block {
-                    visit_block(b, out);
+                    visit_block(b, out, include_bare);
                 }
             }
             StmtKind::Fork(f) => {
                 for b in &f.branches {
-                    visit_block(b, out);
+                    visit_block(b, out, include_bare);
                 }
             }
             StmtKind::Parallel(bs) | StmtKind::Schedule(bs) => {
                 for b in bs {
-                    visit_block(b, out);
+                    visit_block(b, out, include_bare);
                 }
             }
             StmtKind::Select(arms) => {
                 for arm in arms {
-                    visit_expr(&arm.event, out);
-                    visit_block(&arm.action, out);
+                    visit_expr(&arm.event, out, include_bare);
+                    visit_block(&arm.action, out, include_bare);
                 }
             }
             StmtKind::Emit { args, .. }
@@ -2823,45 +2976,62 @@ fn collect_called_method_names(block: &Block, out: &mut std::collections::HashSe
                         CallArg::Expr(ex) => ex,
                         CallArg::Named { value, .. } => value,
                     };
-                    visit_expr(e, out);
+                    visit_expr(e, out, include_bare);
                 }
             }
-            StmtKind::Yield(e) | StmtKind::Release(e) => visit_expr(e, out),
+            StmtKind::Yield(e)
+            | StmtKind::Release(e)
+            | StmtKind::Fail { msg: e, .. }
+            | StmtKind::Wait { duration: e, .. } => visit_expr(e, out, include_bare),
             StmtKind::Return(opt) => {
                 if let Some(e) = opt {
-                    visit_expr(e, out);
+                    visit_expr(e, out, include_bare);
                 }
             }
             StmtKind::Randomize {
                 target, with_body, ..
             } => {
-                visit_expr(target, out);
+                visit_expr(target, out, include_bare);
                 for e in with_body {
-                    visit_expr(e, out);
+                    visit_expr(e, out, include_bare);
                 }
             }
-            StmtKind::Expr(e) => visit_expr(e, out),
+            StmtKind::Expr(e) => visit_expr(e, out, include_bare),
             StmtKind::After { duration, body, .. } => {
-                visit_expr(duration, out);
-                visit_block(body, out);
+                visit_expr(duration, out, include_bare);
+                visit_block(body, out, include_bare);
             }
             StmtKind::Assert(v) | StmtKind::Assume(v) | StmtKind::Cover(v) => {
-                if let Some(e) = &v.expr {
-                    visit_expr(e, out);
+                for e in [&v.expr, &v.else_fail].into_iter().flatten() {
+                    visit_expr(e, out, include_bare);
+                }
+            }
+            StmtKind::WaitUntil { conditions, timeout, .. } => {
+                for condition in conditions {
+                    visit_expr(condition, out, include_bare);
+                }
+                if let Some(timeout) = timeout {
+                    visit_expr(&timeout.cycles, out, include_bare);
+                    if let Some(msg) = &timeout.message {
+                        visit_expr(msg, out, include_bare);
+                    }
                 }
             }
             StmtKind::On(h) => {
-                visit_block(&h.body, out);
+                // The registration's call-like event/payload binds names; a
+                // non-call trigger can actually evaluate a method expression.
+                if !matches!(&*h.event.kind, ExprKind::Call { .. }) {
+                    visit_expr(&h.event, out, include_bare);
+                }
+                visit_block(&h.body, out, include_bare);
             }
-            // `JoinAll`, `Break`, `Continue`, `Apply` have no Expr/Block
-            // children we need to visit for call discovery; ditto for
-            // any future variant — when a new variant lands the topo
-            // sort safely under-covers it (existing field-type edges
-            // still apply).
-            _ => {}
+            StmtKind::Break { .. }
+            | StmtKind::Continue { .. }
+            | StmtKind::JoinAll { .. }
+            | StmtKind::Apply(_) => {}
         }
     }
-    visit_block(block, out);
+    visit_block(block, out, include_bare);
 }
 
 /// Topologically sort the indices of `file.items` that hold a
@@ -2999,19 +3169,19 @@ pub fn topo_sort_component_indices(file: &SourceFile) -> Vec<usize> {
                     record(&f.ty, &mut entry);
                 }
                 ComponentItem::Hookable(h) => {
-                    collect_called_method_names(&h.body, &mut called_methods);
+                    collect_called_method_names(&h.body, &mut called_methods, false);
                 }
                 ComponentItem::OnHandler(h) => {
-                    collect_called_method_names(&h.body, &mut called_methods);
+                    collect_called_method_names(&h.body, &mut called_methods, false);
                 }
                 ComponentItem::TargetTlmThread(t) => {
-                    collect_called_method_names(&t.body, &mut called_methods);
+                    collect_called_method_names(&t.body, &mut called_methods, false);
                 }
                 ComponentItem::Lifecycle(_phase, body) => {
-                    collect_called_method_names(body, &mut called_methods);
+                    collect_called_method_names(body, &mut called_methods, false);
                 }
                 ComponentItem::Watchdog(w) => {
-                    collect_called_method_names(&w.body, &mut called_methods);
+                    collect_called_method_names(&w.body, &mut called_methods, false);
                 }
                 ComponentItem::Connect(_) | ComponentItem::Apply(_) => {}
             }
@@ -3854,14 +4024,6 @@ fn signed_domain_bound_exprs(width: u32) -> (String, String) {
     }
 }
 
-fn solver_bv_value_call(value: &str, signed: bool, value_width: u32, solver_width: u32) -> String {
-    if signed {
-        format!("harc_z3_bv_signed_value(_ctx, {value}, {value_width}, {solver_width})")
-    } else {
-        format!("harc_z3_bv_value(_ctx, {value}, {solver_width})")
-    }
-}
-
 fn natural_auto_coverage_endpoints(f: &TxnFieldInfo) -> Vec<AutoCoverageValue> {
     if f.width == 0 {
         return Vec::new();
@@ -4413,6 +4575,7 @@ fn collect_randomize_target_field_refs(
     out: &mut std::collections::HashSet<String>,
 ) {
     match &*e.kind {
+        ExprKind::Ref(inner) => collect_randomize_target_field_refs(inner, field_info, target_root, out),
         ExprKind::Ident(id) => {
             if field_info.contains_key(&id.name) {
                 out.insert(id.name.clone());
@@ -4482,7 +4645,7 @@ fn collect_randomize_target_field_refs(
             collect_randomize_target_field_refs(then_branch, field_info, target_root, out);
             collect_randomize_target_field_refs(else_branch, field_info, target_root, out);
         }
-        ExprKind::RangeLit { lo, hi } => {
+        ExprKind::RangeLit { lo, hi, .. } => {
             if let Some(lo) = lo {
                 collect_randomize_target_field_refs(lo, field_info, target_root, out);
             }
@@ -4658,7 +4821,7 @@ struct Emitter {
     /// behavior still uses the existing PRNG / inline Z3 solve paths.
     runtime_randomize_problem_ids: std::collections::HashMap<SourceSite, u64>,
     source_identities: std::collections::HashMap<SourceId, StableSourceIdentity>,
-    randomize_site_owners: std::collections::HashMap<SourceSite, String>,
+    randomize_site_owners: std::collections::HashMap<SourceSite, (String, u64)>,
     current_source_id: SourceId,
     randomize_target_sentinel: Option<&'static str>,
     randomize_context_sentinel: Option<&'static str>,
@@ -4780,6 +4943,10 @@ struct Emitter {
     /// produced before), while a missing entry costs a REJECTED working
     /// program. Those are not symmetric, so the set errs toward silence.
     declared_value_names: std::collections::HashSet<String>,
+    /// File-scope names unavailable to compiler-generated locals. Separate
+    /// from `declared_value_names`, which only suppresses unsafe-enum
+    /// diagnostics for local/parameter shadowing.
+    internal_reserved_names: std::collections::HashSet<String>,
     /// Folded file-scope scalar constants. Randomize constraints may reference
     /// these by source name; emission lowers them to typed Z3 values.
     consts: std::collections::HashMap<String, crate::constraints::IntegerConstSchema>,
@@ -5465,6 +5632,8 @@ struct LetWidth {
     signed: bool,
 }
 
+pub(crate) use crate::numeric_semantics::ConstraintOperandSignedness;
+
 fn scalar_let_width(ty: &TypeExpr) -> Option<LetWidth> {
     let TypeExpr::Builtin { name, args, .. } = ty else {
         return None;
@@ -5528,6 +5697,7 @@ fn constraint_op_spelling(op: BinaryOp) -> &'static str {
         BitXor => "^",
         Shl => "<<",
         Shr => ">>",
+        Ashr => ">>>",
         Eq => "==",
         Ne => "!=",
         Lt => "<",
@@ -5567,6 +5737,7 @@ fn c_binary_op(op: BinaryOp) -> &'static str {
         BitXor => "^",
         Shl => "<<",
         Shr => ">>",
+        Ashr => ">>>",
         // Temporal / membership operators have no direct C++ equivalent — they
         // shouldn't appear in v0 cpp_tb input. Emit a placeholder rather than
         // fail hard so the whole emit doesn't abort on one stray operator.
@@ -5975,14 +6146,13 @@ fn field_bit_width(t: &TypeExpr) -> u32 {
 }
 
 /// Right-aligned bit mask for a `width`-bit field, suitable for emit
-/// as `0x{mask:x}u`. Clamped at 32 bits because Phase 1b fields cap at
-/// register width 32 (mirror is `uint32_t`); wider fields are a
-/// downstream extension along with the wider mirror types.
+/// as `0x{mask:x}u`. Regblock validation accepts fields up to 64 bits,
+/// and mirrors wider than 32 bits use `uint64_t`.
 fn field_mask_literal(width: u32) -> u64 {
-    if width >= 32 {
-        0xFFFFFFFFu64
-    } else {
-        (1u64 << width) - 1
+    match width {
+        0 => 0,
+        1..=63 => (1u64 << width) - 1,
+        _ => u64::MAX,
     }
 }
 
@@ -6088,7 +6258,44 @@ fn c_value_literal(s: &str) -> String {
         out.push_str("})");
         return out;
     }
+    c_value_literal_with_rank(s)
+}
+
+/// Render radix literals with a carrier whose C++ rank matches HARC's
+/// 64-bit integer domain. In particular, an unadorned `0x80000000` is an
+/// unsigned 32-bit C++ literal; applying unary `-` to it wraps before the
+/// result reaches a signed HARC local.
+fn c_value_literal_with_rank(s: &str) -> String {
+    let normalized = normalized_int_literal(s);
+    let Some((radix, digits)) = radix_digits(&normalized) else {
+        return c_int_literal(s);
+    };
+    let Some(value) = u128::from_str_radix(digits, radix).ok() else {
+        return c_int_literal(s);
+    };
+    if value == 0 {
+        return normalized;
+    }
+    if value <= u64::MAX as u128 {
+        let carrier = if value <= i64::MAX as u128 {
+            "int64_t"
+        } else {
+            "uint64_t"
+        };
+        return format!("(({carrier})({normalized}))");
+    }
+    // Values above 64 bits retain the established c_int_literal route.
+    // C09 covers only the host-rank boundary in the 32-bit-to-64-bit tier.
     c_int_literal(s)
+}
+
+fn radix_digits(normalized: &str) -> Option<(u32, &str)> {
+    normalized
+        .strip_prefix("0x")
+        .map(|digits| (16, digits))
+        .or_else(|| normalized.strip_prefix("0X").map(|digits| (16, digits)))
+        .or_else(|| normalized.strip_prefix("0b").map(|digits| (2, digits)))
+        .or_else(|| normalized.strip_prefix("0B").map(|digits| (2, digits)))
 }
 
 /// If the integer literal `s` is hex with > 32 hex digits (i.e. >
@@ -6337,7 +6544,8 @@ fn substitute_idents(expr: &Expr, subst: &std::collections::HashMap<String, Expr
         ExprKind::SetLit(items) => {
             ExprKind::SetLit(items.iter().map(|x| substitute_idents(x, subst)).collect())
         }
-        ExprKind::RangeLit { lo, hi } => ExprKind::RangeLit {
+        ExprKind::RangeLit { lo, hi, end } => ExprKind::RangeLit {
+            end: *end,
             lo: lo.as_ref().map(|x| substitute_idents(x, subst)),
             hi: hi.as_ref().map(|x| substitute_idents(x, subst)),
         },

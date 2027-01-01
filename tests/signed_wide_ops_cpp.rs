@@ -41,6 +41,12 @@ impl I for T
         assert m < n else fail("u128 lt")
         let md : sint<100> = m / n
         assert md == md else fail("u128 div")
+        let q65 : sint<65> = -8 / 3
+        let zero100 : sint<100> = 0
+        assert q65 + zero100 == -2 else fail("mixed signed add")
+        let q129 : sint<129> = -8 / 3
+        let zero160 : sint<160> = 0
+        assert q129 + zero160 == -2 else fail("mixed HarcWide signed add")
         wait 1 cycle
     end run
 end impl I
@@ -56,12 +62,12 @@ fn signed_wide_operators_route_to_twos_complement_helpers() {
         "signed wide `<`/`<=`/`>`/`>=` must route to harc_wide_slt:\n{cpp}"
     );
     assert!(
-        cpp.contains("harc_wide_sdiv("),
-        "signed wide `/` must route to harc_wide_sdiv:\n{cpp}"
+        cpp.contains("harc_wide_sdiv_checked("),
+        "signed wide `/` must route to harc_wide_sdiv_checked (the zero/MIN-guarded harc_wide_sdiv):\n{cpp}"
     );
     assert!(
-        cpp.contains("harc_wide_smod("),
-        "signed wide `%` must route to harc_wide_smod:\n{cpp}"
+        cpp.contains("harc_wide_smod_checked("),
+        "signed wide `%` must route to harc_wide_smod_checked (the zero/MIN-guarded harc_wide_smod):\n{cpp}"
     );
 
     // 65..=128 tier → the `_u128` twins.
@@ -70,8 +76,8 @@ fn signed_wide_operators_route_to_twos_complement_helpers() {
         "signed 65..128-bit `<` must route to harc_slt_u128:\n{cpp}"
     );
     assert!(
-        cpp.contains("harc_sdiv_u128("),
-        "signed 65..128-bit `/` must route to harc_sdiv_u128:\n{cpp}"
+        cpp.contains("harc_sdiv_u128_checked("),
+        "signed 65..128-bit `/` must route to harc_sdiv_u128_checked (the zero/MIN-guarded harc_sdiv_u128):\n{cpp}"
     );
 
     // A SIGNED wide `==` is width-masked, not the raw carrier operator
@@ -79,5 +85,16 @@ fn signed_wide_operators_route_to_twos_complement_helpers() {
     assert!(
         cpp.contains("harc_wide_mask_bits") || cpp.contains("harc_mask_u128"),
         "signed wide `==` must be width-aware:\n{cpp}"
+    );
+    assert!(
+        cpp.contains("harc_sext_u128"),
+        "mixed signed scalar arithmetic must sign-extend to its common width:\n{cpp}"
+    );
+    // `q129 + zero160`: both operands are sign-extended to the 161-bit
+    // ARCH result width (max + 1) before the HarcWide<6> operator.
+    assert!(
+        cpp.contains("harc_wide_sext<6>(q129, 129, 161)")
+            && cpp.contains("harc_wide_sext<6>(zero160, 160, 161)"),
+        "mixed signed HarcWide arithmetic must sign-extend to its common width:\n{cpp}"
     );
 }

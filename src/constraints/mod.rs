@@ -6,6 +6,7 @@
 //! Follow-on solver work should lower from these schemas instead of emitting
 //! Z3 directly from raw syntax.
 
+pub mod sv;
 pub mod typed;
 pub mod typed_lower;
 pub mod typed_verify;
@@ -29,11 +30,36 @@ pub struct ConstraintElaboration {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IntegerConstSchema {
+    /// Low 64 bits of the value's two's-complement representation.
     pub value: u64,
+    /// Exact decimal literal, including the sign when negative.
     pub literal: String,
+    pub(crate) exact: crate::exact_int::ExactInt,
     pub width: Option<u32>,
     pub signedness: Signedness,
     pub is_bool: bool,
+}
+
+impl IntegerConstSchema {
+    pub(crate) fn operand_width(&self) -> u32 {
+        self.width.unwrap_or_else(|| self.exact.literal_width())
+    }
+
+    /// Significant bits and whether the solver must reserve a zero sign bit.
+    /// A positive untyped constant adapts to a signed operand.
+    pub(crate) fn solver_value_shape(&self) -> (u32, bool) {
+        let needs_sign_bit = !self.exact.is_negative()
+            && (self.width.is_none() || self.signedness == Signedness::Signed);
+        (self.exact.literal_width(), needs_sign_bit)
+    }
+
+    pub(crate) fn numeric_bool_value(&self) -> Option<bool> {
+        match (self.is_bool, self.literal.as_str()) {
+            (false, "0") => Some(false),
+            (false, "1") => Some(true),
+            _ => None,
+        }
+    }
 }
 
 impl ConstraintElaboration {
@@ -301,6 +327,17 @@ pub fn elaborate_constraints(file: &SourceFile) -> ConstraintElaboration {
     let mut relations = Vec::new();
     let mut errors = Vec::new();
 
+    validate_record_cycles(&record_fields, &enum_domains, &mut errors);
+    if !errors.is_empty() {
+        return ConstraintElaboration {
+            structs,
+            transactions,
+            relations,
+            consts,
+            errors,
+        };
+    }
+
     for item in &file.items {
         match item {
             Item::Struct(s) => {
@@ -403,7 +440,10 @@ fn collect_integer_consts(file: &SourceFile) -> BTreeMap<String, IntegerConstSch
     for item in &file.items {
         match item {
             Item::Const(c) => {
-                let Ok(value) = crate::ir::lower::fold_const(&c.value, &values, &c.name.name)
+                // Constants fold at their ARCH width. Keep the exact value
+                // for constraint typing and solver literal emission.
+                let initializer = crate::ir::lower::sized_literals_as_values(&c.value);
+                let Ok(value) = crate::ir::lower::fold_const_exact(&initializer, &values, &c.name.name)
                     .and_then(|value| {
                         crate::ir::lower::check_const_decl_type(c.ty.as_ref(), value)
                             .map_err(crate::ir::lower::ConstFoldErr::Invalid)
@@ -448,18 +488,12 @@ fn collect_integer_consts(file: &SourceFile) -> BTreeMap<String, IntegerConstSch
                     ),
                     _ => (None, Signedness::Unknown, false),
                 };
-                let literal = if is_bool {
-                    if value.bits == 0 { "0" } else { "1" }.to_string()
-                } else if value.signed {
-                    (value.bits as i64).to_string()
-                } else {
-                    value.bits.to_string()
-                };
                 consts.insert(
                     c.name.name.clone(),
                     IntegerConstSchema {
                         value: value.bits,
-                        literal,
+                        literal: value.exact.to_string(),
+                        exact: value.exact.clone(),
                         width,
                         signedness,
                         is_bool,
@@ -501,6 +535,67 @@ fn collect_record_fields(file: &SourceFile) -> BTreeMap<String, Vec<Field>> {
         .into_iter()
         .map(|(name, body)| (name, direct_fields(&body)))
         .collect()
+}
+
+fn validate_record_cycles(
+    record_fields: &BTreeMap<String, Vec<Field>>,
+    enum_domains: &BTreeMap<String, EnumDomainSchema>,
+    errors: &mut Vec<ElaborationError>,
+) {
+    let mut ancestry = Vec::new();
+    let mut reported = std::collections::BTreeSet::new();
+    for record_name in record_fields.keys() {
+        validate_record_cycles_from(
+            record_name,
+            record_fields,
+            enum_domains,
+            &mut ancestry,
+            &mut reported,
+            errors,
+        );
+    }
+}
+
+fn validate_record_cycles_from(
+    record_name: &str,
+    record_fields: &BTreeMap<String, Vec<Field>>,
+    enum_domains: &BTreeMap<String, EnumDomainSchema>,
+    ancestry: &mut Vec<String>,
+    reported: &mut std::collections::BTreeSet<(u32, u32)>,
+    errors: &mut Vec<ElaborationError>,
+) {
+    ancestry.push(record_name.to_string());
+    if let Some(fields) = record_fields.get(record_name) {
+        for field in fields {
+            let Some(child_name) = record_type_name(&field.ty) else {
+                continue;
+            };
+            if enum_domains.contains_key(child_name) || !record_fields.contains_key(child_name) {
+                continue;
+            }
+            if ancestry.iter().any(|ancestor| ancestor == child_name) {
+                if reported.insert((field.span.start, field.span.end)) {
+                    errors.push(ElaborationError {
+                        span: field.span,
+                        message: format!(
+                            "recursive record type `{child_name}` through field `{}`",
+                            field.name.name
+                        ),
+                    });
+                }
+                continue;
+            }
+            validate_record_cycles_from(
+                child_name,
+                record_fields,
+                enum_domains,
+                ancestry,
+                reported,
+                errors,
+            );
+        }
+    }
+    ancestry.pop();
 }
 
 fn collect_enum_variants(
@@ -855,7 +950,8 @@ fn prefix_record_keep_expr(
                 .map(|e| prefix_record_keep_expr(e, prefix, field_names))
                 .collect(),
         ),
-        ExprKind::RangeLit { lo, hi } => ExprKind::RangeLit {
+        ExprKind::RangeLit { lo, hi, end } => ExprKind::RangeLit {
+            end: *end,
             lo: lo
                 .as_ref()
                 .map(|e| prefix_record_keep_expr(e, prefix, field_names)),
@@ -1363,7 +1459,7 @@ fn lower_constraint_expr_inner(expr: &Expr) -> Result<ConstraintExpr, String> {
             expr: Box::new(lower_constraint_expr_inner(expr)?),
             set: Box::new(lower_constraint_expr_inner(set)?),
         }),
-        ExprKind::RangeLit { lo, hi } => Ok(ConstraintExpr::Range {
+        ExprKind::RangeLit { lo, hi, .. } => Ok(ConstraintExpr::Range {
             lo: lo
                 .as_ref()
                 .map(|e| lower_constraint_expr_inner(e).map(Box::new))

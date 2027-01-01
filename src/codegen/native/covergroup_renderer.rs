@@ -3,13 +3,20 @@
 use super::*;
 
 impl Emitter {
+    fn emit_explicit_bin_compare(&mut self, sample: &str, bound: &Expr, op: &str) {
+        let name = self.fresh_internal_name("cov_bound");
+        write!(self.out, "([&]() {{ auto {name} = (").ok();
+        self.emit_expr(bound);
+        write!(self.out, "); static_assert(sizeof({name}) <= sizeof(uint64_t), \"explicit coverage-bin bounds wider than 64 bits require --codegen tbir\"); return ((__int128)({sample}) {op} (__int128)({name})); }}())").ok();
+    }
+
     /// Emit the C++ boolean expression for "is `_v` in this bin?".
     ///   `{x}`        — `(_v == x)`
     ///   `{a, b, c}`  — `(_v == a || _v == b || _v == c)`
     ///   `[a..b]`     — `(_v >= a && _v <= b)`
     ///   `(inner)`    — recurse
     ///   anything else — falls back to `(_v == <expr>)` (e.g. a single Int).
-    fn emit_bin_membership(&mut self, spec: &Expr) {
+    fn emit_bin_membership(&mut self, spec: &Expr, sample: &str) {
         match &*spec.kind {
             ExprKind::SetLit(items) => {
                 write!(self.out, "(").ok();
@@ -21,12 +28,48 @@ impl Emitter {
                             write!(self.out, " || ").ok();
                         }
                         // Recurse — set-of-ranges (`{[1..3], 7}`) works.
-                        self.emit_bin_membership(it);
+                        self.emit_bin_membership(it, sample);
                     }
                 }
                 write!(self.out, ")").ok();
             }
-            ExprKind::RangeLit { lo, hi } => {
+            ExprKind::RangeLit {
+                lo,
+                hi,
+                end: Some(end),
+            } => {
+                for bound in lo.iter().chain(hi.iter()) {
+                    if self
+                        .infer_expr_width_best_effort(bound)
+                        .is_some_and(|w| w > 64)
+                    {
+                        self.errors.push("explicit coverage-bin bounds wider than 64 bits require --codegen tbir".into());
+                    }
+                }
+                write!(self.out, "(").ok();
+                if let Some(lo) = lo {
+                    self.emit_explicit_bin_compare(sample, lo, ">=");
+                    if hi.is_some() {
+                        write!(self.out, " && ").ok();
+                    }
+                }
+                if let Some(hi) = hi {
+                    self.emit_explicit_bin_compare(
+                        sample,
+                        hi,
+                        if *end == RangeEnd::Exclusive {
+                            "<"
+                        } else {
+                            "<="
+                        },
+                    );
+                }
+                if lo.is_none() && hi.is_none() {
+                    write!(self.out, "true").ok();
+                }
+                write!(self.out, ")").ok();
+            }
+            ExprKind::RangeLit { lo, hi, .. } => {
                 write!(self.out, "(").ok();
                 if let Some(l) = lo {
                     write!(self.out, "_v >= ").ok();
@@ -44,7 +87,7 @@ impl Emitter {
                 }
                 write!(self.out, ")").ok();
             }
-            ExprKind::Paren(inner) => self.emit_bin_membership(inner),
+            ExprKind::Paren(inner) => self.emit_bin_membership(inner, sample),
             // Default: equality test against the expression. Covers the
             // single-value form (`{1}` parses as a SetLit but `1` alone
             // would land here).
@@ -460,6 +503,16 @@ impl Emitter {
             arg_decls.join(", "),
         )
         .ok();
+        let saved_widths: Vec<_> = params
+            .iter()
+            .map(|param| {
+                let old = self.let_widths.remove(&param.name.name);
+                if let Some(width) = param.ty.as_ref().and_then(scalar_let_width) {
+                    self.let_widths.insert(param.name.name.clone(), width);
+                }
+                (param.name.name.clone(), old)
+            })
+            .collect();
         self.emit_covergroup_sample_body(
             g,
             instance,
@@ -468,6 +521,12 @@ impl Emitter {
             &declared_crosses,
             depth + 1,
         );
+        for (name, old) in saved_widths {
+            self.let_widths.remove(&name);
+            if let Some(width) = old {
+                self.let_widths.insert(name, width);
+            }
+        }
         self.pad(depth);
         writeln!(self.out, "}});").ok();
     }
@@ -498,13 +557,40 @@ impl Emitter {
                 self.pad(depth);
                 writeln!(self.out, "{{").ok();
                 self.pad(depth + 1);
-                write!(self.out, "uint64_t _v = (uint64_t)(").ok();
-                self.emit_expr(&p.target);
-                writeln!(self.out, ");").ok();
+                fn explicit(e: &Expr) -> bool {
+                    match &*e.kind {
+                        ExprKind::RangeLit { end: Some(_), .. } => true,
+                        ExprKind::SetLit(items) => items.iter().any(explicit),
+                        ExprKind::Paren(inner) => explicit(inner),
+                        _ => false,
+                    }
+                }
+                let sample = if p.bins.iter().any(|b| explicit(&b.spec)) {
+                    if self
+                        .infer_expr_width_best_effort(&p.target)
+                        .is_some_and(|w| w > 64)
+                    {
+                        self.errors.push("explicit coverage-bin targets wider than 64 bits require --codegen tbir".into());
+                    }
+                    let sample = self.fresh_internal_name("cov_sample");
+                    write!(self.out, "auto {sample} = (").ok();
+                    self.emit_expr(&p.target);
+                    writeln!(self.out, ");").ok();
+                    self.pad(depth + 1);
+                    writeln!(self.out, "static_assert(sizeof({sample}) <= sizeof(uint64_t), \"explicit coverage-bin targets wider than 64 bits require --codegen tbir\");").ok();
+                    self.pad(depth + 1);
+                    writeln!(self.out, "uint64_t _v = (uint64_t)({sample});").ok();
+                    sample
+                } else {
+                    write!(self.out, "uint64_t _v = (uint64_t)(").ok();
+                    self.emit_expr(&p.target);
+                    writeln!(self.out, ");").ok();
+                    "_v".into()
+                };
                 for (bin_idx, b) in p.bins.iter().enumerate() {
                     self.pad(depth + 1);
                     write!(self.out, "if (").ok();
-                    self.emit_bin_membership(&b.spec);
+                    self.emit_bin_membership(&b.spec, &sample);
                     if auto_crosses.is_empty() && declared_crosses.is_empty() {
                         writeln!(self.out, ") {instance}.{}.{}++;", p.name.name, b.name.name).ok();
                     } else {

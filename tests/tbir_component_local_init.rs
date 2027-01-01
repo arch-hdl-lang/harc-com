@@ -93,12 +93,8 @@ fn runtime_outdir(codegen: &str) -> PathBuf {
 }
 
 #[test]
-fn v1_and_tbir_default_construct_typed_component_locals() {
+fn tbir_default_constructs_typed_component_locals() {
     let merged = merged_source(SOURCE);
-    let v1 = cpp_tb::emit(&merged).expect("v1 supports default-constructed component locals");
-    assert_eq!(v1.matches("LocalModel model;").count(), 2, "{v1}");
-    assert!(v1.contains("ActiveModel active_model;"), "{v1}");
-
     let prog = lower::lower_program(&merged).expect("TB-IR lowers component locals");
     verify::verify_program(&prog).expect("component locals verify");
     let run = prog.function(prog.tests[0].run);
@@ -181,24 +177,23 @@ end agent Listener
 test LocalListenerTest
     let dut : Top
     run
-        let listener : Listener
-        emit listener.input(9)
-        assert listener.read() == 9 else fail("local handler did not run")
+        let _t : Listener
+        emit _t.input(9)
+        assert _t.read() == 9 else fail("local handler did not run")
     end run
 end test LocalListenerTest
 "#;
-    cpp_tb::emit(&merged_source(source)).expect("v1 installs local component handlers");
     let merged = merged_source(source);
     let program = lower::lower_program(&merged).expect("TB-IR lowers the local handler component");
     verify::verify_program(&program).expect("local handler component verifies");
     let cpp = tbir::emit(&program, &merged, &cpp_tb::EmitOpts::default())
         .expect("TB-IR emits the local handler registration");
     assert!(
-        cpp.contains("listener.input.push_back([&](auto _t)"),
+        cpp.contains("_t.input.push_back([&](auto _t_1)"),
         "local event handler must subscribe at ComponentInit:\n{cpp}"
     );
     assert!(
-        cpp.contains("(listener, _t);"),
+        cpp.contains("Listener_on_h1(_t, _t_1);"),
         "local event handler must dispatch on the local receiver:\n{cpp}"
     );
 }
@@ -216,7 +211,7 @@ end transactor Source
 scoreboard Sink
     seen : uint<8> default 0
     hookable take(value : uint<8>)
-        seen = seen + value
+        seen = (seen + value).resize<8>()
     end take
     hookable read() -> uint<8>
         return seen
@@ -278,7 +273,7 @@ end test LocalConnectTest
         return;
     }
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    for codegen in ["v1", "tbir"] {
+    for codegen in ["tbir"] {
         let outdir = runtime_outdir(&format!("{codegen}_connect"));
         let _ = std::fs::remove_dir_all(&outdir);
         std::fs::create_dir_all(&outdir).expect("create local-connect runtime directory");
@@ -320,7 +315,7 @@ transactor LocalWatcher
     seen : uint<8> default 0
 
     on dut.rst == 1
-        seen = seen + 1
+        seen = (seen + 1).resize<8>()
     end on
 
     hookable read() -> uint<8>
@@ -395,7 +390,7 @@ agent Listener
     seen : uint<8> default 0
 
     on input(value)
-        seen = seen + value
+        seen = (seen + value).resize<8>()
     end on
 
     hookable read() -> uint<8>
@@ -406,13 +401,13 @@ end agent Listener
 test LocalListenerCopyTest
     let dut : Top
     run
-        let original : Listener
-        emit original.input(3)
-        let copy : Listener = original
+        let _t : Listener
+        emit _t.input(3)
+        let copy : Listener = _t
         assert copy.read() == 3 else fail("component state was not copied")
         emit copy.input(2)
         assert copy.read() == 5 else fail("component copy owns no event handler")
-        assert original.read() == 3 else fail("component copy handler targets its source")
+        assert _t.read() == 3 else fail("component copy handler targets its source")
         log(info, "ALL TESTS PASSED - component copy graph")
     end run
 end test LocalListenerCopyTest
@@ -436,43 +431,53 @@ end test LocalListenerCopyTest
         .iter()
         .position(|stmt| matches!(stmt, ir::Stmt::Assign(local, ir::Expr::ComponentValue { .. }) if *local == copy))
         .expect("the source user state is copied");
-    assert!(init < assign, "runtime graph installation must precede the state copy");
+    assert!(
+        init < assign,
+        "runtime graph installation must precede the state copy"
+    );
 
     if !verilator_present() {
         eprintln!("skipping component-copy runtime test: verilator not found");
         return;
     }
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let outdir = runtime_outdir("tbir_copy");
-    let _ = std::fs::remove_dir_all(&outdir);
-    std::fs::create_dir_all(&outdir).expect("create component-copy runtime directory");
-    let source_path = outdir.join("component_copy_graph.harc");
-    std::fs::write(&source_path, source).expect("write component-copy source");
-    let output = Command::new(env!("CARGO_BIN_EXE_harc"))
-        .arg("sim")
-        .arg("--codegen")
-        .arg("tbir")
-        .arg("--sv")
-        .arg(root.join("tests/dut/top_counter.sv"))
-        .arg(&source_path)
-        .arg("--top")
-        .arg("Top")
-        .arg("--outdir")
-        .arg(&outdir)
-        .output()
-        .unwrap_or_else(|error| panic!("spawn tbir component-copy simulation: {error}"));
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success(),
-        "tbir component-copy simulation failed:\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
-    );
-    assert!(
-        stdout.contains("ALL TESTS PASSED - component copy graph")
-            || stderr.contains("ALL TESTS PASSED - component copy graph"),
-        "tbir component-copy simulation did not reach its success marker:\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
-    );
-    std::fs::remove_dir_all(&outdir).expect("remove component-copy runtime directory");
+    for layout in ["self-contained", "common"] {
+        let outdir = runtime_outdir(&format!("tbir_copy_{layout}"));
+        let _ = std::fs::remove_dir_all(&outdir);
+        std::fs::create_dir_all(&outdir).expect("create component-copy runtime directory");
+        let source_path = outdir.join("component_copy_graph.harc");
+        std::fs::write(&source_path, source).expect("write component-copy source");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_harc"));
+        command
+            .arg("sim")
+            .arg("--codegen")
+            .arg("tbir")
+            .arg("--sv")
+            .arg(root.join("tests/dut/top_counter.sv"))
+            .arg(&source_path)
+            .arg("--top")
+            .arg("Top")
+            .arg("--outdir")
+            .arg(&outdir);
+        if layout == "common" {
+            command.args(["--cpp-split", "tests", "--cpp-split-layout", "common"]);
+        }
+        let output = command
+            .output()
+            .unwrap_or_else(|error| panic!("spawn tbir {layout} component-copy simulation: {error}"));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "tbir {layout} component-copy simulation failed:\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
+        );
+        assert!(
+            stdout.contains("ALL TESTS PASSED - component copy graph")
+                || stderr.contains("ALL TESTS PASSED - component copy graph"),
+            "tbir {layout} component-copy simulation did not reach its success marker:\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
+        );
+        std::fs::remove_dir_all(&outdir).expect("remove component-copy runtime directory");
+    }
 }
 
 #[test]
@@ -487,7 +492,7 @@ agent Listener
     seen : uint<8> default 0
 
     on input(value)
-        seen = seen + value
+        seen = (seen + value).resize<8>()
     end on
 
     hookable read() -> uint<8>
@@ -511,7 +516,6 @@ test RepeatedLocalListenerTest
 end test RepeatedLocalListenerTest
 "#;
     let merged = merged_source(source);
-    cpp_tb::emit(&merged).expect("v1 supports repeated local component initialization");
     let program = lower::lower_program(&merged).expect("TB-IR lowers repeated ComponentInit");
     verify::verify_program(&program).expect("repeated ComponentInit verifies");
     let cpp = tbir::emit(&program, &merged, &cpp_tb::EmitOpts::default())
@@ -538,7 +542,7 @@ end test RepeatedLocalListenerTest
         return;
     }
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    for codegen in ["v1", "tbir"] {
+    for codegen in ["tbir"] {
         let outdir = runtime_outdir(&format!("{codegen}_repeated"));
         let _ = std::fs::remove_dir_all(&outdir);
         std::fs::create_dir_all(&outdir).expect("create repeated-init runtime directory");
@@ -660,14 +664,14 @@ fn verifier_rejects_corrupt_component_local_initialization() {
 }
 
 #[test]
-fn component_locals_default_construct_at_runtime_in_v1_and_tbir() {
+fn component_locals_default_construct_at_runtime_in_tbir() {
     if !verilator_present() {
         eprintln!("skipping component-local initialization runtime test: verilator not found");
         return;
     }
 
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    for codegen in ["v1", "tbir"] {
+    for codegen in ["tbir"] {
         let outdir = runtime_outdir(codegen);
         let _ = std::fs::remove_dir_all(&outdir);
         std::fs::create_dir_all(&outdir).expect("create component-init runtime directory");

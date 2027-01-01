@@ -1,0 +1,21 @@
+// #941 opt-in SV scalar runtime regression; compare logged values externally.
+testbench SvIntegerCodegenTb
+    dut : Top
+end testbench SvIntegerCodegenTb
+
+impl SvIntegerCodegenTest for SvIntegerCodegenTb
+    run
+        let one : uint<8> = 1
+        let a : uint<64> = one << 40
+        let m8 : uint<8> = 0x0f
+        let inv64 : uint<64> = ~m8
+        let s : uint<8> = 0x80
+        let sh : uint<64> = (s << 1) >> 1
+        let narrow : uint<8> = (s << 1) >> 1
+        let signed_value : sint<8> = -128
+        let logical : sint<8> = signed_value >> 1
+        let over : uint<64> = one << 64
+        log(info, "a=${a:x} inv64=${inv64:x} sh=${sh:x} narrow=${narrow:x} logical=${logical:x} over=${over:x}")
+        wait 1 cycle
+    end run
+end impl SvIntegerCodegenTest

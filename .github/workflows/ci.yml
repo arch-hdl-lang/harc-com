@@ -42,6 +42,13 @@ jobs:
       - name: cargo build
         run: cargo build --release --all-targets
 
+      # The pinned container supplies Verilator for both the SV reference
+      # and HARC simulation. Missing tools fail this step.
+      - name: Test paired HARC and SV integer semantics
+        run: |
+          python3 tests/test_sv_integer_semantics_runner.py
+          python3 scripts/test_sv_integer_semantics.py --simulator verilator --harc ./target/release/harc
+
       - name: Enforce TB-IR retirement invariants
         run: cargo test --release --test tbir_retirement_inventory
 
@@ -54,16 +61,34 @@ jobs:
         run: cargo test --release
         env:
           HARC_REQUIRE_VERILATOR: "1"
+          HARC_CONFORMANCE_OUT: target/conformance
 
-      - name: Set up Python for MCP smoke
-        uses: actions/setup-python@v6
+      - name: Preserve arithmetic and solver conformance failures
+        if: failure()
+        uses: actions/upload-artifact@v7
         with:
-          python-version: '3.12'
+          name: arithmetic-solver-conformance
+          path: |
+            target/conformance/**
+            !target/conformance/**/obj_dir/**
+            !target/conformance/**/core*
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Set up container Python for MCP smoke
+        # setup-python selects a build for the host runner OS, which can differ
+        # from this pinned container and leave Python unable to load SSL.
+        # Use the container distribution's Python and an isolated pip environment.
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install --no-install-recommends -y python3-venv
+          /usr/bin/python3 -m venv "$RUNNER_TEMP/harc-mcp-venv"
+          "$RUNNER_TEMP/harc-mcp-venv/bin/python" -c 'import ssl; print(ssl.OPENSSL_VERSION)'
 
       - name: MCP stdio graph smoke
         run: |
-          python3 -m pip install -r mcp/requirements.txt
-          python3 tools/smoke_codegraph_mcp_stdio.py --harc ./target/release/harc
+          "$RUNNER_TEMP/harc-mcp-venv/bin/python" -m pip install -r mcp/requirements.txt
+          "$RUNNER_TEMP/harc-mcp-venv/bin/python" tools/smoke_codegraph_mcp_stdio.py --harc ./target/release/harc
 
   parse-fixtures:
     # Every fixture must round-trip parse + check cleanly. This catches
@@ -105,52 +130,12 @@ jobs:
 
       - name: harc check every fixture
         run: |
-          set -euo pipefail
-          fail=0
-          for f in tests/fixtures/*.harc; do
-            if ! ./target/release/harc check "$f"; then
-              echo "::error file=$f::harc check failed"
-              fail=1
-            fi
-          done
-          exit $fail
-
-      - name: "Legacy-v1 compatibility: emitted parity"
-        # Temporary retirement gate while the v1 route and parity tests remain.
-        # Acceptance + solver-constraint-text parity between the two emitters,
-        # across the whole fixture corpus. Complements
-        # run_tbir_equiv.sh, which trace-diffs: that needs Verilator, needs
-        # both backends to build AND run, and is therefore blind to a
-        # one-sided rejection — the shape harc#559 shipped with every job
-        # green. This one only needs --emit-only, so it lives in the fast
-        # job and does not need a fixture to be runnable to compare it.
-        # Scope is the shared table (tests/fixtures.tbl). See harc#551.
-        run: ./tests/run_emit_parity.sh
-        env:
-          HARC: ./target/release/harc
+          python3 tests/test_check_fixtures.py
+          python3 tests/check_fixtures.py --harc ./target/release/harc
 
       - name: harc fmt round-trip
-        # Pretty-print → reparse → pretty-print again must be a fixed point.
-        run: |
-          set -euo pipefail
-          fail=0
-          for f in tests/fixtures/*.harc; do
-            tmp1=$(mktemp)
-            tmp2=$(mktemp)
-            ./target/release/harc fmt "$f" > "$tmp1"
-            if ! ./target/release/harc check "$tmp1"; then
-              echo "::error file=$f::pretty-printed output failed harc check"
-              fail=1
-              continue
-            fi
-            ./target/release/harc fmt "$tmp1" > "$tmp2"
-            if ! diff -q "$tmp1" "$tmp2" > /dev/null; then
-              echo "::error file=$f::harc fmt is not idempotent"
-              diff "$tmp1" "$tmp2" | head -40
-              fail=1
-            fi
-          done
-          exit $fail
+        # Keep companion/import context and require formatting to be a fixed point.
+        run: python3 tests/check_fixtures.py --harc ./target/release/harc --round-trip
 
   run-fixtures:
     # End-to-end: build harc + Verilator-compile each vendored DUT +
@@ -224,6 +209,13 @@ jobs:
           HARC_CXX: clang++
         run: ./tests/run_negative_fixtures.sh
 
+      - name: Fatal cancellation and worker shutdown (issue #945)
+        if: matrix.shard == 0
+        env:
+          HARC: ./target/release/harc
+          HARC_CXX: clang++
+        run: python3 tests/run_fatal_cancellation.py
+
       - name: VCD dup-dump smoke test (issue #477)
         if: matrix.shard == 0
         # A clocked TB with an active `phase post_eval` service, run under
@@ -234,17 +226,15 @@ jobs:
           HARC_CXX: clang++
         run: ./tests/run_vcd_dump_smoke.sh
 
-      - name: "Legacy-v1 compatibility: semantic equivalence"
-        # Temporary retirement gate while the v1 route and parity tests remain.
-        # Every registered fixture (tests/tbir_equiv_fixtures.txt) must
-        # produce identical semantic traces under both C++ emitters
-        # (`--codegen v1` and `--codegen tbir`). Lives in this job to
-        # reuse the image toolchain and harc build above.
+      - name: "TB-IR semantic regression"
+        # Every registered fixture (tests/tbir_regression_fixtures.txt) must
+        # reach its expected verdict under TB-IR. Lives in this job to reuse
+        # the image toolchain and harc build above.
         # ARCH_BIN is intentionally NOT set here (no arch checkout in
         # this job), so the optional --dut sweep self-skips.
         env:
           HARC_CXX: clang++
-        run: ./tests/run_tbir_equiv.sh
+        run: ./tests/run_tbir_regression.sh
 
       - name: ccache stats
         if: always()

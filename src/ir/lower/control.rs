@@ -7,7 +7,8 @@ use crate::ast::{
     Block, Expr as AstExpr, ExprKind, ForStmt, IfStmt, RepeatStmt, WaitTimeout, WaitUntilMode,
 };
 use crate::ir::{
-    BinOp, BlockId, Expr, FmtArg, FmtArgs, IrType, LocalId, PredSrc, Stmt, Terminator, WaitMode,
+    BinOp, BlockId, Expr, FmtArg, FmtArgs, IrType, LocalId, LogLevel, PredSrc, Stmt, Terminator,
+    UnOp, WaitMode, WidthCastKind,
 };
 
 impl FuncBuilder<'_> {
@@ -33,10 +34,20 @@ impl FuncBuilder<'_> {
         merge: BlockId,
     ) -> Result<(), LowerError> {
         // Condition (DUT reads hoisted into the current block).
+        let bindings = self.source_bindings(cond);
+        let ports = self.source_ports(cond);
         let cond_ir = self.lower_expr_no_ports(cond)?;
         self.validate_truth_expr(&cond_ir, "if/elsif condition")?;
         let then_b = self.new_block();
         let else_b = self.new_block();
+        self.condition_sources.push(crate::ir::ConditionSource {
+            source_id: self.current_source_id,
+            ports,
+            block: BlockId(self.current as u32),
+            statement: None,
+            expression: cond.clone(),
+            bindings,
+        });
         self.terminate(Terminator::Branch(cond_ir, then_b, else_b));
 
         self.start_block(then_b);
@@ -121,6 +132,7 @@ impl FuncBuilder<'_> {
         let ExprKind::RangeLit {
             lo: Some(lo),
             hi: Some(hi),
+            ..
         } = &*f.iter.kind
         else {
             // v1 emits a C++ range-for over whatever the sequence
@@ -142,13 +154,49 @@ impl FuncBuilder<'_> {
         // Loop counter init — evaluated once, outside the loop.
         let lo_ir = self.lower_expr_no_ports(lo)?;
         self.validate_numeric_expr(&lo_ir, "range lower bound")?;
+        let lo_signed = self.range_bound_requires_signed(lo, &lo_ir);
         let var = self.declare(&f.var.name);
         self.push(Stmt::Assign(var, lo_ir));
-        // Upper bound — evaluated once; stash non-trivial expressions
-        // in a synthesized local so the header re-reads a pure value.
-        let hi_ir = self.lower_expr_no_ports(hi)?;
+        // Upper bound — evaluated once, on loop entry: snapshot it (even a
+        // bare local the body may reassign) into a synthesized local so
+        // the header re-reads a fixed value.
+        //
+        // Both bounds resolve in the ENCLOSING scope (spec §7.4), like
+        // `lo` above: `for n in 0 .. n` reads the outer `n`. The loop
+        // variable is already declared (its `lo` assignment must precede
+        // any statements lowering `hi` emits, to keep `lo`-then-`hi`
+        // evaluation order), so hide its binding while `hi` resolves.
+        let hidden = self
+            .scopes
+            .last_mut()
+            .expect("scope stack never empty")
+            .remove(&f.var.name);
+        let hi_ir = self.lower_expr_no_ports(hi);
+        if let Some(id) = hidden {
+            self.scopes
+                .last_mut()
+                .expect("scope stack never empty")
+                .insert(f.var.name.clone(), id);
+        }
+        let hi_ir = hi_ir?;
         self.validate_numeric_expr(&hi_ir, "range upper bound")?;
-        // The loop counter is a `uint64_t`, so a bound wider than 64
+        let signed_range = lo_signed || self.range_bound_requires_signed(hi, &hi_ir);
+        if signed_range
+            && super::fold_const(hi, &self.ctx.consts, "")
+                .is_ok_and(|value| !value.signed && value.bits > i64::MAX as u64)
+        {
+            return Err(LowerError::Invalid(
+                "numeric range upper bound exceeds the signed 64-bit induction variable "
+                    .to_string(),
+            ));
+        }
+        // Keep positive ranges' historical unsigned induction type for
+        // assignments to unsigned DUT ports. Signedness is required only
+        // when a bound is signed or syntactically carries negative values.
+        if signed_range {
+            self.set_local_type(var, IrType::SInt(None));
+        }
+        // An unsigned range counter is a `uint64_t`, so a bound wider than 64
         // bits reaches the header through `HarcWide`'s implicit
         // conversion and the loop runs over its low 64 bits. That is a
         // real sharp edge and worth a diagnostic one day.
@@ -159,7 +207,12 @@ impl FuncBuilder<'_> {
         // TB-IR lower LESS than v1 rather than more (harc#662). A
         // `for` loop must not differ from `for i in 0 .. 3` in whether
         // it compiles because someone widened the bound's type.
-        let hi_operand = self.stash_if_impure(hi_ir);
+        let fallback = if signed_range {
+            IrType::SInt(None)
+        } else {
+            IrType::Unknown
+        };
+        let hi_operand = self.stash_if_impure_with_fallback(hi_ir, fallback);
 
         // `for i in lo .. hi` is INCLUSIVE of `hi` (`lo, lo+1, …, hi`),
         // matching ARCH's `lo..hi` range semantics so the two co-authored
@@ -168,7 +221,109 @@ impl FuncBuilder<'_> {
         // path below keeps its `i < seq.size()` half-open counter — that
         // iterates the element indices `0 … size-1`, unrelated to the
         // user-facing numeric range.)
-        let cond = Expr::Binary(BinOp::Le, Box::new(Expr::Local(var)), Box::new(hi_operand));
+        let upper_is_negative = super::fold_const(hi, &self.ctx.consts, "")
+            .map(|value| value.is_negative())
+            .unwrap_or(false);
+        let unsigned_upper = !upper_is_negative
+            && matches!(
+                self.expr_type(&hi_operand),
+                Some(IrType::UInt(_) | IrType::Unknown)
+            );
+        let range_cmp = if f.range_end == Some(crate::ast::RangeEnd::Exclusive) { BinOp::Lt } else { BinOp::Le };
+        let cond = if signed_range && unsigned_upper {
+            // A signed lower bound with a known unsigned upper bound needs
+            // two domains: every negative induction value is below the
+            // non-negative upper bound, while non-negative values compare
+            // as uint64_t. This also preserves UINT64_MAX upper bounds.
+            let negative = Expr::Binary(
+                BinOp::Lt,
+                Box::new(Expr::Local(var)),
+                Box::new(Expr::Literal {
+                    value: 0,
+                    ty: IrType::Unknown,
+                }),
+            );
+            let unsigned_var = Expr::WidthCast {
+                inner: Box::new(Expr::Local(var)),
+                kind: WidthCastKind::Zext,
+                width: 64,
+                src_width: None,
+            };
+            let nonnegative = Expr::Binary(
+                range_cmp,
+                Box::new(unsigned_var),
+                Box::new(hi_operand.clone()),
+            );
+            Expr::Binary(BinOp::Or, Box::new(negative), Box::new(nonnegative))
+        } else {
+            Expr::Binary(
+                range_cmp,
+                Box::new(Expr::Local(var)),
+                Box::new(hi_operand.clone()),
+            )
+        };
+        let carrier_overflow = if signed_range && unsigned_upper {
+            Some(Expr::Binary(
+                BinOp::And,
+                Box::new(Expr::Unary(
+                    UnOp::Not,
+                    Box::new(Expr::Binary(
+                        BinOp::Lt,
+                        Box::new(Expr::Local(var)),
+                        Box::new(Expr::Literal { value: 0, ty: IrType::Unknown }),
+                    )),
+                )),
+                Box::new(Expr::Binary(
+                    BinOp::Eq,
+                    Box::new(Expr::Local(var)),
+                    Box::new(Expr::Literal {
+                        value: i64::MAX as u64,
+                        ty: IrType::SInt(Some(64)),
+                    }),
+                )),
+            ))
+        } else {
+            None
+        };
+        // Inclusive ranges must leave the loop before incrementing the
+        // terminal value.  Incrementing UINT64_MAX wraps, while incrementing
+        // INT64_MAX is host-language UB.  Mixed signed/unsigned ranges use
+        // the same non-negative domain as the header, so a negative signed
+        // value is never accidentally compared as an unsigned value.
+        let terminal = if signed_range && unsigned_upper {
+            let nonnegative = Expr::Unary(
+                UnOp::Not,
+                Box::new(Expr::Binary(
+                    BinOp::Lt,
+                    Box::new(Expr::Local(var)),
+                    Box::new(Expr::Literal {
+                        value: 0,
+                        ty: IrType::Unknown,
+                    }),
+                )),
+            );
+            let unsigned_var = Expr::WidthCast {
+                inner: Box::new(Expr::Local(var)),
+                kind: WidthCastKind::Zext,
+                width: 64,
+                src_width: None,
+            };
+            Expr::Binary(
+                BinOp::And,
+                Box::new(nonnegative),
+                Box::new(Expr::Binary(
+                    if f.range_end.is_some() { BinOp::Ge } else { BinOp::Eq },
+                    Box::new(unsigned_var),
+                    Box::new(hi_operand.clone()),
+                )),
+            )
+        } else {
+            Expr::Binary(
+                if f.range_end.is_some() { BinOp::Ge } else { BinOp::Eq },
+                Box::new(Expr::Local(var)),
+                Box::new(hi_operand.clone()),
+            )
+        };
         let step = Stmt::Assign(
             var,
             Expr::Binary(
@@ -180,7 +335,7 @@ impl FuncBuilder<'_> {
                 }),
             ),
         );
-        self.lower_counted_loop(cond, step, &f.body)?;
+        self.lower_counted_loop_with_terminal(cond, terminal, carrier_overflow, step, &f.body)?;
         self.pop_scope();
         Ok(())
     }
@@ -267,8 +422,7 @@ impl FuncBuilder<'_> {
     ) -> Result<(), LowerError> {
         self.push_scope();
         // Snapshot each selector into its own temp, UNCONDITIONALLY: a
-        // bare `Expr::Local` is what `stash_if_impure` would leave in
-        // place, and a local is exactly what the body can reassign
+        // local is exactly what the body can reassign
         // (`for x in t.entries[k].data … k = k + 1`). Copying the value
         // once is what pins the container for the whole loop.
         let mid_indices = chain
@@ -337,9 +491,33 @@ impl FuncBuilder<'_> {
         ));
         let count_ir = self.lower_expr_no_ports(&r.count)?;
         self.validate_numeric_expr(&count_ir, "repeat count")?;
-        // Same synthesized `uint64_t` counter as `for`, same silent
-        // truncation, same v1 build failure.
-        let count_operand = self.stash_if_impure(count_ir);
+        // A negative repeat count (spec §7.4): a compile-time constant
+        // is rejected; a runtime negative count runs zero iterations.
+        // Judged on the exact constant value (any width), so a count below
+        // the 64-bit range is rejected too rather than escaping the fold.
+        if let Ok(value) = super::fold_const_exact(&r.count, &self.ctx.consts, "") {
+            if value.is_negative() {
+                return Err(LowerError::Invalid(format!(
+                    "`repeat` count is the negative constant {}; a repeat count must be \
+                     non-negative",
+                    value.exact
+                )));
+            }
+        }
+        // A signed count gets a signed counter so `0 < count` compares in
+        // the signed domain: a runtime negative count runs zero
+        // iterations instead of converting to a huge unsigned bound.
+        // Unsigned counts keep the synthesized `uint64_t` counter.
+        let signed_count = self.range_bound_requires_signed(&r.count, &count_ir);
+        if signed_count {
+            self.set_local_type(var, IrType::SInt(None));
+        }
+        let fallback = if signed_count {
+            IrType::SInt(None)
+        } else {
+            IrType::Unknown
+        };
+        let count_operand = self.stash_if_impure_with_fallback(count_ir, fallback);
         let cond = Expr::Binary(
             BinOp::Lt,
             Box::new(Expr::Local(var)),
@@ -369,7 +547,26 @@ impl FuncBuilder<'_> {
         latch_step: Stmt,
         body: &Block,
     ) -> Result<(), LowerError> {
-        self.lower_counted_loop_impl(header_cond, latch_step, None, None, body)
+        self.lower_counted_loop_impl(header_cond, latch_step, None, None, None, None, body)
+    }
+
+    fn lower_counted_loop_with_terminal(
+        &mut self,
+        header_cond: Expr,
+        terminal_cond: Expr,
+        failure_cond: Option<Expr>,
+        latch_step: Stmt,
+        body: &Block,
+    ) -> Result<(), LowerError> {
+        self.lower_counted_loop_impl(
+            header_cond,
+            latch_step,
+            None,
+            None,
+            Some(terminal_cond),
+            failure_cond,
+            body,
+        )
     }
 
     /// `lower_counted_loop` with a prologue statement injected at the top
@@ -392,7 +589,15 @@ impl FuncBuilder<'_> {
         no_write: Option<LocalId>,
         body: &Block,
     ) -> Result<(), LowerError> {
-        self.lower_counted_loop_impl(header_cond, latch_step, Some(prologue), no_write, body)
+        self.lower_counted_loop_impl(
+            header_cond,
+            latch_step,
+            Some(prologue),
+            no_write,
+            None,
+            None,
+            body,
+        )
     }
 
     fn lower_counted_loop_impl(
@@ -401,6 +606,8 @@ impl FuncBuilder<'_> {
         latch_step: Stmt,
         prologue: Option<Stmt>,
         no_write: Option<LocalId>,
+        terminal_cond: Option<Expr>,
+        failure_cond: Option<Expr>,
         body: &Block,
     ) -> Result<(), LowerError> {
         let header = self.new_block();
@@ -432,6 +639,29 @@ impl FuncBuilder<'_> {
         self.loop_stack.pop();
 
         self.start_block(latch);
+        if let Some(terminal_cond) = terminal_cond {
+            let step = self.new_block();
+            let check = failure_cond.is_some().then(|| self.new_block());
+            let failure = failure_cond.as_ref().map(|_| self.new_block());
+            self.terminate(Terminator::Branch(terminal_cond, exit, check.unwrap_or(step)));
+            if let (Some(failure_cond), Some(check), Some(failure)) = (failure_cond, check, failure) {
+                self.start_block(check);
+                self.terminate(Terminator::Branch(failure_cond, failure, step));
+                self.start_block(failure);
+                self.push(Stmt::Log {
+                    level: LogLevel::Error,
+                    args: FmtArgs {
+                        fmt: "numeric range upper bound exceeds signed 64-bit induction variable"
+                            .to_string(),
+                        args: Vec::new(),
+                    },
+                    attrs: Default::default(),
+                });
+                self.push(Stmt::ErrorIncrement);
+                self.terminate(Terminator::Jump(exit));
+            }
+            self.start_block(step);
+        }
         self.push(latch_step);
         self.terminate(Terminator::Jump(header));
 
@@ -500,8 +730,18 @@ impl FuncBuilder<'_> {
         // Condition evaluates in the header so DUT reads re-sample on
         // every iteration.
         self.start_block(header);
+        let bindings = self.source_bindings(cond);
+        let ports = self.source_ports(cond);
         let cond_ir = self.lower_expr_no_ports(cond)?;
         self.validate_truth_expr(&cond_ir, "while condition")?;
+        self.condition_sources.push(crate::ir::ConditionSource {
+            source_id: self.current_source_id,
+            ports,
+            block: BlockId(self.current as u32),
+            statement: None,
+            expression: cond.clone(),
+            bindings,
+        });
         self.terminate(Terminator::Branch(cond_ir, body_b, exit));
 
         self.loop_stack.push(LoopFrame {
@@ -933,13 +1173,32 @@ impl FuncBuilder<'_> {
         Ok(())
     }
 
-    /// Stash a non-trivial expression into a synthesized local so it is
-    /// evaluated exactly once (loop bounds).
-    fn stash_if_impure(&mut self, e: Expr) -> Expr {
+    fn range_bound_requires_signed(&self, source: &AstExpr, lowered: &Expr) -> bool {
+        matches!(self.expr_type(lowered), Some(IrType::SInt(_)))
+            || super::fold_const(source, &self.ctx.consts, "")
+                .map(|value| value.is_negative())
+                .unwrap_or(false)
+    }
+
+    /// Snapshot a loop bound into a synthesized local so it is evaluated
+    /// exactly once, on loop entry. Only literals are left in place: a
+    /// bare local must be copied too, because the body can reassign it
+    /// (`for i in 0 .. n … n = 0`) and the header would otherwise re-read
+    /// the new value every iteration.
+    ///
+    /// The snapshot preserves the bound's known type. A
+    /// numeric range supplies signedness for an otherwise unknown bound so a
+    /// cached negative upper bound cannot become an unsigned `uint64_t`.
+    fn stash_if_impure_with_fallback(&mut self, e: Expr, fallback: IrType) -> Expr {
         match e {
-            Expr::Literal { .. } | Expr::Local(_) => e,
+            Expr::Literal { .. } => e,
             other => {
                 let t = self.fresh_temp();
+                let ty = self
+                    .expr_type(&other)
+                    .filter(|ty| *ty != IrType::Unknown)
+                    .unwrap_or(fallback);
+                self.set_local_type(t, ty);
                 self.push(Stmt::Assign(t, other));
                 Expr::Local(t)
             }

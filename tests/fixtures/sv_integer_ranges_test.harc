@@ -1,0 +1,52 @@
+testbench SvIntegerRangesTb
+    dut : SvIntegerRanges
+end testbench SvIntegerRangesTb
+
+impl SvIntegerRangesTest for SvIntegerRangesTb
+    run
+        let high : uint<128> = 128'h5
+        let low : sint<8> = -2
+        let negative : sint<8> = -1
+        let one : uint<8> = 1
+        dut.wide_in[high] = one << 127
+        dut.wide_in[4] = ~128'h0
+        dut.signed_in[low] = -1
+        dut.signed_in[negative] = -2
+        dut.ascending_in = 32'h11223344
+        dut.negative_in = 32'h55667788
+        wait 1 cycle
+        assert dut.observed == 128'h80000000000000000000000000000000 else fail("wide unpacked write mapping")
+        assert dut.observed_signed < 0 else fail("signed unpacked write mapping")
+        assert dut.wide_out[high] == 128'h80000000000000000000000000000005 else fail("wide high read")
+        assert dut.wide_out[2] == 128'h40000000000000000000000000000002 else fail("wide low read")
+        assert dut.wide_out[4] == 128'hffffffffffffffffffffffffffffffff else fail("wide element bits")
+        assert dut.signed_out[low] < 0 else fail("negative unpacked index")
+        assert dut.signed_out[1] < 0 else fail("signed65 element")
+        let snapshot = dut.signed_out[negative]
+        let extended : sint<128> = snapshot.sext<128>()
+        assert extended == -2 else fail("signed65 extension")
+        assert dut.ascending_out[4] == 17 && dut.ascending_out[7] == 68 else fail("ascending packed mapping")
+        assert dut.negative_out[negative] == 85 else fail("negative packed high")
+        let bottom : sint<8> = -4
+        assert dut.negative_out[bottom] == 136 else fail("negative packed low")
+        dut.ascending_in[4] = 170
+        dut.ascending_in[7] = 187
+        dut.negative_in[negative] = 204
+        dut.negative_in[bottom] = 221
+        let huge : uint<128> = 128'hffffffffffffffffffffffffffffffff
+        let too_low : sint<128> = -3
+        assert dut.signed_out[huge] == 0 else fail("unsigned must not alias negative index")
+        assert dut.signed_out[too_low] == 0 else fail("signed below range")
+        assert dut.wide_out[1] == 0 && dut.wide_out[6] == 0 else fail("positive bounds")
+        dut.signed_in[huge] = 0
+        dut.signed_in[too_low] = 0
+        dut.wide_in[6] = 0
+        wait 1 cycle
+        assert dut.ascending_out == 32'haa2233bb else fail("ascending packed write")
+        assert dut.negative_out == 32'hcc6677dd else fail("negative packed write")
+        assert dut.observed_signed < 0 else fail("invalid write guard")
+        assert dut.observed == 128'h80000000000000000000000000000000 else fail("wide invalid write guard")
+        assert snapshot == -2 else fail("wide element snapshot")
+        log(info, "RANGES_PASS wide=${dut.wide_out[high]:x} signed=${dut.signed_out[low]:x} guard=${dut.signed_out[huge]:x}")
+    end run
+end impl SvIntegerRangesTest

@@ -43,6 +43,31 @@ fn v1_enum_symbol(cpp: &str, source_name: &str) -> String {
 }
 
 #[test]
+fn radix_literals_use_signed_rank_before_unary_negation() {
+    let source = parse_source(
+        r#"test T
+    let dut : Top
+    run
+        let hex : sint<32> = -0x80000000
+        let bin : sint<32> = -0b10000000000000000000000000000000
+        let sized : sint<32> = -32'h80000000
+        let unsigned : uint<64> = 0xffffffffffffffff
+        assert hex == -2147483648 else fail("hex")
+        assert bin == -2147483648 else fail("bin")
+        assert sized == -2147483648 else fail("sized")
+        assert unsigned == 18446744073709551615 else fail("unsigned")
+    end run
+end test T"#,
+    )
+    .expect("literal rank regression parses");
+    let cpp = cpp_tb::emit(&source).expect("literal rank regression emits");
+    assert!(cpp.contains("-(((int64_t)(0x80000000)))"), "{cpp}");
+    assert!(cpp.contains("-(((int64_t)(0b10000000000000000000000000000000)))"), "{cpp}");
+    assert!(cpp.contains("-(((int64_t)(0x80000000)))"), "{cpp}");
+    assert!(cpp.contains("((uint64_t)(0xffffffffffffffff))"), "{cpp}");
+}
+
+#[test]
 fn dut_interface_catalog_preserves_direction_signedness_and_lane_shape() {
     let dir =
         std::env::temp_dir().join(format!("harc_dut_interface_catalog_{}", std::process::id()));
@@ -686,6 +711,35 @@ end test TraceTest
 }
 
 #[test]
+fn v1_signed_wide_ordering_uses_declared_sign_bit() {
+    let parsed = parse_source(
+        r#"test SignedWideOrdering
+    let dut : Top
+    run
+        let a : sint<65> = -8
+        let b : sint<65> = 3
+        assert a < b else fail("lt")
+        assert a <= b else fail("le")
+        assert b > a else fail("gt")
+        assert b >= a else fail("ge")
+    end run
+end test SignedWideOrdering
+"#,
+    )
+    .expect("signed wide source parses");
+    let cpp = cpp_tb::emit(&parsed).expect("v1 emits signed wide ordering");
+    assert!(cpp.contains("harc_rt::harc_slt_u128"), "{cpp}");
+    assert!(
+        cpp.contains(", 65)"),
+        "comparison must retain declared width: {cpp}"
+    );
+    assert!(
+        !cpp.contains("if (!(a < b))"),
+        "raw unsigned carrier comparison remains: {cpp}"
+    );
+}
+
+#[test]
 fn semantic_trace_tlm_method_calls_emit() {
     let parsed = parse_source(
         r#"bus B
@@ -788,7 +842,7 @@ end test RuntimeProblemTableTest
     assert!(cpp.contains("harc_rt::random::harc_solve_constrained("));
     assert!(cpp.contains("harc_rt::random::HarcSolveMode::Queued"));
     assert!(
-        cpp.contains("z3::context _ctx;"),
+        cpp.contains("HarcZ3ContextLease _harc_ctx_lease("),
         "runtime constrained callback must still delegate to generated inline Z3 for now; got:\n{cpp}"
     );
 }
@@ -824,7 +878,7 @@ end test RuntimeFastPathTest
     assert!(cpp.contains("harc_rt::random::harc_handle_solve_status(_harc_rt_status);"));
     assert!(!cpp.contains("randomize_Empty(&t);"));
     assert!(
-        !cpp.contains("z3::context _ctx;"),
+        !cpp.contains("HarcZ3ContextLease _harc_ctx_lease("),
         "unconstrained fast path should not enter inline Z3; got:\n{cpp}"
     );
 }
@@ -2189,7 +2243,7 @@ end test T"#,
 
     // Sanity: the test-result flag is declared.
     assert!(
-        cpp.contains("bool _fatal = false;"),
+        cpp.contains("harc_rt::FatalFlag _fatal = false;"),
         "expected `_fatal` flag declaration in main()"
     );
 
@@ -3275,7 +3329,7 @@ end test ClockedPostEvalTest"#;
         .find("trace.set_timing((uint64_t)now_ps")
         .expect("expected set_timing before post_eval services");
     let services = body
-        .find("for (auto& _svc : _post_eval_services) _svc();")
+        .find("for (auto& _svc : _post_eval_services) { _svc(); harc_rt::cancellation_point(); }")
         .expect("expected post_eval services in the loop");
     let dump = body
         .find("_harc_trace_dump_at((uint64_t)now_ps")
@@ -3307,7 +3361,7 @@ transactor ProtocolModel
         r.matched = 1
         r.data = addr + 256
         return r
-    end predict_read
+    end function predict_read
 end transactor ProtocolModel
 
 transactor BusResponder
@@ -3412,7 +3466,7 @@ transactor ProtocolModel
         r.matched = 1
         r.data = addr + 256
         return r
-    end predict_read
+    end function predict_read
 end transactor ProtocolModel
 
 transactor OuterModel
@@ -3421,7 +3475,7 @@ transactor OuterModel
         r.matched = 1
         r.data = addr + 512
         return r
-    end check_read
+    end function check_read
 end transactor OuterModel
 
 transactor BusResponder
@@ -3475,13 +3529,13 @@ transactor ProtocolModel
         r.matched = 1
         r.data = addr + 256
         return r
-    end predict_read
+    end function predict_read
 end transactor ProtocolModel
 
 scoreboard ResponseScoreboard
     function observe(addr: uint<8>, model: ProtocolModel)
         let r : ReadResponse = model.predict_read(addr)
-    end observe
+    end function observe
 end scoreboard ResponseScoreboard
 
 testbench Tb
@@ -3517,12 +3571,12 @@ fn testbench_method_bare_sibling_call_dispatches_through_self() {
     function write_reg(addr: uint<32>, data: uint<32>)
         dut.addr = addr
         dut.wdata = data
-    end write_reg
+    end function write_reg
 
     function program_defaults()
         write_reg(0x1000, 0)
         write_reg(0x1004, 1)
-    end program_defaults
+    end function program_defaults
 end testbench Tb
 
 impl BareSiblingTestbenchCallTest for Tb
@@ -3534,12 +3588,12 @@ end impl BareSiblingTestbenchCallTest"#,
     .unwrap();
     let cpp = cpp_tb::emit(&parsed).expect("emit");
     assert!(
-        cpp.contains("Tb_write_reg(self, 0x1000, 0)")
-            && cpp.contains("Tb_write_reg(self, 0x1004, 1)"),
+        cpp.contains("Tb_write_reg(self, ((int64_t)(0x1000)), 0)")
+            && cpp.contains("Tb_write_reg(self, ((int64_t)(0x1004)), 1)"),
         "testbench sibling calls should dispatch through self; got:\n{cpp}"
     );
     assert!(
-        !cpp.contains("write_reg(0x1000, 0)") && !cpp.contains("write_reg(0x1004, 1)"),
+        !cpp.contains("write_reg(((int64_t)(0x1000)), 0)") && !cpp.contains("write_reg(((int64_t)(0x1004)), 1)"),
         "testbench sibling calls must not emit as bare C++ calls; got:\n{cpp}"
     );
 }
@@ -3550,11 +3604,11 @@ fn transactor_method_bare_sibling_call_dispatches_through_self() {
         r#"transactor HelperTransactor
     function write_value(data: uint<32>)
         last = data
-    end write_value
+    end function write_value
 
     function program_defaults()
         write_value(7)
-    end program_defaults
+    end function program_defaults
 
     last : uint<32> default 0
 end transactor HelperTransactor
@@ -3588,12 +3642,12 @@ fn transactor_always_on_bare_call_to_when_active_sibling_errors_for_passive_back
         r#"transactor HelperTransactor
     function outer()
         active_only()
-    end outer
+    end function outer
 
     when active
         function active_only()
             last = 1
-        end active_only
+        end function active_only
     end when
 
     last : uint<32> default 0
@@ -3627,11 +3681,11 @@ fn scoreboard_method_bare_sibling_call_dispatches_through_self() {
 
     function bump()
         count = count + 1
-    end bump
+    end function bump
 
     function observe()
         bump()
-    end observe
+    end function observe
 end scoreboard Score
 
 testbench Tb
@@ -3714,7 +3768,7 @@ scoreboard GlobalScoreboard
         err.got = got
         err.expected = expected
         errors.push(err)
-    end record_error
+    end function record_error
 end scoreboard GlobalScoreboard
 
 testbench Tb
@@ -3770,7 +3824,7 @@ end test T"#,
         .find("_harc_eval_posedge(dut);")
         .expect("expected posedge eval inside loop");
     let service_pos = body
-        .find("for (auto& _svc : _post_eval_services) _svc();")
+        .find("for (auto& _svc : _post_eval_services) { _svc(); harc_rt::cancellation_point(); }")
         .expect("expected post-eval services inside loop");
     let tick_pos = body
         .find("sched.tick();")
@@ -3960,7 +4014,7 @@ end test KeepTest"#,
     let cpp = cpp_tb::emit(&parsed).expect("emit");
     // Z3 block emitted even though there's no `with`.
     assert!(
-        cpp.contains("z3::context _ctx;") && cpp.contains("z3::solver _s(_ctx);"),
+        cpp.contains("HarcZ3ContextLease _harc_ctx_lease(") && cpp.contains("auto& _s = _harc_ctx_lease.solver();"),
         "bare randomize on a keep-bearing txn should still emit the Z3 block; got:\n{cpp}"
     );
     // The keep constraints are added to the solver — len in [1..16]
@@ -4267,7 +4321,7 @@ end test SeededSolverTest"#,
     );
     assert!(
         cpp.contains("uint64_t _pref_")
-            && cpp.contains("_s.add(_z_val == harc_z3_bv_value(_ctx, _pref_")
+            && cpp.contains("_harc_preferences.push_back(_z_val == harc_z3_bv_value(_ctx, _pref_")
             && cpp.contains("harc_rt::random::HarcSolverRetryPolicy _harc_rt_retry_policy;")
             && cpp.contains("harc_rt::random::harc_retry_without_preferences(")
             && cpp.contains("harc_rt::random::harc_retry_without_unique_history(")
@@ -4551,7 +4605,7 @@ end test SignedWideMixedSolverTest"#,
             && cpp.contains("_z_delta >= harc_z3_bv_signed_value(_ctx, ")
             && cpp.contains(", 128, 256)")
             && cpp.contains("_z_delta <= harc_z3_bv_signed_value(_ctx, ")
-            && cpp.contains("_s.add(_z_delta == harc_z3_bv_signed_value(_ctx, _pref")
+            && cpp.contains("_harc_preferences.push_back(_z_delta == harc_z3_bv_signed_value(_ctx, _pref")
             && cpp.contains(", 128, 256));"),
         "signed wide fields in a wider solver block should sign-extend domain bounds and preferences; got:\n{cpp}",
     );
@@ -4720,7 +4774,7 @@ end test UniqueTest"#,
     .unwrap();
     let cpp = cpp_tb::emit(&parsed).expect("emit");
     assert!(
-        cpp.contains("z3::solver _s(_ctx);")
+        cpp.contains("auto& _s = _harc_ctx_lease.solver();")
             && cpp.contains(
                 "for (auto _v : harc_rt::random::harc_unique_values(ctx.rng.unique.get<uint64_t>("
             )
@@ -4815,7 +4869,7 @@ test BareUniqueTest
     end run
 end test BareUniqueTest"#;
     let cpp = v1_cpp(src);
-    assert!(cpp.contains("z3::solver _s(_ctx);"), "{cpp}");
+    assert!(cpp.contains("auto& _s = _harc_ctx_lease.solver();"), "{cpp}");
     assert!(!cpp.contains("harc_unique_values("), "{cpp}");
     assert!(!cpp.contains("harc_unique_clear("), "{cpp}");
     assert!(!cpp.contains("harc_unique_remember("), "{cpp}");
@@ -5280,8 +5334,17 @@ end test BlockingRandomizeTest"#,
     );
 }
 
+/// LEGACY v1 BEHAVIOUR — NOT THE CURRENT LANGUAGE RULE. `cpp_tb::emit` is
+/// the deprecated v1 native emitter, which still rejects a field of a local
+/// record `let` (`other.len`) in a queued `randomize ... with`. spec §4.4
+/// (owner decision D13 follow-up) supersedes that: a scalar field of a local
+/// record `let` is a snapshot captured at the call. The TB-IR backend
+/// implements the current rule, pinned by
+/// `tests/cover_solver_value_e2e.rs::queued_randomize_captures_record_let_fields_at_each_call`
+/// and `tests/tbir_cover_solver_shapes.rs::queued_randomize_captures_record_let_fields_but_not_dut_state`.
+/// v1 is not being fixed; this test only pins what it does today.
 #[test]
-fn randomize_rejects_runtime_state_dependencies_by_mode() {
+fn legacy_v1_randomize_rejects_runtime_state_dependencies_by_mode() {
     let queued = parse_source(
         r#"transaction T
     len : uint<8>
@@ -5333,8 +5396,16 @@ end test BlockingRuntimeDepTest"#,
     );
 }
 
+/// LEGACY v1 BEHAVIOUR — NOT THE CURRENT LANGUAGE RULE. `cpp_tb::emit` is
+/// the deprecated v1 native emitter, which still rejects a scalar `let` in
+/// a queued `randomize ... with`. spec §4.4 (owner decision D13) supersedes
+/// that: a queued randomize captures any scalar local's value at the call.
+/// The TB-IR backend implements the current rule, pinned by
+/// `tests/cover_solver_value_e2e.rs::queued_randomize_captures_scalar_let_snapshots_at_each_call`
+/// and `tests/tbir_cover_solver_shapes.rs::queued_randomize_captures_scalar_snapshots`.
+/// v1 is not being fixed; this test only pins what it does today.
 #[test]
-fn blocking_randomize_snapshots_scalar_let_dependencies() {
+fn legacy_v1_queued_randomize_rejects_scalar_let_but_blocking_snapshots_it() {
     let queued = parse_source(
         r#"transaction T
     len : uint<8>
@@ -5632,6 +5703,35 @@ end test SignedKeepTest"#,
 }
 
 #[test]
+fn signed_keep_modulo_uses_bvsrem() {
+    let parsed = parse_source(
+        r#"transaction T
+    a : sint<64>
+    b : sint<64>
+    keep a % b == -2
+end transaction T
+
+test SignedModuloKeepTest
+    let dut : DummyDut
+    run
+        let t : T
+        randomize(t)
+    end run
+end test SignedModuloKeepTest"#,
+    )
+    .unwrap();
+    let cpp = cpp_tb::emit(&parsed).expect("emit");
+    assert!(
+        cpp.contains("z3::srem(_z_a, _z_b)"),
+        "signed modulo constraints must use bvsrem, not z3's bvsmod `%` overload; got:\n{cpp}"
+    );
+    assert!(
+        !cpp.contains("_z_a % _z_b"),
+        "signed modulo constraints must not use z3::expr `%` overload; got:\n{cpp}"
+    );
+}
+
+#[test]
 fn enum_fields_get_solver_domain_constraints() {
     let parsed = parse_source(
         r#"enum Color { RED, GREEN, BLUE }
@@ -5780,9 +5880,9 @@ end test WhenSubtypeFieldTest"#,
     assert!(
         cpp.contains("uint64_t wdata = 0;")
             && cpp.contains("uint64_t rdata = 0;")
-            && cpp.contains("if (t.op == 0) {   // active when-subtype field rdata")
+            && cpp.contains("if (_m.eval(_z_op == _ctx.bv_val((uint64_t)0, 64), true).is_true()) {   // active when-subtype field rdata")
             && cpp.contains("t.rdata = _val_rdata;")
-            && cpp.contains("if (t.op == 1) {   // active when-subtype field wdata")
+            && cpp.contains("if (_m.eval(_z_op == _ctx.bv_val((uint64_t)1, 64), true).is_true()) {   // active when-subtype field wdata")
             && cpp.contains("t.wdata = _val_wdata;"),
         "when subtype fields should exist but assign only under their active guard; got:\n{cpp}",
     );
@@ -5856,7 +5956,7 @@ end test UnsatOriginDiagnosticTest"#,
                 "sim_log_line(\"FAIL\", \"%s\", _harc_rt_status.message ? _harc_rt_status.message : \"randomize(t) with: constraint UNSAT\");"
             )
             && cpp.contains("randomize(t) with: constraint UNSAT")
-            && cpp.contains("z3::context _ctx;"),
+            && cpp.contains("HarcZ3ContextLease _harc_ctx_lease("),
         "UNSAT should construct a runtime status while preserving inline Z3 and message; got:\n{cpp}",
     );
     assert!(
@@ -5893,7 +5993,7 @@ end test WhenSubtypeRangeAttrTest"#,
     .unwrap();
     let cpp = cpp_tb::emit(&parsed).expect("emit");
     assert!(
-        cpp.contains("_s.add(!(_z_op == _ctx.bv_val((uint64_t)1, 64)) || z3::uge(_z_wdata, _ctx.bv_val((uint64_t)8, 64)) && z3::ule(_z_wdata, _ctx.bv_val((uint64_t)15, 64)));")
+        cpp.contains("_harc_guarded.push_back(!(_z_op == _ctx.bv_val((uint64_t)1, 64)) || z3::uge(_z_wdata, _ctx.bv_val((uint64_t)8, 64)) && z3::ule(_z_wdata, _ctx.bv_val((uint64_t)15, 64)));")
             && !cpp.contains("_s.add(z3::uge(_z_wdata, _ctx.bv_val((uint64_t)8, 64)) && z3::ule(_z_wdata, _ctx.bv_val((uint64_t)15, 64)));"),
         "when subtype [range] attributes should only constrain the active branch; got:\n{cpp}",
     );
@@ -5928,7 +6028,7 @@ end test WhenSubtypeListFieldTest"#,
     let cpp = cpp_tb::emit(&parsed).expect("emit");
     assert!(
         cpp.contains("std::vector<uint64_t> items = {};")
-            && cpp.contains("if (t.enabled) {   // active when-subtype field items")
+            && cpp.contains("if (_m.eval(_z_enabled != _ctx.bv_val((uint64_t)0, 64), true).is_true()) {   // active when-subtype field items")
             && cpp.contains("t.items.resize((size_t)_raw_items_len);")
             && cpp.contains("t.items[0] = (uint64_t)_raw_items_0;"),
         "when subtype list fields should exist but assign only under their active guard; got:\n{cpp}",
@@ -6219,7 +6319,33 @@ fn all_fixtures_emit_cleanly() {
             Ok(m) => m,
             Err(_) => parsed.clone(),
         };
-        match cpp_tb::emit(&to_emit) {
+        let result = cpp_tb::emit(&to_emit);
+        // The opt-in SV runtime test exercises this fixture. Legacy v1 must
+        // reject the arithmetic shift instead of emitting a different shift.
+        if name == "sv_integer_arithmetic_shift_test.harc" {
+            match result {
+                Err(e) if e.0.contains("`>>>` requires --integer-semantics sv") => {}
+                Err(e) => failures.push(format!("[emit] {name}: unexpected rejection: {}", e.0)),
+                Ok(_) => failures.push(format!("[emit] {name}: v1 unexpectedly accepted >>>")),
+            }
+            continue;
+        }
+        // These fixtures exercise explicit handles in TB-IR. The retiring
+        // v1 backend must reject them rather than silently emit value copies.
+        if matches!(
+            name,
+            "component_ref_handles_test.harc"
+                | "component_ref_mt_test.harc"
+                | "const_ref_test.harc"
+        ) {
+            match result {
+                Err(e) if e.0.contains("component refs require --codegen tbir") => {}
+                Err(e) => failures.push(format!("[emit] {name}: unexpected rejection: {}", e.0)),
+                Ok(_) => failures.push(format!("[emit] {name}: v1 unexpectedly accepted refs")),
+            }
+            continue;
+        }
+        match result {
             Ok(_) => emitted += 1,
             // Fixtures that legitimately error (no test / no sim impl /
             // missing DUT) are skipped silently — those error paths
@@ -7031,7 +7157,7 @@ transactor ProtocolModel
         r.matched = 1
         r.data = addr + 16
         return r
-    end predict_read
+    end function predict_read
 end transactor ProtocolModel
 
 testbench Tb
@@ -7420,7 +7546,7 @@ test A
     let user : ProbeUser
     run
         let before : uint<32> = user.read_probe()
-        user.force_probe(before + 1)
+        user.force_probe(before +% 1)
         user.release_probe()
     end run
 end test A
@@ -7448,6 +7574,36 @@ end test B"#,
     assert!(all_cpp.contains(accessor), "{all_cpp}");
     assert!(all_cpp.contains(&format!("{accessor}_drv")), "{all_cpp}");
     assert!(all_cpp.contains(&format!("{accessor}_en")), "{all_cpp}");
+}
+
+#[test]
+fn v1_common_split_readonly_method_signatures_agree() {
+    let source = r#"
+agent Counter
+    count : uint<32>
+    readonly function read() -> uint<32>
+        return count
+    end function read
+end agent Counter
+test Readonly
+    let dut : Top
+    let counter : Counter
+    run
+        assert counter.read() == 0
+    end run
+end test Readonly
+"#;
+    let parsed = parse_source(source).unwrap();
+    let merged = merge::merge_for_sim(vec![parsed], None).unwrap();
+    let emitted =
+        cpp_tb::emit_common_split(&merged, cpp_tb::EmitOpts::default(), "suite__", &[]).unwrap();
+    let output = emitted
+        .files
+        .iter()
+        .map(|file| file.contents.as_str())
+        .collect::<String>();
+    assert!(output.contains("Counter_read(const Counter& self);"));
+    assert!(output.contains("HarcSuiteGlue::Counter_read(const Counter& self)"));
 }
 
 #[test]
@@ -7545,7 +7701,7 @@ test A
     run
         user.chip = dut
         let before : uint<32> = user.read_probe()
-        user.force_probe(before + 1)
+        user.force_probe(before +% 1)
         user.release_probe()
     end run
 end test A
@@ -8078,10 +8234,11 @@ end impl T"#,
     )
     .unwrap();
     let cpp = cpp_tb::emit(&parsed).expect("emit");
-    // Plain `(uint64_t)(...)` widening — no mask, no shift.
+    // Known source widths are normalized before widening so signed carrier
+    // padding cannot leak into a zero-extension.
     assert!(
-        cpp.contains("(uint64_t)(") && !cpp.contains("0xFFFFFFFFULL"),
-        "expected plain widening cast for zext; got:\n{cpp}",
+        cpp.contains("harc_rt::harc_trunc_u128") && cpp.contains(", 8)))"),
+        "expected source-width normalization for zext; got:\n{cpp}",
     );
 }
 
@@ -9048,6 +9205,88 @@ end test T"#,
 }
 
 #[test]
+fn regblock_frontdoor_write_evaluates_rhs_once_for_mirror_and_bus() {
+    let parsed = parse_source(
+        r#"extern function next_value() -> uint<32>
+
+bus B
+    handshake_channel ch: send kind: valid_ready
+        data: uint<32>;
+    end handshake_channel ch
+end bus B
+
+transactor H bound to B
+end transactor H
+
+regblock R via H width 32
+    register A @ 0x00 access rw
+end regblock R
+
+test T
+    let dut : SomeDut
+    let bus : B = bind dut
+    let helper : H active = bind bus
+    let regs : R = bind helper
+    run
+        regs.A = next_value()
+    end run
+end test T"#,
+    )
+    .unwrap();
+    let merged = merge::merge_for_sim(vec![parsed], None).expect("merge");
+    let cpp = cpp_tb::emit(&merged).expect("emit");
+    assert_eq!(
+        cpp.matches("::next_value()").count(),
+        1,
+        "RHS must be snapshotted once:\n{cpp}"
+    );
+    assert!(cpp.contains("auto __harc_ral_write_value_"));
+}
+
+#[test]
+fn addrmap_frontdoor_write_evaluates_rhs_once_for_mirror_and_bus() {
+    let parsed = parse_source(
+        r#"extern function next_value() -> uint<32>
+
+bus B
+    handshake_channel ch: send kind: valid_ready
+        data: uint<32>;
+    end handshake_channel ch
+end bus B
+
+transactor H bound to B
+end transactor H
+
+regblock R via H width 32
+    register A @ 0x00 access rw
+end regblock R
+
+addrmap M via H
+    instance r : R @ 0x100
+end addrmap M
+
+test T
+    let dut : SomeDut
+    let bus : B = bind dut
+    let helper : H active = bind bus
+    let chip : M = bind helper
+    run
+        chip.r.A = next_value()
+    end run
+end test T"#,
+    )
+    .unwrap();
+    let merged = merge::merge_for_sim(vec![parsed], None).expect("merge");
+    let cpp = cpp_tb::emit(&merged).expect("emit");
+    assert_eq!(
+        cpp.matches("::next_value()").count(),
+        1,
+        "RHS must be snapshotted once:\n{cpp}"
+    );
+    assert!(cpp.contains("auto __harc_ral_write_value_"));
+}
+
+#[test]
 fn regblock_record_write_emits_recursion_guard() {
     // record_write callbacks can re-enter the decode block. The
     // codegen wraps each decode in a per-binding depth counter and
@@ -9606,13 +9845,33 @@ end test T"#,
     );
 }
 
-/// A bare integer literal is not a narrowing source: v1 must not reject
-/// `let b : uint<8> = 300` while TB-IR (which types a bare literal as
-/// widthless) accepts it. Reverting the exclusion re-introduces exactly
-/// that accepted-set divergence, silently.
+/// A bare integer literal is not a WIDTH narrowing source: v1 must not
+/// reject `let z : uint<0> = 0`-style initializers by literal width. Under
+/// strict fit (owner decision, R16 review) TB-IR checks the literal's VALUE
+/// instead: `let b : uint<8> = 300` is a TB-IR error, which the deprecated
+/// v1 backend does not diagnose.
 #[test]
 fn a_bare_literal_initializer_is_not_a_narrowing_error() {
-    for src in [
+    let merged = |src: &str| {
+        let parsed = parse_source(src).expect("parses");
+        merge::merge_for_sim(vec![parsed], None).expect("merge")
+    };
+    let fits = merged(
+        r#"test T
+    let dut : Top
+    run
+        let z : uint<0> = 0
+        let b : uint<8> = 255
+        log(info, "${z} ${b}")
+    end run
+end test T"#,
+    );
+    assert!(cpp_tb::emit(&fits).is_ok(), "v1 accepts fitting literals");
+    assert!(
+        harc::ir::lower::lower_program(&fits).is_ok(),
+        "TB-IR accepts fitting literals"
+    );
+    let misfit = merged(
         r#"test T
     let dut : Top
     run
@@ -9620,25 +9879,19 @@ fn a_bare_literal_initializer_is_not_a_narrowing_error() {
         log(info, "${b}")
     end run
 end test T"#,
-        r#"test T
-    let dut : Top
-    run
-        let z : uint<0> = 0
-        log(info, "${z}")
-    end run
-end test T"#,
-    ] {
-        let parsed = parse_source(src).expect("parses");
-        let merged = merge::merge_for_sim(vec![parsed], None).expect("merge");
-        assert!(
-            cpp_tb::emit(&merged).is_ok(),
-            "v1 must accept a bare-literal initializer, as TB-IR does"
-        );
-        assert!(
-            harc::ir::lower::lower_program(&merged).is_ok(),
-            "TB-IR must accept it too — the two accepted sets have to match"
-        );
-    }
+    );
+    assert!(
+        cpp_tb::emit(&misfit).is_ok(),
+        "v1 (deprecated) does not judge a literal's value"
+    );
+    let err = harc::ir::lower::lower_program(&misfit)
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+    assert!(
+        err.contains("does not fit"),
+        "TB-IR applies strict fit: {err}"
+    );
 }
 
 /// `probe_widths` is keyed by bare probe name, so the wrap-operand lookup
@@ -9717,8 +9970,8 @@ end test T"#;
         .map(|e| e.to_string())
         .unwrap_or_default();
     assert!(
-        tbir.contains("narrows"),
-        "TB-IR must reject it too; got: {tbir}"
+        tbir.contains("does not fit") && tbir.contains("80-bit"),
+        "TB-IR must reject it too (strict fit); got: {tbir}"
     );
 }
 
@@ -10302,17 +10555,13 @@ end test T"#;
     );
 }
 
-// ── harc#551: backend subset gaps, pinned so they stay declared ──────
+// ── Legacy-backend diagnostic contracts retained until native deletion ──
 
-/// The exact strings `tests/run_emit_parity.sh` greps to decide that a
-/// TB-IR rejection is a real escape hatch rather than a divergence. Five
-/// diagnostics name `--codegen v1` and only these two mean "use v1
-/// instead"; the other three say v1 is broken on the construct. If a
-/// rendering here changes wording, the gate silently reclassifies a
-/// declared gap as a divergence (spurious red) — so pin the phrases, not
-/// merely the flag.
+/// Pin the legacy escape-hatch wording while `--codegen v1` remains a
+/// supported CLI option. The native-emitter deletion batch removes this
+/// diagnostic contract together with the route.
 #[test]
-fn the_escape_hatch_phrases_the_parity_gate_greps_are_stable() {
+fn the_legacy_escape_hatch_phrase_is_stable() {
     // Pin the diagnostic class directly. A concrete source gap is a poor
     // rendering fixture because successful burn-down intentionally makes
     // each such program stop producing this error.
@@ -10323,7 +10572,7 @@ fn the_escape_hatch_phrases_the_parity_gate_greps_are_stable() {
     .to_string();
     assert!(
         err.contains("re-run with `--codegen v1`"),
-        "run_emit_parity.sh greps this exact phrase; got: {err}"
+        "legacy escape-hatch wording changed: {err}"
     );
 }
 
@@ -10354,12 +10603,8 @@ end test WideShiftHatch"#;
     );
 }
 
-/// The other side of the same contract: a `NotImplemented` rendering must
-/// NOT look like an escape hatch. All three of its clauses mention
-/// `--codegen v1`, and two of them mean v1 accepts the construct and
-/// produces bad output — the shape the gate most needs to flag. An
-/// earlier version of the gate matched the bare flag and auto-exempted
-/// exactly these.
+/// The other side of the same diagnostic contract: a `NotImplemented`
+/// rendering must not look like an escape hatch while v1 remains reachable.
 #[test]
 fn a_not_implemented_rendering_is_not_mistakable_for_an_escape_hatch() {
     let src = r#"test NotImpl
@@ -10385,9 +10630,7 @@ end test NotImpl"#;
     );
     assert!(
         !err.contains("re-run with `--codegen v1`"),
-        "a NotImplemented rendering must not carry the escape-hatch phrase, or \
-         the parity gate will exempt a case where v1's output is known bad; \
-         got: {err}"
+        "a NotImplemented rendering must not carry the escape-hatch phrase: {err}"
     );
 }
 
@@ -10682,7 +10925,7 @@ end test T"#,
 #[test]
 fn derived_signed_and_boolean_constants_reach_both_constraint_paths() {
     let src = r#"const BASE : uint<8> = 2
-const LIMIT : uint<8> = BASE + 3
+const LIMIT : uint<8> = (BASE as uint<8>) +% 3
 const NEG : sint<8> = -1
 const ENABLE : bool = LIMIT == 5
 
@@ -12404,7 +12647,7 @@ fn real_conditions_still_emit_after_the_bool_position_check() {
         ),
         (
             "(len << 2) == 0",
-            "(_z_len << _ctx.bv_val((uint64_t)2, 64)) == _ctx.bv_val((uint64_t)0, 64)",
+            "z3::shl(_z_len, _ctx.bv_val((uint64_t)2, 64))",
         ),
         ("len == 3", "_s.add(_z_len == _ctx.bv_val((uint64_t)3, 64))"),
         ("len != 3", "_s.add(_z_len != _ctx.bv_val((uint64_t)3, 64))"),
@@ -12448,6 +12691,40 @@ fn real_conditions_still_emit_after_the_bool_position_check() {
         tbir_constraint_snippets(&src)
             .unwrap_or_else(|e| panic!("`keep {c}` must still lower under tbir: {e}"));
     }
+}
+
+#[test]
+fn native_constraint_shifts_use_z3_bitvector_operations_and_lhs_signedness() {
+    let cpp = v1_cpp(
+        r#"transaction ShiftTxn
+    u : uint<64>
+    s : sint<64>
+    count : sint<64>
+end transaction ShiftTxn
+test ShiftTest
+    let dut : Top
+    run
+        let t : ShiftTxn
+        randomize(t) with
+            (t.u << t.count) == 0
+            (t.u >> t.count) == 0
+            (t.s >> t.count) == 0
+        end randomize
+    end run
+end test ShiftTest"#,
+    );
+    assert!(
+        cpp.contains("z3::shl(_z_u, _z_count)"),
+        "left shifts must use the Z3 bit-vector API; got:\n{cpp}"
+    );
+    assert!(
+        cpp.contains("z3::lshr(_z_u, _z_count)"),
+        "unsigned left operands must use logical right shift even with a signed count; got:\n{cpp}"
+    );
+    assert!(
+        cpp.contains("z3::ashr(_z_s, _z_count)"),
+        "signed left operands must use arithmetic right shift; got:\n{cpp}"
+    );
 }
 
 /// `a in b` on a scalar lowers to `a == b`, and that `==` is NOT the
@@ -13052,34 +13329,34 @@ end test StableB"#,
     let expected = vec![
         (
             "stable__suite_api.hpp".to_string(),
-            "4237b3f3b2853442".to_string(),
+            "3529f8cc261de7e8".to_string(),
         ),
         (
             "stable__runtime.cpp".to_string(),
-            "495936ca4b623b22".to_string(),
+            "a525647738d791c9".to_string(),
         ),
         (
             "stable__test_StableA.cpp".to_string(),
-            "1632a097e00d7c13".to_string(),
+            "b2f3d94c0da2cf0f".to_string(),
         ),
         (
             "stable__test_StableB.cpp".to_string(),
-            "239f904edff78e1d".to_string(),
+            "b7e8d780fc9cfb61".to_string(),
         ),
         (
             "stable__registry.cpp".to_string(),
-            "c95b048a7ce9c726".to_string(),
+            "ddb7a1a07b01f550".to_string(),
         ),
     ];
     assert_eq!(actual, expected);
-    assert_eq!(output.interface_abi, "cf7a0e061cc46270");
+    assert_eq!(output.interface_abi, "77237f3408077687");
     assert_eq!(output.build_profile, "f11cada50936fa42");
     assert_eq!(
         output
             .artifact_plan
             .render_manifest(&output.interface_abi, &output.build_profile)
             .expect("render stable manifest"),
-        "{\"schema_version\":1,\"interface_abi\":\"cf7a0e061cc46270\",\"build_profile\":\"f11cada50936fa42\",\"tests\":[\"StableA\",\"StableB\"],\"artifacts\":[\"stable__suite_api.hpp\",\"stable__runtime.cpp\",\"stable__test_StableA.cpp\",\"stable__test_StableB.cpp\",\"stable__registry.cpp\",\"harc_thread_rt.h\",\"harc_random_rt.h\",\"harc_queue_rt.h\",\"harc_trace_rt.h\",\"harc_log_rt.h\",\"harc_z3_rt.h\"]}\n"
+        "{\"schema_version\":1,\"interface_abi\":\"77237f3408077687\",\"build_profile\":\"f11cada50936fa42\",\"tests\":[\"StableA\",\"StableB\"],\"artifacts\":[\"stable__suite_api.hpp\",\"stable__runtime.cpp\",\"stable__test_StableA.cpp\",\"stable__test_StableB.cpp\",\"stable__registry.cpp\",\"harc_thread_rt.h\",\"harc_random_rt.h\",\"harc_queue_rt.h\",\"harc_trace_rt.h\",\"harc_log_rt.h\",\"harc_z3_rt.h\"]}\n"
     );
 }
 
@@ -13229,4 +13506,137 @@ end test EmptyPrefix"#,
         ]
     );
     assert_eq!(output.artifact_plan.manifest_filename(), "artifacts.json");
+}
+
+#[test]
+fn disabled_reports_guard_argument_expressions() {
+    let src = r#"
+test T
+    let dut : Top
+    run
+        let value : uint<32> = 7
+        log(debug, "debug ${value}")
+        log(info, "info ${value}", verbosity=FULL)
+        log(warn, "warning")
+    end run
+end test T
+"#;
+    let parsed = parse_source(src).expect("parse");
+    let merged = merge::merge_for_sim(vec![parsed], None).expect("merge");
+    let prog = harc::ir::lower::lower_program(&merged).expect("lower");
+    let cpp = tbir::emit(&prog, &merged, &cpp_tb::EmitOpts::default()).expect("emit");
+    for sev in ["DEBUG", "INFO"] {
+        let guard = format!("if (harc_rt::log::harc_log_enabled(\"{sev}\")) {{");
+        let call = format!("sim_log_line(\"{sev}\",");
+        let start = cpp.find(&guard).expect("guard");
+        let body = &cpp[start..];
+        assert!(body.find(&call).unwrap() < body.find('}').unwrap(), "{body}");
+    }
+    assert!(!cpp.contains("harc_log_enabled(\"WARN\")"));
+}
+
+#[test]
+fn native_logging_uses_attributes_and_wide_cycles() {
+    let source = parse_source(r#"
+test T
+    let dut : Top
+    run
+        log(debug, "message", verbosity=LOW, id="DRV")
+    end run
+end test T
+"#).expect("parse");
+    let cpp = cpp_tb::emit(&source).expect("emit");
+    assert!(cpp.contains("uint64_t cycle_count = 0;"));
+    assert!(cpp.contains("HarcLogAttrScope _harc_log_attrs(0, \"DRV\")"));
+    assert!(cpp.contains("if (harc_rt::log::harc_log_enabled(\"DEBUG\"))"));
+}
+
+#[test]
+fn persistent_solver_keeps_static_base_outside_dynamic_scope() {
+    let parsed = parse_source(include_str!("../benchmarks/solver_context_reuse/benchmark.harc"))
+        .expect("parse constrained benchmark");
+    let program = harc::ir::lower::lower_program(&parsed).expect("lower");
+    let cpp = tbir::emit(&program, &parsed, &cpp_tb::EmitOpts::default()).expect("emit");
+    let static_keep = cpp.find("_s.add(_z_a + _z_b ==").expect("static keep");
+    let call_scope = cpp.find("HarcZ3SolverCall _harc_solver_call(").expect("call scope");
+    let captured_bound = cpp.find("_ctx.bv_val((uint64_t)(limit)").expect("captured bound");
+    assert!(static_keep < call_scope && call_scope < captured_bound, "{cpp}");
+    assert_eq!(cpp[..call_scope].matches("if (_harc_ctx_lease.initializing())").count(), 3);
+    assert_eq!(cpp.matches("HarcZ3SolverCall _harc_solver_call(").count(), 1);
+}
+
+#[test]
+fn extended_static_bases_keep_pins_and_guard_application_in_the_call() {
+    let emit = |source: &str| {
+        let parsed = parse_source(source).expect("parse benchmark");
+        let program = harc::ir::lower::lower_program(&parsed).expect("lower");
+        tbir::emit(&program, &parsed, &cpp_tb::EmitOpts::default()).expect("emit")
+    };
+    let lists = emit(include_str!("../benchmarks/extended_static_reuse/lists.harc"));
+    let scope = lists.find("HarcZ3SolverCall _harc_solver_call(").unwrap();
+    let unrolled = lists.find("_s.add(z3::ule(_z_items_len, _ctx.bv_val((uint64_t)0,").unwrap();
+    assert!(unrolled < scope, "bounded foreach clauses must be initialized before the call");
+    let pinned = emit(include_str!("../benchmarks/extended_static_reuse/pinned.harc"));
+    let scope = pinned.find("HarcZ3SolverCall _harc_solver_call(").unwrap();
+    assert!(pinned.find("_s.add(_z_a + _z_b ==").unwrap() < scope);
+    assert!(pinned.find("_s.add(_z_mode == harc_z3_bv_value").unwrap() > scope);
+    let guarded = emit(include_str!("../benchmarks/extended_static_reuse/guarded.harc"));
+    let scope = guarded.find("HarcZ3SolverCall _harc_solver_call(").unwrap();
+    let discriminator = guarded.find("auto _when_r = _s.check();").unwrap();
+    assert!(guarded.find("_harc_guarded.push_back(").unwrap() < scope);
+    assert!(scope < discriminator);
+    assert!(discriminator < guarded.find("_s.add(_harc_ctx_lease.guarded_assertions());").unwrap());
+}
+
+fn v1_captured_constraint_source(field_type: &str, condition: &str) -> String {
+    format!(
+        r#"enum CaptureMode {{ A, B }}
+transaction Inner
+    flag : {field_type}
+end transaction Inner
+transaction Capture
+    flag : {field_type}
+    inner : Inner
+end transaction Capture
+transaction Req
+    flag : bool
+end transaction Req
+test CapturePredicate
+    let dut : Top
+    run
+        let c : Capture
+        let p : Req
+        blocking randomize(p) with
+            {condition}
+        end randomize
+    end run
+end test CapturePredicate"#
+    )
+}
+
+#[test]
+fn v1_captured_flag_predicates_use_declared_field_types() {
+    for field_type in ["bool", "uint<1>"] {
+        for field in ["c.flag", "c.inner.flag"] {
+            let cpp = v1_cpp(&v1_captured_constraint_source(field_type, field));
+            assert!(
+                cpp.contains(&format!("_s.add(_ctx.bool_val((bool)({field})))")),
+                "captured {field_type} {field} must be a Z3 Boolean:\n{cpp}"
+            );
+        }
+    }
+    for field_type in ["uint<8>", "sint<1>", "CaptureMode"] {
+        for field in ["c.flag", "c.inner.flag"] {
+            let error = v1_emit_err(&v1_captured_constraint_source(field_type, field));
+            assert!(
+                error.contains(&format!("`{field}` is a value, not a condition")),
+                "captured {field_type} {field} must not be coerced to bool: {error}"
+            );
+        }
+    }
+    let error = v1_emit_err(&v1_captured_constraint_source("bool", "c.missing"));
+    assert!(
+        error.contains("unknown captured field `c.missing`"),
+        "{error}"
+    );
 }

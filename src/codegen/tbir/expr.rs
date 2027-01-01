@@ -2,10 +2,9 @@
 
 use crate::codegen::emission::EmitError;
 use crate::ir::{
-    BinOp, CallTarget, Expr, FmtArg, FunctionId, PortRef, TbFunction, UnOp, WidthCastKind,
+    BinOp, CallTarget, Expr, FmtArg, FunctionId, PortRef, Stmt, TbFunction, UnOp, WidthCastKind,
 };
 use std::collections::{BTreeSet, HashMap};
-use std::fmt::Write as _;
 
 #[derive(Clone, Debug)]
 pub(super) struct TestbenchComponentRenderBinding {
@@ -633,6 +632,13 @@ pub(super) fn probe_read_accessor(cx: &ECx<'_>, p: &PortRef) -> Result<String, E
 }
 
 pub(super) fn port_read(cx: &ECx<'_>, p: &PortRef) -> Result<String, EmitError> {
+    if cx.func.sv_assignments.is_some() {
+        let expr = Expr::Port(p.clone());
+        let ty = port_value_type(cx,p)?;
+        let typed = crate::ir::integer_semantics::resolve(&expr, &|_| ty.clone(), None)
+            .map_err(|e| EmitError(e.to_string()))?;
+        return super::sv_integer::render_sink(&typed, &|leaf| sv_leaf_cpp(cx,leaf));
+    }
     let sig = port_signal(cx, p)?;
     let resolved_type = port_value_type(cx, p)?;
     Ok(match &p.lane {
@@ -751,8 +757,38 @@ pub(super) fn resolve_state_instance(cx: &ECx<'_>, instance: &str) -> Result<Str
     )))
 }
 
+thread_local! {
+    /// Set while rendering the receiver of a `Trunc` to at most 64 bits:
+    /// only the low bits of a `+ - *` chain are observed there, and those
+    /// depend only on the operands' low bits, so the ARCH result-carrier
+    /// promotion (`arch_arithmetic_cpp`) is unnecessary. This keeps a
+    /// wrapping `u64 +% x` a plain 64-bit add. Cleared for any subtree
+    /// that is not itself `+ - *` (a quotient, shift or comparison sees
+    /// the full value).
+    static LOW_BITS_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with `LOW_BITS_ONLY` set to `on`, restoring the previous value.
+fn with_low_bits_only<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    let prev = LOW_BITS_ONLY.with(|c| c.replace(on));
+    let out = f();
+    LOW_BITS_ONLY.with(|c| c.set(prev));
+    out
+}
+
+fn low_bits_only() -> bool {
+    LOW_BITS_ONLY.with(std::cell::Cell::get)
+}
+
 /// Render an IR expression.
 pub(super) fn expr_cpp(cx: &ECx<'_>, e: &Expr) -> Result<String, EmitError> {
+    if low_bits_only() && !matches!(e, Expr::Binary(BinOp::Add | BinOp::Sub | BinOp::Mul, ..)) {
+        return with_low_bits_only(false, || expr_cpp_node(cx, e));
+    }
+    expr_cpp_node(cx, e)
+}
+
+fn expr_cpp_node(cx: &ECx<'_>, e: &Expr) -> Result<String, EmitError> {
     Ok(match e {
         Expr::Literal { value, ty } => match ty {
             crate::ir::IrType::SInt(_) => signed_literal_cpp(*value),
@@ -864,7 +900,23 @@ pub(super) fn expr_cpp(cx: &ECx<'_>, e: &Expr) -> Result<String, EmitError> {
                     method.function,
                 )?;
                 args.push(offset.to_string());
-                format!("({name}.{field} = {helper_ty}_read({}))", args.join(", "))
+                let call = format!("{helper_ty}_read({})", args.join(", "));
+                // A register read is a `uint<W>` value of the register's
+                // own width: a helper whose `read` returns any other type is
+                // masked to `W` bits before the mirror prediction stores it,
+                // exactly as the `let`-bound read path does, so an inline
+                // read and a `let` read of the same register agree.
+                let register_ty =
+                    record_path_type(cx, local.ty.clone(), std::iter::once(field));
+                let call = match register_ty {
+                    Some(crate::ir::IrType::UInt(Some(width)))
+                        if width < 64 && method.ret_ty != register_ty =>
+                    {
+                        format!("(({call}) & {:#x}ULL)", (1u64 << width) - 1)
+                    }
+                    _ => call,
+                };
+                format!("({name}.{field} = {call})")
             } else {
                 format!("{name}.{field}")
             }
@@ -1037,19 +1089,7 @@ pub(super) fn expr_cpp(cx: &ECx<'_>, e: &Expr) -> Result<String, EmitError> {
             // A `self`-rooted path re-roots at the running instance via
             // `self_subst` (self-relative sub-scoreboard read in a body).
             let base = match nested_path {
-                Some(p) if p.first().map(String::as_str) == Some("self") => {
-                    let root = cx.bindings.self_receiver.ok_or_else(|| {
-                        EmitError(format!(
-                            "tbir: self-owned scoreboard read in {} has no typed receiver",
-                            cx.func.name
-                        ))
-                    })?;
-                    std::iter::once(root.to_string())
-                        .chain(p.iter().skip(1).cloned())
-                        .collect::<Vec<_>>()
-                        .join(".")
-                }
-                Some(p) => p.join("."),
+                Some(p) => comp_base_cpp_subst_cx(cx, &crate::ir::ComponentBase::Path(p.clone()))?,
                 None => format!(
                     "{}.{}",
                     cx.bindings.testbench_receiver.ok_or_else(|| {
@@ -1077,6 +1117,9 @@ pub(super) fn expr_cpp(cx: &ECx<'_>, e: &Expr) -> Result<String, EmitError> {
             }
         }
         Expr::Binary(op, a, b) => {
+            if *op == BinOp::Ashr {
+                return Err(EmitError("unresolved `>>>` requires SV integer sizing".into()));
+            }
             // Wide-literal == / != routing: when either operand is a
             // > 128-bit literal, compare word-by-word through
             // `harc_eq_words` (v1's special case — `_harc_u128` would
@@ -1156,6 +1199,16 @@ pub(super) fn expr_cpp(cx: &ECx<'_>, e: &Expr) -> Result<String, EmitError> {
                     });
                 }
             }
+            // ARCH result widths (spec §2.4): `+ - *` produce a wider
+            // value than their operands. When that width crosses the
+            // carrier tier the operands live in (`u64 + 1` is 65 bits), the
+            // operation runs in the result's carrier so the carry is exact.
+            // An unsigned difference is reduced to its result width, so
+            // `uint<8>(1) - uint<8>(255)` is the 9-bit value 258, not a
+            // wrapped 64-bit carrier pattern.
+            if let Some(cpp) = arch_arithmetic_cpp(cx, *op, a, b)? {
+                return Ok(cpp);
+            }
             let mut a_cpp = expr_cpp(cx, a)?;
             let mut b_cpp = expr_cpp(cx, b)?;
 
@@ -1182,10 +1235,36 @@ pub(super) fn expr_cpp(cx: &ECx<'_>, e: &Expr) -> Result<String, EmitError> {
                     | BinOp::BitOr
                     | BinOp::BitXor
             ) {
+                let signed_wide_arithmetic = a_signed
+                    && b_signed
+                    && expr_binary_operand_width(cx, a)
+                        .max(expr_binary_operand_width(cx, b))
+                        .is_some_and(|width| width > 64);
+                if signed_wide_arithmetic {
+                    (a_cpp, b_cpp) = coerce_signed_wide_pair(cx, a, b)?;
+                }
                 (a_cpp, b_cpp) = coerce_unsigned_wide_pair(cx, a, b, a_cpp, b_cpp);
             }
-            let shift_count = shift_count_cpp(cx, b, &b_cpp, a_width.unwrap_or(64));
-            let wide_shift_count = expr_static_width(cx, b).is_some_and(|width| width > 64);
+            // A shift does not widen: its result keeps the left operand's
+            // declared width W (ARCH / IEEE 1800 §11.6.1), so a count >= W
+            // shifts every bit out — `<<` and logical `>>` give 0, an
+            // arithmetic `>>` the sign fill — and a narrow `<<` drops the
+            // bits shifted past W. The > 64-bit tiers' helpers already mask
+            // to W. Below 64 bits W is used only when the left operand's
+            // width is exact (`shift_declared_width`); a width-erased or
+            // arithmetic left operand shifts in its 64-bit carrier.
+            let narrow_width = shift_declared_width(cx, a).filter(|w| *w < 64);
+            let shift_limit = match narrow_width {
+                Some(w) => w,
+                None => a_width.filter(|w| *w > 64).unwrap_or(64),
+            };
+            let shift_count = shift_count_cpp(cx, b, &b_cpp, shift_limit);
+            // A literal count below 64 cannot reach the saturation case, so
+            // the 64-bit tier keeps the plain C++ shift for it.
+            let small_literal_count = matches!(
+                &**b,
+                Expr::Literal { value, ty } if *value < 64 && !matches!(ty, crate::ir::IrType::SInt(_))
+            );
             match op {
                 BinOp::And => format!(
                     "({} && {})",
@@ -1205,13 +1284,20 @@ pub(super) fn expr_cpp(cx: &ECx<'_>, e: &Expr) -> Result<String, EmitError> {
                     let width = a_width.unwrap();
                     format!("harc_rt::harc_shl_u128((_harc_u128)({a_cpp}), (uint64_t)({shift_count}), {width})")
                 }
-                BinOp::Shl if wide_shift_count => {
-                    let width = a_width.unwrap_or(64);
-                    format!(
-                        "((uint64_t)harc_rt::harc_shl_u128((_harc_u128)((uint64_t)({a_cpp})), {shift_count}, {width}))"
-                    )
+                BinOp::Shl if narrow_width.is_some() => {
+                    let width = narrow_width.expect("checked");
+                    if a_signed {
+                        format!("harc_rt::harc_shl_iw((int64_t)({a_cpp}), (uint64_t)({shift_count}), {width})")
+                    } else {
+                        format!("harc_rt::harc_shl_uw((uint64_t)({a_cpp}), (uint64_t)({shift_count}), {width})")
+                    }
                 }
-                BinOp::Shl => format!("(((uint64_t)({a_cpp})) << {shift_count})"),
+                BinOp::Shl if small_literal_count => {
+                    format!("(((uint64_t)({a_cpp})) << {shift_count})")
+                }
+                BinOp::Shl => format!(
+                    "harc_rt::harc_shl_u64((uint64_t)({a_cpp}), (uint64_t)({shift_count}))"
+                ),
                 BinOp::Shr if a_width.is_some_and(|w| w > 128) && a_signed => {
                     let width = a_width.unwrap();
                     format!("harc_rt::harc_wide_ashr(({a_cpp}), {shift_count}, {width})")
@@ -1230,30 +1316,57 @@ pub(super) fn expr_cpp(cx: &ECx<'_>, e: &Expr) -> Result<String, EmitError> {
                     let width = a_width.unwrap();
                     format!("harc_rt::harc_shr_u128((_harc_u128)({a_cpp}), (uint64_t)({shift_count}), {width})")
                 }
-                BinOp::Shr if a_signed && wide_shift_count => {
-                    let width = a_width.unwrap_or(64);
-                    format!(
-                        "((int64_t)harc_rt::harc_ashr_u128((_harc_u128)((uint64_t)({a_cpp})), {shift_count}, {width}))"
-                    )
-                }
-                BinOp::Shr if wide_shift_count => {
-                    let width = a_width.unwrap_or(64);
-                    format!(
-                        "((uint64_t)harc_rt::harc_shr_u128((_harc_u128)((uint64_t)({a_cpp})), {shift_count}, {width}))"
-                    )
-                }
-                BinOp::Shr if a_signed => {
+                BinOp::Shr if a_signed && small_literal_count => {
                     format!("(((int64_t)({a_cpp})) >> {shift_count})")
                 }
-                BinOp::Shr => format!("(((uint64_t)({a_cpp})) >> {shift_count})"),
+                BinOp::Shr if small_literal_count => {
+                    format!("(((uint64_t)({a_cpp})) >> {shift_count})")
+                }
+                BinOp::Shr if narrow_width.is_some() => {
+                    let width = narrow_width.expect("checked");
+                    if a_signed {
+                        format!("harc_rt::harc_ashr_iw((int64_t)({a_cpp}), (uint64_t)({shift_count}), {width})")
+                    } else {
+                        format!("harc_rt::harc_shr_uw((uint64_t)({a_cpp}), (uint64_t)({shift_count}), {width})")
+                    }
+                }
+                BinOp::Shr if a_signed => format!(
+                    "harc_rt::harc_ashr_i64((int64_t)({a_cpp}), (uint64_t)({shift_count}))"
+                ),
+                BinOp::Shr => format!(
+                    "harc_rt::harc_shr_u64((uint64_t)({a_cpp}), (uint64_t)({shift_count}))"
+                ),
+                BinOp::Div | BinOp::Mod if a_signed && b_signed => {
+                    // Signed <= 64-bit (the wide tiers returned above):
+                    // fatal on a zero divisor and on MIN / -1 at the
+                    // operation's declared width. Like a shift, that width
+                    // is the dividend's only when the dividend's width is
+                    // exact (`shift_declared_width`) — widened by an exact
+                    // divisor's; a width-erased dividend (`(x + y) / m`)
+                    // divides in the 64-bit carrier, where only INT64_MIN
+                    // overflows.
+                    let width = shift_declared_width(cx, a)
+                        .map(|aw| aw.max(shift_declared_width(cx, b).unwrap_or(0)))
+                        .unwrap_or(64)
+                        .min(64);
+                    let helper = if matches!(op, BinOp::Div) {
+                        "harc_sdiv_i64"
+                    } else {
+                        "harc_smod_i64"
+                    };
+                    format!("harc_rt::{helper}((int64_t)({a_cpp}), (int64_t)({b_cpp}), {width})")
+                }
+                BinOp::Div => format!("harc_rt::harc_checked_div({a_cpp}, {b_cpp})"),
+                BinOp::Mod => format!("harc_rt::harc_checked_mod({a_cpp}, {b_cpp})"),
                 _ => format!("({a_cpp} {} {b_cpp})", bin_op_cpp(*op)),
             }
         }
         Expr::Unary(op, a) => {
             let width = expr_static_width(cx, a);
+            let signed = expr_is_signed(cx, a);
             let a = expr_cpp(cx, a)?;
             match op {
-                UnOp::BitNot => bit_not_cpp(&a, width),
+                UnOp::BitNot => bit_not_cpp(&a, width, signed),
                 UnOp::BitNotHost => format!("~({a})"),
                 UnOp::Neg if width.is_some_and(|w| w > 128) => {
                     let width = width.unwrap();
@@ -1269,9 +1382,19 @@ pub(super) fn expr_cpp(cx: &ECx<'_>, e: &Expr) -> Result<String, EmitError> {
             // v1 wraps the whole conditional in parens so it cannot
             // bind into a surrounding higher-precedence operator.
             let c = truthy_cpp(cx, c, expr_cpp(cx, c)?);
-            let t_cpp = expr_cpp(cx, t)?;
-            let e2_cpp = expr_cpp(cx, e2)?;
-            let (t_cpp, e2_cpp) = coerce_unsigned_wide_pair(cx, t, e2, t_cpp, e2_cpp);
+            let (t_cpp, e2_cpp) = if expr_is_signed(cx, t) && expr_is_signed(cx, e2) {
+                // A signed scalar above 64 bits is carried as `_harc_u128`
+                // or `HarcWide<N>`, so C++ cannot recover its declared sign
+                // bit when the conditional promotes a narrower arm (and
+                // differently sized `HarcWide` arms have no common type).
+                // Keep the extension in the selected arm to preserve
+                // conditional laziness.
+                coerce_signed_wide_pair(cx, t, e2)?
+            } else {
+                let t_cpp = expr_cpp(cx, t)?;
+                let e2_cpp = expr_cpp(cx, e2)?;
+                coerce_unsigned_wide_pair(cx, t, e2, t_cpp, e2_cpp)
+            };
             format!("({c} ? {t_cpp} : {e2_cpp})")
         }
         Expr::BitSlice { target, hi, lo } => {
@@ -1426,11 +1549,7 @@ pub(super) fn expr_cpp(cx: &ECx<'_>, e: &Expr) -> Result<String, EmitError> {
             kind,
             n,
         } => {
-            let mut recv = comp_base_cpp_subst_cx(cx, base)?;
-            if !subpath.is_empty() {
-                recv.push('.');
-                recv.push_str(&subpath.join("."));
-            }
+            let recv = component_subpath_cpp(cx, base, subpath)?;
             let n = bounded_count_expr_cpp(cx, n, u64::MAX)?;
             let (input_heartbeat, output_heartbeat) =
                 component_idle_heartbeat_fields(cx, base, subpath)?;
@@ -1827,9 +1946,9 @@ fn wide_eq_cpp(
 /// - trunc: ≤64 masks (plain cast at width 64), 65..128 routes through
 ///   `harc_rt::harc_trunc_u128`, wider values through `harc_wide_trunc`.
 /// - zext: scalar cast through 128, then width-normalized `harc_wide_zext`.
-/// - sext: shift-fills (≤64) / `harc_rt::harc_sext_u128` (65..128) when
-///   the source width is known and smaller; wider values use
-///   `harc_wide_sext`.
+/// - sext: shift-fills into a sign-extended `int64_t` value (≤64) /
+///   `harc_rt::harc_sext_u128` (65..128) when the source width is known
+///   and smaller; wider values use `harc_wide_sext`.
 /// - resize: narrows via trunc-shape, widens via plain cast (mask-narrow
 ///   when the source width is unknown); the same choice selects wide
 ///   truncation or zero-extension above 128.
@@ -1840,10 +1959,13 @@ fn width_cast_cpp(
     src_width: Option<u32>,
     inner: &Expr,
 ) -> Result<String, EmitError> {
-    let e = expr_cpp(cx, inner)?;
+    let low_bits = matches!(kind, WidthCastKind::Trunc | WidthCastKind::TruncMethod) && width <= 64;
+    let e = with_low_bits_only(low_bits, || expr_cpp(cx, inner))?;
     if let Some(words) = super::wide_scalar_words(width) {
         return match kind {
-            WidthCastKind::Trunc => Ok(format!("harc_rt::harc_wide_trunc<{words}>({e}, {width})")),
+            WidthCastKind::Trunc | WidthCastKind::TruncMethod => {
+                Ok(format!("harc_rt::harc_wide_trunc<{words}>({e}, {width})"))
+            }
             WidthCastKind::Zext => Ok(match src_width {
                 Some(sw) => format!("harc_rt::harc_wide_zext<{words}>({e}, {sw})"),
                 None => format!("harc_rt::harc_wide_zext<{words}>({e})"),
@@ -1884,31 +2006,40 @@ fn width_cast_cpp(
         }
     };
     let plain_cast = |e: &str| format!("(({c_unsigned})({e}))");
+    // A scalar carrier can be wider than the logical source bit-vector. In
+    // particular, a signed 8-bit -1 is commonly held in int64_t as all ones;
+    // zext must retain only the declared source bits before widening. The
+    // runtime helper masks 1..=128 safely, including the 128-bit boundary.
+    let zext_shape = |e: &str| match src_width {
+        Some(sw) => format!(
+            "(({c_unsigned})(harc_rt::harc_trunc_u128((_harc_u128)({e}), {sw})))"
+        ),
+        None => plain_cast(e),
+    };
     Ok(match kind {
-        WidthCastKind::Trunc => trunc_shape(&e),
-        WidthCastKind::Zext => plain_cast(&e),
+        WidthCastKind::Trunc | WidthCastKind::TruncMethod => trunc_shape(&e),
+        WidthCastKind::Zext => zext_shape(&e),
         WidthCastKind::Sext => match src_width {
-            Some(sw) if sw < width => {
+            // `sw == width` is the `as sint<W>` cast: take the low `W` bits
+            // and sign-extend from bit `W - 1` (a 64-bit tier value; the
+            // 65..128 tier masks to the declared width, which is the
+            // normalized representation every signed wide op reads).
+            Some(sw) if sw == width && width > 64 => {
+                format!("harc_rt::harc_trunc_u128((_harc_u128)({e}), {width})")
+            }
+            Some(64) if width == 64 => format!("((int64_t)((uint64_t)({e})))"),
+            Some(sw) if sw <= width => {
                 if width > 64 {
                     format!("harc_rt::harc_sext_u128((_harc_u128)({e}), {sw}, {width})")
                 } else {
+                    // A `sint<N>` result is a sign-extended VALUE in the
+                    // `int64_t` carrier at every N ≤ 64, exactly like a
+                    // declared `sint<N>` local: `sint<8>(-1).sext<16>()`
+                    // is -1, not the 16-bit pattern 0xFFFF. (Sub-64 widths
+                    // used to mask to that pattern, so the result compared,
+                    // printed and assigned as a large positive number.)
                     let shift = 64 - sw;
-                    if width == 64 {
-                        // `int64_t`, not `uint64_t`: a full-width fill is
-                        // the one shape whose sign bit survives into the
-                        // result, and v1 binds this expression to `auto`.
-                        // Spelling it unsigned there made `auto` deduce
-                        // `uint64_t` while TB-IR's own local is `int64_t`,
-                        // so `p[7:0].sext<64>() > 0` came out true under v1
-                        // and false under TB-IR.
-                        format!("((int64_t)(((int64_t)((uint64_t)({e}) << {shift})) >> {shift}))")
-                    } else {
-                        format!(
-                            "((uint64_t)(((int64_t)((uint64_t)({e}) << {shift})) >> {shift}) \
-                             & 0x{:X}ULL)",
-                            mask(width)
-                        )
-                    }
+                    format!("((int64_t)(((int64_t)((uint64_t)({e}) << {shift})) >> {shift}))")
                 }
             }
             // Narrow to `uint64_t` before the signed relabel: a
@@ -1928,26 +2059,150 @@ fn width_cast_cpp(
     })
 }
 
-/// Render one pre-parsed `${...}` capture as a printf argument,
-/// mirroring v1's `emit_interp_arg` (long-long ABI or wide-hex helper).
-pub(super) fn fmt_arg_cpp(cx: &ECx<'_>, arg: &FmtArg) -> Result<String, EmitError> {
-    let inner = expr_cpp(cx, &arg.expr)?;
-    let mut out = String::new();
-    match arg.wide_hex {
-        Some((width, upper)) => {
-            let upper_str = if upper { "true" } else { "false" };
-            let helper = if width > 32 {
-                "harc_rt::HarcHexBufWide"
-            } else {
-                "harc_rt::HarcHexBuf128"
-            };
-            write!(out, "(const char*){helper}({inner}, {width}, {upper_str})").ok();
+/// Render a whole interpolated message: the printf format string and one
+/// rendered argument per `${...}` capture, mirroring v1's
+/// `emit_interp_arg` (long-long ABI or wide-hex helper) with two
+/// type-directed corrections:
+///
+/// - a decimal capture (`%lld`) of an UNSIGNED value of 64 bits or more
+///   prints as `%llu`, so a `uint<64>` at or above 2^63 reads as the
+///   unsigned number it is rather than a negative one;
+/// - a hex/octal capture of a SIGNED value of declared width `N` prints the
+///   `N`-bit two's-complement pattern, so `${s:x}` of a `sint<16>` holding
+///   -1 is `ffff`, not the 64-bit carrier's sixteen `f`s.
+///
+/// The conversion tokens are paired with the captures in order; a format
+/// string whose conversions do not line up one-to-one with the captures is
+/// emitted unchanged.
+pub(super) fn fmt_args_cpp(
+    cx: &ECx<'_>,
+    args: &crate::ir::FmtArgs,
+) -> Result<(String, Vec<String>), EmitError> {
+    let tokens = printf_conversion_spans(&args.fmt);
+    let aligned = tokens.len() == args.args.len();
+    let mut fmt = String::with_capacity(args.fmt.len());
+    let mut rendered = Vec::with_capacity(args.args.len());
+    let mut cursor = 0;
+    for (index, arg) in args.args.iter().enumerate() {
+        let span = aligned.then(|| tokens[index]);
+        let token = span.map(|(start, end)| &args.fmt[start..end]);
+        if cx.func.sv_assignments.is_some() && arg.wide_hex.is_none() {
+            if let Some(width @ 65..=128) = expr_static_width(cx, &arg.expr) {
+                if let (Some((start,end)), Some(token)) = (span, token) {
+                    if token.ends_with('x') || token.ends_with('X') {
+                        let mut wide = arg.clone();
+                        wide.wide_hex = Some((width.div_ceil(4) as usize, token.ends_with('X')));
+                        rendered.push(fmt_arg_value_cpp(cx,&wide,Some("%s"))?.0);
+                        fmt.push_str(&args.fmt[cursor..start]);
+                        fmt.push_str("%s");
+                        cursor = end;
+                        continue;
+                    }
+                }
+                return Err(EmitError("SV values wider than64 bits require hexadecimal diagnostic formatting".into()));
+            }
         }
-        None => {
-            write!(out, "harc_rt::harc_printf_ll({inner})").ok();
+        let (value, unsigned_decimal) = fmt_arg_value_cpp(cx, arg, token)?;
+        if let (true, Some((start, end))) = (unsigned_decimal, span) {
+            let token = &args.fmt[start..end];
+            fmt.push_str(&args.fmt[cursor..start]);
+            fmt.push_str(&token[..token.len() - 3]);
+            fmt.push_str("llu");
+            cursor = end;
         }
+        rendered.push(value);
     }
-    Ok(out)
+    fmt.push_str(&args.fmt[cursor..]);
+    Ok((fmt, rendered))
+}
+
+/// Byte spans of the printf conversions in `fmt` (a `%%` escape is not a
+/// conversion).
+fn printf_conversion_spans(fmt: &str) -> Vec<(usize, usize)> {
+    let bytes = fmt.as_bytes();
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'%' {
+            i += 1;
+            continue;
+        }
+        if bytes.get(i + 1) == Some(&b'%') {
+            i += 2;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        while i < bytes.len() && !bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        while i < bytes.len() && matches!(bytes[i], b'l' | b'h' | b'z' | b'j' | b't') {
+            i += 1;
+        }
+        if i < bytes.len() {
+            i += 1;
+        }
+        spans.push((start, i));
+    }
+    spans
+}
+
+/// Render one capture. Returns the argument and whether its `%lld` token
+/// must become `%llu`.
+fn fmt_arg_value_cpp(
+    cx: &ECx<'_>,
+    arg: &FmtArg,
+    token: Option<&str>,
+) -> Result<(String, bool), EmitError> {
+    let inner = expr_cpp(cx, &arg.expr)?;
+    let is_literal = matches!(arg.expr, Expr::Literal { .. } | Expr::WideLiteral(_));
+    let width = if is_literal {
+        None
+    } else {
+        expr_static_width(cx, &arg.expr)
+    };
+    let signed = !is_literal && expr_is_signed(cx, &arg.expr);
+    // The declared-width bit pattern of a signed value, for the radix
+    // conversions that show bits rather than a number.
+    let signed_pattern = |inner: &str| -> String {
+        match width {
+            Some(w) if signed && w < 64 => {
+                format!("((uint64_t)(((uint64_t)({inner})) & 0x{:X}ULL))", (1u64 << w) - 1)
+            }
+            Some(64) if signed => format!("((uint64_t)({inner}))"),
+            Some(w) if signed && w <= 128 => {
+                format!("harc_rt::harc_trunc_u128((_harc_u128)({inner}), {w})")
+            }
+            Some(w) if signed => format!("harc_rt::harc_wide_mask_bits({inner}, {w})"),
+            _ => inner.to_string(),
+        }
+    };
+    if let Some((digits, upper)) = arg.wide_hex {
+        let upper_str = if upper { "true" } else { "false" };
+        let helper = if digits > 32 {
+            "harc_rt::HarcHexBufWide"
+        } else {
+            "harc_rt::HarcHexBuf128"
+        };
+        let value = signed_pattern(&inner);
+        return Ok((
+            format!("(const char*){helper}({value}, {digits}, {upper_str})"),
+            false,
+        ));
+    }
+    let unsigned_wide_decimal = token.is_some_and(|t| t.ends_with("lld"))
+        && !signed
+        && width.is_some_and(|w| w >= 64);
+    if unsigned_wide_decimal {
+        return Ok((format!("harc_rt::harc_printf_ull({inner})"), true));
+    }
+    match token.and_then(|t| t.chars().last()) {
+        Some('x' | 'X' | 'o') => Ok((
+            format!("harc_rt::harc_printf_ll({})", signed_pattern(&inner)),
+            false,
+        )),
+        _ => Ok((format!("harc_rt::harc_printf_ll({inner})"), false)),
+    }
 }
 
 fn bin_op_cpp(op: BinOp) -> &'static str {
@@ -1970,6 +2225,7 @@ fn bin_op_cpp(op: BinOp) -> &'static str {
         BinOp::BitXor => "^",
         BinOp::Shl => "<<",
         BinOp::Shr => ">>",
+        BinOp::Ashr => ">>>",
     }
 }
 
@@ -2023,16 +2279,16 @@ fn signed_wide_binary_cpp(
     let (lt, div, rem) = if width > 128 {
         (
             format!("harc_rt::harc_wide_slt({a_cpp}, {b_cpp}, {width})"),
-            format!("harc_rt::harc_wide_sdiv({a_cpp}, {b_cpp}, {width})"),
-            format!("harc_rt::harc_wide_smod({a_cpp}, {b_cpp}, {width})"),
+            format!("harc_rt::harc_wide_sdiv_checked({a_cpp}, {b_cpp}, {width})"),
+            format!("harc_rt::harc_wide_smod_checked({a_cpp}, {b_cpp}, {width})"),
         )
     } else {
         let a_u = format!("(_harc_u128)({a_cpp})");
         let b_u = format!("(_harc_u128)({b_cpp})");
         (
             format!("harc_rt::harc_slt_u128({a_u}, {b_u}, {width})"),
-            format!("harc_rt::harc_sdiv_u128({a_u}, {b_u}, {width})"),
-            format!("harc_rt::harc_smod_u128({a_u}, {b_u}, {width})"),
+            format!("harc_rt::harc_sdiv_u128_checked({a_u}, {b_u}, {width})"),
+            format!("harc_rt::harc_smod_u128_checked({a_u}, {b_u}, {width})"),
         )
     };
     // `lt(x, y)` is `x < y`; the reversed and negated spellings give the
@@ -2190,6 +2446,30 @@ fn coerce_unsigned_wide_pair(
     )
 }
 
+/// Sign-extend signed scalar operands to their common carrier width before
+/// native arithmetic. Neither the `_harc_u128` nor `HarcWide<N>` carrier
+/// retains the source expression's declared sign width when a masked
+/// negative result is promoted; without this normalization a narrower
+/// signed result is treated as a positive value by the native operator.
+fn coerce_signed_wide_pair(
+    cx: &ECx<'_>,
+    lhs: &Expr,
+    rhs: &Expr,
+) -> Result<(String, String), EmitError> {
+    let lhs_width = expr_binary_operand_width(cx, lhs);
+    let rhs_width = expr_binary_operand_width(cx, rhs);
+    let Some(target_width) = lhs_width
+        .max(rhs_width)
+        .filter(|width| *width > 64)
+    else {
+        return Ok((expr_cpp(cx, lhs)?, expr_cpp(cx, rhs)?));
+    };
+    Ok((
+        wide_operand_to_width(cx, lhs, lhs_width, target_width)?,
+        wide_operand_to_width(cx, rhs, rhs_width, target_width)?,
+    ))
+}
+
 fn truthy_cpp(cx: &ECx<'_>, expr: &Expr, rendered: String) -> String {
     if expr_static_width(cx, expr).is_some_and(|width| width > 128) {
         format!("!harc_rt::harc_wide_is_zero({rendered})")
@@ -2198,7 +2478,125 @@ fn truthy_cpp(cx: &ECx<'_>, expr: &Expr, rendered: String) -> String {
     }
 }
 
+/// Typed SV trees consume raw port bit patterns; signed interpretation belongs
+/// to their explicit conversions, not the backend host carrier.
+pub(super) fn sv_index_cpp(
+    cx: &ECx<'_>,
+    port: &PortRef,
+) -> Result<Option<(String, String, Option<u32>)>, EmitError> {
+    let Some(lane) = &port.lane else {
+        return Ok(None);
+    };
+    let expr = match lane {
+        crate::ir::LaneIndex::Const(n) => Expr::Literal {
+            value: *n,
+            ty: crate::ir::IrType::UInt(Some(64)),
+        },
+        crate::ir::LaneIndex::Var(e) => *e.clone(),
+    };
+    let typed = crate::ir::integer_semantics::resolve(
+        &expr,
+        &|e| match e {
+            Expr::Local(id) => local_ir_type(cx, *id).cloned(),
+            Expr::Port(p) => p.value_type.clone(),
+            _ => None,
+        },
+        None,
+    )
+    .map_err(|e| EmitError(e.to_string()))?;
+    let mut index = super::sv_integer::render(&typed, &|leaf| sv_leaf_cpp(cx, leaf))?;
+    let packed = lane_width(cx, port);
+    let plan = cx
+        .dut_access
+        .ok_or_else(|| EmitError("SV indexed access requires a DUT access plan".into()))?;
+    let entry = plan.resolve(port).map_err(|e| EmitError(e.to_string()))?;
+    let metadata = plan
+        .interface()
+        .port(&port.port_path[0])
+        .ok_or_else(|| EmitError("SV indexed port requires interface metadata".into()))?;
+    let count = if let Some(width) = packed {
+        entry.width() / width
+    } else {
+        metadata
+            .unpacked_elements()
+            .ok_or_else(|| EmitError("SV indexed port has no element count".into()))?
+    };
+    let (left, right) = metadata
+        .sv_index_range()
+        .unwrap_or((i64::from(count) - 1, 0));
+    // Work entirely in unsigned 128-bit arithmetic. Sign extension preserves
+    // negative source indices; subtracting the declared minimum maps valid
+    // signed bounds into [0,count). Reject huge unsigned values before this
+    // subtraction so they cannot alias negative declared indices.
+    let sign_extend = if typed.ty.signed && typed.ty.width < 128 {
+        format!(
+            "n = (n ^ (static_cast<_harc_u128>(1) << {b})) - (static_cast<_harc_u128>(1) << {b});",
+            b = typed.ty.width - 1
+        )
+    } else {
+        String::new()
+    };
+    let unsigned_guard = if typed.ty.signed {
+        ""
+    } else {
+        "if (n > 9223372036854775807ULL) return ~static_cast<_harc_u128>(0);"
+    };
+    let low = left.min(right) as i128 as u128;
+    let low_cpp = format!(
+        "((static_cast<_harc_u128>({}ULL) << 64) | {}ULL)",
+        low >> 64,
+        low as u64
+    );
+    let offset = if packed.is_some() && left < right {
+        format!("{}ULL - delta", count - 1)
+    } else {
+        "delta".into()
+    };
+    index = format!("([](_harc_u128 n) -> _harc_u128 {{ {sign_extend} {unsigned_guard} auto delta = n - {low_cpp}; return delta < {count}ULL ? {offset} : ~static_cast<_harc_u128>(0); }}({index}))");
+    let bound = format!("{count}ULL");
+    Ok(Some((index, bound, packed)))
+}
+
+pub(super) fn sv_leaf_cpp(cx: &ECx<'_>, expr: &Expr) -> Result<String, EmitError> {
+    match expr {
+        Expr::Port(port) => {
+            let signal = port_signal(cx,port)?;
+            if let Some((index,bound,packed)) = sv_index_cpp(cx,port)? {
+                let value = if let Some(width) = packed {
+                    format!("(static_cast<_harc_u128>(harc_rt::harc_read(signal)) >> (static_cast<unsigned>(idx) * {width}))")
+                } else { "harc_rt::harc_read(signal[static_cast<size_t>(idx)])".into() };
+                let bound = if packed.is_some() { bound } else { "std::size(signal)".into() };
+                Ok(format!("([](auto& signal, _harc_u128 idx) -> _harc_u128 {{ return idx < {bound} ? static_cast<_harc_u128>({value}) : 0; }}({signal}, {index}))"))
+            } else { Ok(format!("harc_rt::harc_read({signal})")) }
+        }
+        _ => expr_cpp(cx, expr),
+    }
+}
+
 pub(super) fn truthy_expr_cpp(cx: &ECx<'_>, expr: &Expr) -> Result<String, EmitError> {
+    if let Some(conditions) = &cx.func.sv_conditions {
+        for condition in conditions {
+            let block = &cx.func.blocks[condition.block.index()];
+            let original = match condition.statement {
+                Some(index) => match &block.stmts[index] {
+                    Stmt::AssertCheck { cond, .. } | Stmt::AssumeCheck { cond, .. } => Some(cond),
+                    _ => None,
+                },
+                None => match &block.terminator {
+                    crate::ir::Terminator::Branch(cond, ..) => Some(cond),
+                    _ => None,
+                },
+            };
+            if original.is_some_and(|original| std::ptr::eq(original, expr)) {
+                let value =
+                    super::sv_integer::render(&condition.expression, &|leaf| sv_leaf_cpp(cx, leaf))?;
+                return Ok(format!("(({value}) != 0ULL)"));
+            }
+        }
+        return Err(EmitError(
+            "SV integer semantics: condition has no resolved source expression".into(),
+        ));
+    }
     Ok(truthy_cpp(cx, expr, expr_cpp(cx, expr)?))
 }
 
@@ -2211,14 +2609,59 @@ pub(super) fn bounded_count_expr_cpp(
     limit: u64,
 ) -> Result<String, EmitError> {
     let rendered = expr_cpp(cx, expr)?;
-    Ok(match expr_static_width(cx, expr) {
-        Some(width) if width > 128 => {
+    if let Expr::Literal { value, ty } = expr {
+        let negative = match ty {
+            crate::ir::IrType::SInt(Some(width @ 1..=64)) => {
+                (*value & (1u64 << (width - 1))) != 0
+            }
+            crate::ir::IrType::SInt(None) => (*value as i64) < 0,
+            _ => false,
+        };
+        if negative {
+            return Ok("0ULL".to_string());
+        }
+        return Ok(if *value <= limit {
+            rendered
+        } else {
+            format!("{limit}ULL")
+        });
+    }
+    let width_fits = |width: u32| match width {
+        0 => true,
+        1..=63 => (1u64 << width) - 1 <= limit,
+        64 => limit == u64::MAX,
+        _ => false,
+    };
+    let width = expr_static_width(cx, expr);
+    // A source-level unary minus denotes a signed count even when its
+    // magnitude literal is 2^63 and therefore does not itself fit i64.
+    // Count conversion clamps that negative boundary to zero instead of
+    // reinterpreting it as a huge unsigned wait.
+    let signed = expr_is_signed(cx, expr) || matches!(expr, Expr::Unary(UnOp::Neg, _));
+    Ok(match (width, signed) {
+        (Some(width), true) if width > 128 => {
+            format!(
+                "([&] {{ auto _harc_count = ({rendered}); return harc_rt::harc_wide_get_bit(_harc_count, {}) ? 0ULL : harc_rt::harc_wide_shift_count(_harc_count, {limit}ULL); }}())",
+                width - 1
+            )
+        }
+        (Some(width), false) if width > 128 => {
             format!("harc_rt::harc_wide_shift_count({rendered}, {limit}ULL)")
         }
-        Some(width) if width > 64 => {
+        (Some(width), true) if width > 64 => {
+            format!(
+                "([&] {{ _harc_u128 _harc_count = (_harc_u128)({rendered}); return ((_harc_count >> {}) & 1) != 0 ? 0ULL : harc_rt::harc_u128_shift_count(_harc_count, {limit}ULL); }}())",
+                width - 1
+            )
+        }
+        (Some(width), false) if width > 64 => {
             format!("harc_rt::harc_u128_shift_count((_harc_u128)({rendered}), {limit}ULL)")
         }
-        _ => rendered,
+        (Some(width), false) if width_fits(width) => rendered,
+        (_, true) => {
+            format!("([&] {{ int64_t _harc_count = (int64_t)({rendered}); return _harc_count <= 0 ? 0ULL : harc_rt::harc_u64_shift_count((uint64_t)_harc_count, {limit}ULL); }}())")
+        }
+        _ => format!("harc_rt::harc_u64_shift_count((uint64_t)({rendered}), {limit}ULL)"),
     })
 }
 
@@ -2245,6 +2688,18 @@ pub(super) fn scalar_assignment_expr_cpp(
         | Expr::Unary(UnOp::Not, _) => false,
         _ => expr_is_signed(cx, value),
     };
+    // A width-erased value (no static width: arithmetic over an untyped
+    // loop variable or `let`, say) lives in a 64-bit host carrier. Widened
+    // into a signed destination wider than 64 bits it sign-extends from
+    // bit 63, exactly as it would into a `sint<N>` of 64 bits or fewer
+    // (where the `int64_t` carrier already holds it sign-extended): `0 - i`
+    // with `i == 4` is -4 in a `sint<70>`, not 2^64 - 4.
+    let (source_width, source_signed) =
+        if matches!(destination, crate::ir::IrType::SInt(_)) && source_width.is_none() {
+            (Some(64), true)
+        } else {
+            (source_width, source_signed)
+        };
     if *target_width <= 128 {
         if *target_width > 64
             && source_signed
@@ -2263,7 +2718,143 @@ pub(super) fn scalar_assignment_expr_cpp(
     ))
 }
 
+/// The carrier tier a scalar width is held in: 64-bit host scalar,
+/// `_harc_u128`, or `HarcWide<N>`.
+fn carrier_tier(width: u32) -> u8 {
+    match width {
+        0..=64 => 0,
+        65..=128 => 1,
+        _ => 2,
+    }
+}
+
+/// ARCH static width of an operand for result-width arithmetic, and
+/// whether it is an untyped literal (which adapts to its peer). Mirrors the
+/// lowering's `arch_shape` (spec §2.4): `+ -` add a bit, `*` sums, `/ % <<
+/// >>` keep the left width, `| ^` the wider, `&` the narrower unsigned.
+fn arch_operand_width(cx: &ECx<'_>, e: &Expr) -> Option<(u32, bool)> {
+    match e {
+        Expr::Literal {
+            value,
+            ty: crate::ir::IrType::Unknown,
+        } => Some(((64 - value.leading_zeros()).max(1), true)),
+        Expr::Literal {
+            ty: crate::ir::IrType::UInt(None) | crate::ir::IrType::SInt(None),
+            ..
+        } => None,
+        Expr::Unary(UnOp::Neg | UnOp::BitNot, inner) => arch_operand_width(cx, inner),
+        Expr::Binary(op, a, b) => {
+            let (aw, al) = arch_operand_width(cx, a)?;
+            if matches!(op, BinOp::Shl | BinOp::Shr) {
+                return Some((aw, al));
+            }
+            let (bw, bl) = arch_operand_width(cx, b)?;
+            let width = match op {
+                BinOp::Add | BinOp::Sub => aw.max(bw) + 1,
+                BinOp::Mul => aw + bw,
+                BinOp::Div | BinOp::Mod => aw,
+                BinOp::BitOr | BinOp::BitXor => aw.max(bw),
+                BinOp::BitAnd => aw.min(bw),
+                _ => return None,
+            };
+            Some((width, al && bl))
+        }
+        Expr::Ternary(_, t, f) => {
+            let (tw, tl) = arch_operand_width(cx, t)?;
+            let (fw, fl) = arch_operand_width(cx, f)?;
+            Some((tw.max(fw), tl && fl))
+        }
+        _ => expr_static_width(cx, e).map(|w| (w, false)),
+    }
+}
+
+/// `+ - *` under ARCH result widths, when the width matters: the result
+/// crosses its operands' carrier tier (promote both operands to the
+/// result's carrier first), or an unsigned difference must be reduced to
+/// its result width. `None` leaves the ordinary emission in place.
+fn arch_arithmetic_cpp(
+    cx: &ECx<'_>,
+    op: BinOp,
+    a: &Expr,
+    b: &Expr,
+) -> Result<Option<String>, EmitError> {
+    if !matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul) || low_bits_only() {
+        return Ok(None);
+    }
+    let (Some((aw, a_lit)), Some((bw, b_lit))) =
+        (arch_operand_width(cx, a), arch_operand_width(cx, b))
+    else {
+        return Ok(None);
+    };
+    if a_lit && b_lit {
+        return Ok(None);
+    }
+    let width = match op {
+        BinOp::Mul => aw + bw,
+        _ => aw.max(bw) + 1,
+    };
+    let sym = match op {
+        BinOp::Add => "+",
+        BinOp::Sub => "-",
+        _ => "*",
+    };
+    let signed = (a_lit || expr_is_signed(cx, a)) && (b_lit || expr_is_signed(cx, b));
+    let crosses = needs_result_carrier(width, aw.max(bw), signed);
+    let reduce = matches!(op, BinOp::Sub) && !signed && width < 64;
+    if !crosses && !reduce {
+        return Ok(None);
+    }
+    if !crosses {
+        let (a_cpp, b_cpp) = (expr_cpp(cx, a)?, expr_cpp(cx, b)?);
+        return Ok(Some(format!(
+            "((uint64_t)(((uint64_t)(({a_cpp}) - ({b_cpp}))) & 0x{:X}ULL))",
+            (1u64 << width) - 1
+        )));
+    }
+    let a_cpp = wide_operand_to_width(cx, a, Some(aw), width)?;
+    let b_cpp = wide_operand_to_width(cx, b, Some(bw), width)?;
+    let raw = format!("(({a_cpp}) {sym} ({b_cpp}))");
+    Ok(Some(if signed {
+        raw
+    } else if width > 128 {
+        format!("harc_rt::harc_wide_mask_bits({raw}, {width})")
+    } else {
+        format!("harc_rt::harc_trunc_u128({raw}, {width})")
+    }))
+}
+
+/// The ARCH width of a `+ - *` whose result crosses its operands' carrier
+/// tier: `arch_arithmetic_cpp` computes it in the result's carrier, so its
+/// consumers see that width, not the operands'.
+fn arch_crossing_width(cx: &ECx<'_>, e: &Expr) -> Option<u32> {
+    let Expr::Binary(BinOp::Add | BinOp::Sub | BinOp::Mul, a, b) = e else {
+        return None;
+    };
+    if low_bits_only() {
+        return None;
+    }
+    let ((aw, a_lit), (bw, b_lit)) = (arch_operand_width(cx, a)?, arch_operand_width(cx, b)?);
+    let (width, _) = arch_operand_width(cx, e)?;
+    let signed = (a_lit || expr_is_signed(cx, a)) && (b_lit || expr_is_signed(cx, b));
+    (!(a_lit && b_lit) && needs_result_carrier(width, aw.max(bw), signed)).then_some(width)
+}
+
+/// Does a `width`-bit ARCH result need its operands promoted to the
+/// result's carrier first? Yes when the result crosses a carrier tier, when
+/// a `HarcWide<N>` result needs more words than its operands, and for a
+/// signed operation on wide operands: those hold their declared-width
+/// pattern, not a carrier-wide sign extension, so the bits above the
+/// operand width are not the sign until the operand is extended.
+fn needs_result_carrier(width: u32, operand_width: u32, signed: bool) -> bool {
+    carrier_tier(width) > carrier_tier(operand_width)
+        || (width > 128 && width.div_ceil(32) > operand_width.div_ceil(32))
+        || (signed && operand_width > 64)
+}
+
 fn expr_binary_operand_width(cx: &ECx<'_>, value: &Expr) -> Option<u32> {
+    if let Some(width) = arch_crossing_width(cx, value) {
+        return Some(width);
+    }
     if let Expr::Literal { value, ty } = value {
         return match ty {
             crate::ir::IrType::Unknown => Some((64 - value.leading_zeros()).max(1)),
@@ -2291,7 +2882,78 @@ fn shift_lhs_width(cx: &ECx<'_>, lhs: &Expr) -> Option<u32> {
             _ => Some(64),
         };
     }
+    // A carrier-crossing `+ - *` is held in its result's carrier, also
+    // through a conditional or a `-`/`~` over one.
+    if let Some(width) = held_crossing_width(cx, lhs) {
+        return Some(width);
+    }
     expr_shift_width(cx, lhs)
+}
+
+/// The carrier width of a value that holds a carrier-crossing `+ - *`
+/// result: the operation itself, a conditional with such an arm, or a
+/// unary `-`/`~` over one.
+fn held_crossing_width(cx: &ECx<'_>, e: &Expr) -> Option<u32> {
+    match e {
+        Expr::Binary(..) => arch_crossing_width(cx, e),
+        Expr::Ternary(_, t, f) => {
+            let (tw, fw) = (held_crossing_width(cx, t), held_crossing_width(cx, f));
+            if tw.is_none() && fw.is_none() {
+                return None;
+            }
+            tw.max(fw)
+                .max(expr_static_width(cx, t))
+                .max(expr_static_width(cx, f))
+        }
+        Expr::Unary(UnOp::Neg | UnOp::BitNot, inner) => held_crossing_width(cx, inner),
+        _ => None,
+    }
+}
+
+/// The left operand's declared width when it is exact — the width the
+/// value is known to have, not an upper bound or a carrier width. A typed
+/// local, field, cast, width method or slice has one; so do `~`, bitwise
+/// `& | ^` of exact operands (width-less literals take the other side's
+/// width) and a nested shift. A bare DUT-port read is width-erased in HARC
+/// (spec §2, `+%`), and the result width of `+ - * / %` and unary `-` is not
+/// tracked here, so those shift in the 64-bit carrier. A `bool` is not a
+/// bit-vector operand.
+fn shift_declared_width(cx: &ECx<'_>, e: &Expr) -> Option<u32> {
+    let is_untyped_literal =
+        |e: &Expr| matches!(e, Expr::Literal { ty: crate::ir::IrType::Unknown, .. });
+    match e {
+        Expr::Literal { ty, .. } => match ty {
+            crate::ir::IrType::UInt(Some(w)) | crate::ir::IrType::SInt(Some(w)) => Some(*w),
+            _ => None,
+        },
+        Expr::Port(_) | Expr::PortSnapshotLane { .. } => None,
+        Expr::Binary(BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor, a, b) => {
+            match (is_untyped_literal(a), is_untyped_literal(b)) {
+                (true, true) => None,
+                (true, false) => shift_declared_width(cx, b),
+                (false, true) => shift_declared_width(cx, a),
+                (false, false) => {
+                    let (aw, bw) = (shift_declared_width(cx, a)?, shift_declared_width(cx, b)?);
+                    Some(aw.max(bw))
+                }
+            }
+        }
+        Expr::Binary(BinOp::Shl | BinOp::Shr | BinOp::Ashr, a, _) => shift_declared_width(cx, a),
+        Expr::Binary(..) => None,
+        Expr::Unary(UnOp::BitNot, inner) => shift_declared_width(cx, inner),
+        Expr::Unary(..) => None,
+        Expr::Ternary(_, t, f) => {
+            let (tw, fw) = (shift_declared_width(cx, t)?, shift_declared_width(cx, f)?);
+            (tw == fw).then_some(tw)
+        }
+        Expr::BitSlice { hi, lo, .. } => Some(hi - lo + 1),
+        Expr::WidthCast { width, .. } => Some(*width),
+        Expr::Local(id) => match local_ir_type(cx, *id) {
+            Some(crate::ir::IrType::UInt(Some(w)) | crate::ir::IrType::SInt(Some(w))) => Some(*w),
+            _ => None,
+        },
+        _ => expr_static_width(cx, e),
+    }
 }
 
 fn shift_count_cpp(cx: &ECx<'_>, rhs: &Expr, rendered: &str, limit: u32) -> String {
@@ -2314,8 +2976,12 @@ fn un_op_cpp(op: UnOp) -> &'static str {
     }
 }
 
-fn bit_not_cpp(e: &str, width: Option<u32>) -> String {
+fn bit_not_cpp(e: &str, width: Option<u32>, signed: bool) -> String {
     match width {
+        // A `sint<N>` (N < 64) is a sign-extended VALUE in its `int64_t`
+        // carrier, so the complement of that carrier is already the
+        // sign-extended N-bit complement: `~sint<8>(5)` is -6, not 250.
+        Some(w) if w < 64 && signed => format!("((int64_t)(~((int64_t)({e}))))"),
         Some(w) if w < 64 => {
             let mask = (1u64 << w) - 1;
             format!("((uint64_t)((~({e}) & 0x{mask:X}ULL)))")
@@ -2462,8 +3128,12 @@ pub(super) fn expr_static_width(cx: &ECx<'_>, e: &Expr) -> Option<u32> {
             | BinOp::Ge
             | BinOp::And
             | BinOp::Or => Some(1),
-            BinOp::Shl | BinOp::Shr => shift_lhs_width(cx, a),
-            _ => expr_static_width(cx, a).max(expr_static_width(cx, b)),
+            BinOp::Shl | BinOp::Shr | BinOp::Ashr => shift_lhs_width(cx, a),
+            // A `+ - *` that crosses its operands' carrier tier is computed
+            // in its result's carrier (`arch_arithmetic_cpp`), so that is
+            // the width its consumers see.
+            _ => arch_crossing_width(cx, e)
+                .or_else(|| expr_static_width(cx, a).max(expr_static_width(cx, b))),
         },
         Expr::Unary(UnOp::Not, _) => Some(1),
         Expr::Unary(UnOp::BitNotHost, _) => None,
@@ -2708,7 +3378,7 @@ pub(super) fn expr_is_signed(cx: &ECx<'_>, e: &Expr) -> bool {
         }
         Expr::WidthCast { kind, .. } => matches!(kind, WidthCastKind::Sext),
         Expr::Binary(op, lhs, rhs) => match op {
-            BinOp::Shl | BinOp::Shr => expr_is_signed(cx, lhs),
+            BinOp::Shl | BinOp::Shr | BinOp::Ashr => expr_is_signed(cx, lhs),
             BinOp::Div | BinOp::Mod => expr_is_signed(cx, lhs) && expr_is_signed(cx, rhs),
             _ => expr_is_signed(cx, lhs) && expr_is_signed(cx, rhs),
         },
@@ -3108,7 +3778,7 @@ pub(super) fn comp_base_cpp_subst(
 /// rendering the parameter local's C++ name, and delegates every other
 /// base shape to the name-less [`comp_base_cpp_subst`] (carrying the
 /// `self_subst` from the emission context).
-pub(super) fn comp_base_cpp_subst_cx(
+fn comp_base_cpp_subst_raw_cx(
     cx: &ECx<'_>,
     base: &crate::ir::ComponentBase,
 ) -> Result<String, EmitError> {
@@ -3165,6 +3835,12 @@ pub(super) fn comp_base_cpp_subst_cx(
                     )));
                 }
             }
+            if let Some((head, tail)) = path.split_first() {
+                if owner_tb(cx).is_some_and(|tb| tb.scoreboard_fields.iter().any(|(n, _)| n == head)) {
+                    let receiver = cx.bindings.testbench_receiver.unwrap_or("_tb");
+                    return Ok(std::iter::once(format!("{receiver}.{head}")).chain(tail.iter().cloned()).collect::<Vec<_>>().join("."));
+                }
+            }
             comp_base_cpp_subst(base, cx.bindings.self_receiver)
         }
         crate::ir::ComponentBase::SelfField if cx.bindings.self_receiver.is_none() => {
@@ -3175,6 +3851,65 @@ pub(super) fn comp_base_cpp_subst_cx(
         }
         other => comp_base_cpp_subst(other, cx.bindings.self_receiver),
     }
+}
+
+/// Resolve appended component paths with the same reference checks as base paths.
+pub(super) fn component_subpath_cpp(cx: &ECx<'_>, base: &crate::ir::ComponentBase, tail: &[String]) -> Result<String, EmitError> {
+    use crate::ir::ComponentBase as B;
+    if tail.is_empty() { return comp_base_cpp_subst_cx(cx, base); }
+    let extended = match base {
+        B::SelfField => B::Path(std::iter::once("self".to_owned()).chain(tail.iter().cloned()).collect()),
+        B::Path(path) => B::Path(path.iter().chain(tail).cloned().collect()),
+        B::Local(local) => B::LocalPath { local: *local, path: tail.to_vec() },
+        B::LocalPath { local, path } => B::LocalPath { local: *local, path: path.iter().chain(tail).cloned().collect() },
+    };
+    comp_base_cpp_subst_cx(cx, &extended)
+}
+
+/// Render every ref edge as a checked dereference, including paths rooted in
+/// a component parameter or a self-relative handler receiver.
+pub(super) fn comp_base_cpp_subst_cx(cx: &ECx<'_>, base: &crate::ir::ComponentBase) -> Result<String, EmitError> {
+    use crate::ir::{ComponentBase as B, ComponentFieldKind as K};
+    let (root, path): (B, &[String]) = match base {
+        B::Path(path) if !path.is_empty() => (B::Path(vec![path[0].clone()]), &path[1..]),
+        B::LocalPath { local, path } => (B::Local(*local), path),
+        _ => return comp_base_cpp_subst_raw_cx(cx, base),
+    };
+    let mut rendered = comp_base_cpp_subst_raw_cx(cx, &root)?;
+    if path.is_empty() { return Ok(rendered); }
+    let Some(prog) = cx.prog else { return Ok(comp_base_cpp_subst(base, cx.bindings.self_receiver)?); };
+    let mut component = super::func::component_base_schema(cx, &root).ok().and_then(|c| prog.components.iter().position(|p| std::ptr::eq(p, c))).map(|i| crate::ir::ComponentId(i as u32));
+    if component.is_none() && matches!(&root, B::Path(p) if p.first().map(String::as_str) == Some("self")) {
+        component = prog.components.iter().find(|c| c.methods.iter().any(|m| m.function == cx.func.id)
+            || c.on_handlers.iter().any(|h| h.function == cx.func.id)
+            || c.periodic_handlers.iter().any(|h| h.function == cx.func.id)
+            || c.cycle_handlers.iter().any(|h| h.function == cx.func.id)
+            || c.watchdog.as_ref().is_some_and(|w| w.function == cx.func.id)).and_then(|c| prog.components.iter().position(|p| std::ptr::eq(p, c))).map(|i| crate::ir::ComponentId(i as u32));
+    }
+    let mut const_view = false;
+    for segment in path {
+        let field = component.and_then(|id| prog.components.get(id.index())).and_then(|c| c.field(segment));
+        rendered = format!("{rendered}.{segment}");
+        if let Some(field) = field {
+            if field.is_ref {
+                const_view |= field.is_const_ref;
+                if const_view {
+                    let target = match field.kind {
+                        K::Sub { component, .. } => prog.components.get(component.index()).map(|c| c.name.as_str()),
+                        K::ScoreboardSub { scoreboard } => prog.scoreboards.get(scoreboard.index()).map(|s| s.name.as_str()),
+                        _ => None,
+                    }.ok_or_else(|| EmitError(format!("tbir: component ref `{segment}` has no target type")))?;
+                    rendered = format!("harc_ref<const {target}>({rendered}, \"{segment}\")");
+                } else {
+                    rendered = format!("harc_ref({rendered}, \"{segment}\")");
+                }
+            }
+            component = match field.kind { K::Sub { component, .. } => Some(component), _ => None };
+        } else {
+            component = None;
+        }
+    }
+    Ok(rendered)
 }
 
 #[cfg(test)]
@@ -3208,6 +3943,13 @@ mod render_binding_tests {
             }],
             ret: None,
             implicit_returns: vec![BlockId(0)],
+            assignment_sources: Vec::new(),
+            sv_assignments: None,
+            condition_sources: Vec::new(),
+            sv_conditions: None,
+            write_sources: Vec::new(),
+            port_snapshots: std::collections::BTreeSet::new(),
+            sv_writes: None,
         }
     }
 

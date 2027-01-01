@@ -1,0 +1,398 @@
+# TB-IR regression-fixture registry — consumed by tests/run_tbir_regression.sh
+# and tests/run_arch_dut_fixtures.sh (single source of truth for the
+# TB-IR behavior matrix; do not duplicate these rows in scripts).
+#
+# Each row names a fixture that must reach the expected HARC verdict under
+# the TB-IR C++ emitter (`harc sim --codegen tbir`).
+#
+# Format (pipe-separated, one row per fixture — schema v3; the last
+# three columns are optional and may be omitted entirely, `-` = none;
+# 5-column schema-v2 rows keep parsing unchanged):
+#
+#     test_name | top | sv_files | arch_dut | expect | extra_harc | ref_src | test_struct
+#
+#   test_name   HARC fixture stem — tests/fixtures/<test_name>.harc
+#   top         SV top-module name, passed via --top
+#   sv_files    space-separated DUT files relative to tests/dut/
+#   arch_dut    ARCH DUT source relative to tests/dut/ for the optional
+#               ARCH-native sweep (`harc sim --dut`, needs ARCH_BIN), or
+#               `-` when no proven .arch sibling exists (sweep skips row)
+#   expect      `pass` — TB-IR must print ALL TESTS PASSED;
+#               `fail` — TB-IR must exit nonzero WITHOUT printing
+#               ALL TESTS PASSED (deliberate-failure fixtures, e.g. the
+#               log(fatal, ...) path).
+#   extra_harc  space-separated ADDITIONAL .harc files relative to
+#               tests/fixtures/, loaded after <test_name>.harc (e.g.
+#               shared `domain` declaration files)
+#   ref_src     space-separated C/C++ reference-model sources relative
+#               to tests/dut/, passed via `--ref-src` (extern-fn
+#               fixtures; mirrors the run_fixtures.sh manifest column)
+#   test_struct test struct name passed via `--test`, for fixture files
+#               declaring more than one test struct
+#
+# Lines starting with '#' and blank lines are ignored.
+#
+# `--mt` variant: `MT=1 ./tests/run_tbir_regression.sh` re-runs every row with
+# `--mt` appended. The sweep asserts TB-IR's verdict without comparing traces:
+# intra-cycle event order is nondeterministic whenever concurrent same-bus
+# actors fire in the same barrier window. The actor-exercising rows —
+# `tlm_target_thread_test`,
+# `tlm_target_thread_monitor_test` (target actor + shared-host monitor),
+# `axilite_bound_mon_test` (active bound DRIVER + bound monitor),
+# `tlm_target_ooo_lanes_test` (OOO lanes), `tlm_pairing_arch_initiator_test`
+# (multi same-bus actors) — are the load-bearing ones for the MT sweep.
+#
+# `axilite_bound_mon_test` additionally exercises the active-bound-driver
+# re-lowering (WS2b): under `--mt` an `active` bound transactor's `on <ev>`
+# driver becomes a queue-fed worker coroutine, so `emit drv.req(t)` enqueues
+# (non-blocking) and the driver drains the queue CONCURRENTLY with the run
+# coroutine + bound monitor — genuine actor parallelism. The driver + monitor
+# are two concurrent same-bus actors, so this row is firmly verdict-only:
+# tbir-mt's concurrent dispatch finishes earlier than the cooperative serial
+# `emit`-blocks-the-run-coroutine trace, an expected execution-model
+# difference, not a regression.
+# Keep this registry exhaustive for the dedicated TB-IR semantic sweep. The
+# harness fails if any row does not behave as its `expect` column specifies.
+
+top_counter_test | Top | top_counter.sv | top_counter.arch | pass
+sized_scalar_literal_test | Top | top_counter.sv | top_counter.arch | pass
+constraint_shift_behavior_test | Top | top_counter.sv | top_counter.arch | pass
+const_expr_init_test | Top | top_counter.sv | top_counter.arch | pass
+signed_use_site_test | Top | top_counter.sv | top_counter.arch | pass
+signed_helper_param_test | Top | top_counter.sv | top_counter.arch | pass
+lazy_transactor_value_test | Top | top_counter.sv | - | pass
+lazy_message_noneval_test | Top | top_counter.sv | - | pass
+string_extern_args_parity_test | Top | top_counter.sv | - | pass | - | string_extern_args.cpp
+pure_helper_record_value_test | Top | top_counter.sv | top_counter.arch | pass
+struct_keep_randomize_test | Top | top_counter.sv | top_counter.arch | pass
+call_return_type_test | Top | top_counter.sv | - | pass | - | call_return_type_ref.cpp
+signed_host_state_test | Top | top_counter.sv | top_counter.arch | pass
+signed_state_field_test | TlmReadInitiatorRuntimeLen | TlmReadInitiatorRuntimeLen.sv | - | pass
+msg_call_hoist_test | Top | top_counter.sv | top_counter.arch | pass
+lazy_message_calls_fail_test | Top | top_counter.sv | top_counter.arch | fail
+sync_fifo_test | TxQueue | sync_fifo.sv | sync_fifo.arch | pass
+lz4_block_decoder_test | Lz4BlockDecoder | lz4_block_decoder.sv | lz4_block_decoder.arch | pass
+bus_arbiter_test | BusArbiter | bus_arbiter.sv | bus_arbiter.arch | pass
+wait_until_counter_test | Top | top_counter.sv | top_counter.arch | pass
+after_cycles_test | Top | top_counter.sv | top_counter.arch | pass
+statement_periodic_named_test | Top | top_counter.sv | top_counter.arch | pass
+tb_on_expr_test | Top | top_counter.sv | top_counter.arch | pass
+bare_stmt_scope_test | Top | top_counter.sv | top_counter.arch | pass
+time_literal_test | Top | top_counter.sv | top_counter.arch | pass
+rom_lut_test | RomLut | rom_lut.sv | rom_lut.arch | pass
+check_phase_let_test | Top | top_counter.sv | top_counter.arch | pass
+check_phase_shadow_let_test | Top | top_counter.sv | top_counter.arch | pass
+impl_local_shadow_test | Top | top_counter.sv | top_counter.arch | pass
+log_paths_test | Top | top_counter.sv | top_counter.arch | pass
+fatal_path_test | Top | top_counter.sv | top_counter.arch | fail
+rom_lut_inline_test | RomLut | rom_lut.sv | rom_lut.arch | pass
+traffic_light_test | TrafficLight | traffic_light.sv | - | pass
+single_port_ram_test | SimpleMem | single_port_ram.sv | - | pass
+int_regs_test | IntRegs | int_regs.sv | - | pass
+fsm_counter_test | FsmCounter | fsm_counter.sv | - | pass
+clk_div_counter_test | ClkDivCounter | clk_div_counter.sv clk_divider.sv | - | pass
+synchronizer_handshake_test | BusSync | synchronizer_handshake.sv | - | pass
+pkt_queue_test | PacketQueue | pkt_queue.sv | - | pass
+cam_basic_test | Mshr_Addr_Cam | cam_basic.sv | - | pass
+inst_vec_port_regression_test | Top | inst_vec_port_regression.sv | - | pass
+synchronizer_basic_test | FlagSync | synchronizer_basic.sv | - | pass | async_fifo_domains.harc
+synchronizer_gray_test | PtrSync | synchronizer_gray.sv | - | pass
+synchronizer_reset_test | RstSync | synchronizer_reset.sv | - | pass
+synchronizer_wide_test | DataSync | synchronizer_wide.sv | - | pass
+synchronizer_pulse_test | EventSync | synchronizer_pulse.sv | - | pass | synchronizer_pulse_domains.harc
+multi_clock_test | MultiClockSync | multi_clock.sv | - | pass | async_fifo_domains.harc
+cov_cross_bins_test | Top | top_counter.sv | top_counter.arch | pass
+cov_runtime_bound_test | Top | top_counter.sv | top_counter.arch | pass
+cov_runtime_signed_bounds_test | Top | top_counter.sv | - | pass
+cov_runtime_bin_value_test | Top | top_counter.sv | top_counter.arch | pass
+cov_expr_targets_test | Top | top_counter.sv | top_counter.arch | pass
+wide_cover_helper_test | WideCoverHelperTop | wide_cover_helper.sv | - | pass
+cov_wide_port_expr_test | WideCoverExprTop | wide_cover_expr.sv | - | pass
+covergroup_hook_trigger_test | Top | top_counter.sv | - | pass
+covergroup_hook_param_test | Top | top_counter.sv | - | pass
+wait_any_of_test | Top | top_counter.sv | top_counter.arch | pass
+wait_any_of_timeout_test | Top | top_counter.sv | top_counter.arch | fail
+transaction_basic_test | Top | top_counter.sv | top_counter.arch | pass
+axilite_bus_test | AxiLiteRegs | AxiLiteRegs.sv | - | pass
+axilite_bus_extern_test | AxiLiteRegs | AxiLiteRegs.sv | - | pass
+axilite_bus_send_test | AxiLiteRegs | AxiLiteRegs.sv | - | pass
+tlm_method_blocking_bus_test | TlmMemory | TlmMemory.sv | - | pass
+cam_dual_basic_test | Mshr_Addr_Cam_Dual | cam_dual_basic.sv | - | pass
+cam_value_basic_test | Tag_Value_Cam | cam_value_basic.sv | - | pass
+cpu_pipeline_test | CpuPipe | cpu_pipeline.sv | - | pass
+linklist_doubly_test | SchedList | linklist_doubly.sv | - | pass
+mac_table_test | mac_table | mac_table.sv | - | pass
+noc_credit_test | NocCreditTop | noc_credit.sv | - | pass
+buf_mgr_sm_test | BufMgrSm | buf_mgr_sm.sv data_mem_sm.sv free_list_mem_sm.sv next_ptr_mem_sm.sv | - | pass
+buf_mgr_test | BufMgr | buf_mgr.sv data_mem.sv next_ptr_mem.sv free_list_bank.sv setup_counter.sv | - | pass
+linklist_basic_test | TaskQueue | linklist_basic.sv | - | pass
+async_fifo_test | AsyncBridge | async_fifo.sv | - | pass | async_fifo_domains.harc
+wide_reg_test | WideReg | wide_reg.sv | - | pass
+sha256_test | Sha256 | sha256.sv | - | pass
+if_wait_for_in_then_test | M | if_wait_for_in_then.sv | - | pass
+packed_vec_lane_test | PackedVecLane | packed_vec_lane.sv | - | pass
+vec_lane_var_index_test | PackedVecLane | packed_vec_lane.sv | - | pass
+width_methods_test | Top | top_counter.sv | - | pass
+wide_cast_test | Top | top_counter.sv | - | pass
+wide_record_test | Top | top_counter.sv | - | pass
+wrapping_arithmetic_operator_test | Top | top_counter.sv | - | pass
+bitslice_uninit_test | Top | top_counter.sv | - | pass
+record_let_copy_test | Top | top_counter.sv | - | pass
+record_vec_field_copy_test | Top | top_counter.sv | - | pass
+record_vec_field_iter_test | Top | top_counter.sv | - | pass
+transactor_record_field_test | Top | top_counter.sv | - | pass
+vec_of_struct_field_test | Top | top_counter.sv | - | pass
+vec_record_field_test | Top | top_counter.sv | - | pass
+vec_record_decl_only_test | Top | top_counter.sv | - | pass
+queue_state_hookable_test | Top | top_counter.sv | - | pass
+record_return_helper_test | Top | top_counter.sv | - | pass
+testbench_basic_test | Top | top_counter.sv | - | pass | - | - | TestbenchSmoke
+testbench_basic_test | Top | top_counter.sv | - | pass | - | - | TestbenchEnableToggle
+testbench_basic_test | Top | top_counter.sv | - | pass | - | - | TestbenchMethodCallsMethod
+testbench_lifecycle_test | Top | top_counter.sv | - | pass | - | - | LifecycleBumpThree
+testbench_lifecycle_test | Top | top_counter.sv | - | pass | - | - | LifecycleBumpFive
+# #619 M4b: NON-SUSPENDING setup+check lifecycle bodies emitted OUT-OF-LINE
+# (a real call, once per suite) under HARC_TBIR_NATIVE_LIFECYCLE; bound by
+# two impls so both call sites hit the shared file-scope function.
+tb_lifecycle_nowait_test | Top | top_counter.sv | - | pass | - | - | NoWaitBumpTwo
+tb_lifecycle_nowait_test | Top | top_counter.sv | - | pass | - | - | NoWaitBumpFour
+# #619 M4b (suspending slice): a SUSPENDING setup (`wait N cycles` directly
+# in the lifecycle body → coroutine WaitCycles) emitted OUT-OF-LINE as a
+# harc_rt::HarcThread coroutine, driven by the run coroutine via the
+# parent-drives-child loop; check stays a Plain call. Two impls. Tests
+# first-resume timing / per-cycle event order across the coroutine boundary.
+tb_lifecycle_wait_setup_test | Top | top_counter.sv | - | pass | - | - | WaitSetupSix
+tb_lifecycle_wait_setup_test | Top | top_counter.sv | - | pass | - | - | WaitSetupTwo
+# #619 M4b: a suspending lifecycle that ALSO randomizes. The M4a sharing
+# desugar marks a randomize-bearing testbench UNSAFE to share, so NO
+# TestbenchLifecycle is minted and the whole thing FALLS BACK to per-test
+# re-inline (0 out-of-line defs). This row proves that fallback is
+# deterministic — RNG draw order is never at risk because such bodies
+# are never emitted out-of-line. Two impls.
+tb_lifecycle_rand_suspend_test | Top | top_counter.sv | - | pass | - | - | RandDelayUseSetup
+tb_lifecycle_rand_suspend_test | Top | top_counter.sv | - | pass | - | - | RandDelayReroll
+# #619 M4b review defect #1: a shared `setup` that CALLS a tseq (a
+# `[&]`-captured run-coroutine lambda — a frame-local an out-of-line body
+# cannot reach). ShareScan still mints the shared TestbenchLifecycle, so
+# the out-of-line CLASSIFIER must keep the setup re-inlined (the check,
+# which is clean, still goes out-of-line). Without the stmt rvalue-scan fix
+# tbir would reference the `Gen` lambda in a file-scope function and fail
+# to compile. Both codegens must build+run+trace-diff clean. Two impls.
+tb_lifecycle_tseq_fallback_test | Top | top_counter.sv | - | pass | - | - | TseqLcA
+tb_lifecycle_tseq_fallback_test | Top | top_counter.sv | - | pass | - | - | TseqLcB
+# #619 M4a sub-step 4: conservative-fallback fixtures — under
+# HARC_TBIR_NATIVE_LIFECYCLE these testbenches are UNSAFE to share and fall
+# back to per-test inlining; both codegens must still trace-diff clean.
+#   unsafe_share  — randomize in a testbench method (side-table state)
+#   shadow_share  — a binding test shadows a testbench FIELD
+#   concurrent_assert — a temporal `|->` assert in check (mints a per-test
+#                       PropertyCheckId; caught by is_concurrent_assertion)
+#   method_shadow — a binding test shadows a testbench METHOD name
+tb_lifecycle_unsafe_share_test | Top | top_counter.sv | - | pass | - | - | UnsafeShareA
+tb_lifecycle_unsafe_share_test | Top | top_counter.sv | - | pass | - | - | UnsafeShareB
+tb_lifecycle_shadow_share_test | Top | top_counter.sv | - | pass | - | - | ShadowSharePlain
+tb_lifecycle_shadow_share_test | Top | top_counter.sv | - | pass | - | - | ShadowShareShadows
+tb_lifecycle_concurrent_assert_test | Top | top_counter.sv | - | pass | - | - | ConcurrentAssertA
+tb_lifecycle_concurrent_assert_test | Top | top_counter.sv | - | pass | - | - | ConcurrentAssertB
+tb_lifecycle_method_shadow_test | Top | top_counter.sv | - | pass | - | - | MethodShadowPlain
+tb_lifecycle_method_shadow_test | Top | top_counter.sv | - | pass | - | - | MethodShadowShadows
+# #619 M4 A3: a shared `check` lifecycle body reads a testbench-owned
+# SCOREBOARD field (`direct.count`), which emits as a bare run-coroutine frame
+# local. ShareScan still mints the shared lifecycle, so the out-of-line
+# classifier (`expr_reaches_frame_local`) is the sole gate; it must re-inline
+# the check (an out-of-line body would reference an undeclared `direct` — a
+# real miscompile before the A3 fix). Both codegens re-inline and trace-diff
+# clean; bound by two impls.
+tb_lifecycle_scoreboard_read_test | Top | top_counter.sv | - | pass | - | - | SbLcOne
+tb_lifecycle_scoreboard_read_test | Top | top_counter.sv | - | pass | - | - | SbLcThree
+# #619 M4 A3 (exhaustive follow-up): the same frame-local-read miscompile for
+# shapes the first fix missed. `idle_read` reads an AGENT heartbeat predicate
+# (`tagger.idle_in(2)` → `Expr::ComponentIdle`, bare `tagger._last_in_cycle`);
+# `cast_read` wraps an owned-scoreboard read in a width-cast
+# (`(direct.count as uint<8>)`) so the frame local is NESTED under `WidthCast`.
+# Both were shared out of line (undeclared identifier) until the classifier was
+# made exhaustive. Both codegens re-inline and trace-diff clean; two impls each.
+tb_lifecycle_idle_read_test | Top | top_counter.sv | - | pass | - | - | IdleLcA
+tb_lifecycle_idle_read_test | Top | top_counter.sv | - | pass | - | - | IdleLcB
+tb_lifecycle_cast_read_test | Top | top_counter.sv | - | pass | - | - | CastLcOne
+tb_lifecycle_cast_read_test | Top | top_counter.sv | - | pass | - | - | CastLcTwo
+# #619 M4 hardening Phase B: lifecycle classifier decision-space coverage.
+# `wait_until` proves both WaitUntil and WaitUntilTimeout classify as shared
+# Coro bodies. `wallclock` is minted by ShareScan but must be re-inlined by the
+# out-of-line classifier. Source-level `log(fatal)` is an out-of-line-safe Log
+# statement (the parser-unreachable Fatal terminator is pinned in a unit test).
+# Statement-position `on` is rejected earlier by ShareScan because it carries
+# per-test context. `cover` is pinned by the ownership test. The fatal rows
+# deliberately fail; every other row must pass under TB-IR.
+tb_lifecycle_wait_until_test | Top | top_counter.sv | - | pass | - | - | WaitUntilLcThree
+tb_lifecycle_wait_until_test | Top | top_counter.sv | - | pass | - | - | WaitUntilLcFive
+tb_lifecycle_wallclock_fallback_test | Top | top_counter.sv | - | pass | - | - | WallclockLcTwo
+tb_lifecycle_wallclock_fallback_test | Top | top_counter.sv | - | pass | - | - | WallclockLcFour
+tb_lifecycle_fatal_fallback_test | Top | top_counter.sv | - | fail | - | - | FatalLcA
+tb_lifecycle_fatal_fallback_test | Top | top_counter.sv | - | fail | - | - | FatalLcB
+tb_lifecycle_on_fallback_test | Top | top_counter.sv | - | pass | - | - | OnLcA
+tb_lifecycle_on_fallback_test | Top | top_counter.sv | - | pass | - | - | OnLcB
+# #619 M4 hardening Phase C: reusable native lifecycle coexists with a
+# per-test covergroup/report; also reused by VCD, MT, coverage-json, and cosim
+# gates so all feature interactions share one deterministic fixture.
+tb_lifecycle_coverage_test | Top | top_counter.sv | - | pass | - | - | LifecycleCoverageTwo
+tb_lifecycle_coverage_test | Top | top_counter.sv | - | pass | - | - | LifecycleCoverageFour
+scoreboard_basic_test | Top | top_counter.sv | - | pass
+scoreboard_data_queue_struct_test | Top | top_counter.sv | - | pass
+regblock_subset_test | Top | top_counter.sv | - | pass
+struct_basic_test | Top | top_counter.sv | - | pass
+struct_nested_test | Top | top_counter.sv | - | pass
+tlm_target_thread_test | TlmReadInitiator | TlmReadInitiator.sv | - | pass
+tlm_target_multi_instance_test | TlmDualReadInitiator | TlmDualReadInitiator.sv | - | pass
+tlm_target_thread_monitor_test | TlmReadInitiator | TlmReadInitiator.sv | - | pass
+tlm_target_always_mixed_passive_test | TlmReadInitiator | TlmReadInitiator.sv | - | pass
+target_nonscalar_state_test | TlmReadInitiator | TlmReadInitiator.sv | - | pass
+target_wide_queue_state_test | TlmReadInitiator | TlmReadInitiator.sv | - | pass
+tlm_target_thread_if_test | TlmReadInitiatorPair | TlmReadInitiatorPair.sv | - | pass
+tlm_target_thread_runtime_loop_test | TlmReadInitiatorRuntimeLen | TlmReadInitiatorRuntimeLen.sv | - | pass
+tlm_target_thread_early_return_test | TlmReadInitiatorRuntimeLen | TlmReadInitiatorRuntimeLen.sv | - | pass
+analysis_sink_connect_test | Top | top_counter.sv | - | pass
+analysis_signed_connect_test | Top | top_counter.sv | - | pass
+testbench_owned_state_connect_test | Top | top_counter.sv | - | pass | - | - | OwnedStateConnectTest
+testbench_owned_state_connect_test | Top | top_counter.sv | - | pass | - | - | OwnedStateConnectFreshTest
+testbench_wide_queue_test | Top | top_counter.sv | - | pass | - | - | WideQueueTest
+scoreboard_component_wide_queue_test | Top | top_counter.sv | - | pass | - | - | ScoreboardComponentWideQueueTest
+passive_analysis_monitor_test | Top | top_counter.sv | - | pass | - | - | PassiveAnalysisMonitorTest
+passive_analysis_monitor_test | Top | top_counter.sv | - | pass | - | - | PassiveAnalysisMonitorFreshTest
+analysis_source_mode_test | Top | top_counter.sv | top_counter.arch | pass | - | - | AnalysisSourceModeTest
+analysis_source_mode_test | Top | top_counter.sv | top_counter.arch | pass | - | - | AnalysisSourceModeFreshTest
+uninitialized_int_local_test | Top | top_counter.sv | top_counter.arch | pass
+promoted_compound_dut_let_test | Top | top_counter.sv | top_counter.arch | pass
+multiple_bound_initiator_test | AxiLiteRegs | AxiLiteRegs.sv | BusAxiLite.arch | pass
+keep_constraints_test | Top | top_counter.sv | top_counter.arch | pass
+wrapping_keep_constraint_test | Top | top_counter.sv | - | pass
+axilite_constraint_test | AxiLiteRegs | AxiLiteRegs.sv | - | pass | axilite_regs_test.harc | - | AxiLiteConstraintTest
+agent_on_handler_test | Top | top_counter.sv | - | pass
+component_event_subscription_test | Top | top_counter.sv | - | pass
+component_method_randomize_test | Top | top_counter.sv | - | pass
+component_subcopy_value_test | Top | top_counter.sv | - | pass
+component_struct_keep_randomize_test | Top | top_counter.sv | - | pass
+phase_struct_keep_randomize_test | Top | top_counter.sv | - | pass
+regblock_access_test | AxiLiteRegs | AxiLiteRegs.sv | - | pass
+regblock_basic_test | AxiLiteRegs | AxiLiteRegs.sv | - | pass
+regblock_bitbash_test | AxiLiteRegs | AxiLiteRegs.sv | - | pass
+regblock_fields_test | AxiLiteRegs | AxiLiteRegs.sv | - | pass
+regblock_addrmap_test | AxiLiteRegs | AxiLiteRegs.sv | - | pass
+regblock_alias_test | AxiLiteRegs | AxiLiteRegs.sv | - | pass
+tb_field_agent_test | Top | top_counter.sv | - | pass
+sequencer_connect_test | Top | top_counter.sv | top_counter.arch | pass
+tseq_basic_test | Top | top_counter.sv | top_counter.arch | pass
+tseq_scalar_test | Top | top_counter.sv | top_counter.arch | pass
+tseq_fixed_vec_test | Top | top_counter.sv | top_counter.arch | pass
+fixed_vec_tseq_abi_test | Top | top_counter.sv | top_counter.arch | pass
+tb_method_tseq_test | Top | top_counter.sv | top_counter.arch | pass
+pure_helper_tseq_test | Top | top_counter.sv | top_counter.arch | pass
+transactor_tseq_return_test | Top | top_counter.sv | top_counter.arch | pass
+inline_helper_tseq_test | Top | top_counter.sv | top_counter.arch | pass
+inline_helper_fixed_vec_test | Top | top_counter.sv | top_counter.arch | pass
+transactor_wait_self_predicate_test | Top | top_counter.sv | top_counter.arch | pass
+transactor_wait_bound_predicate_test | Top | top_counter.sv | top_counter.arch | pass
+promoted_let_runtime_init_test | Top | top_counter.sv | top_counter.arch | pass
+sequencer_tseq_scalar_param_test | Top | top_counter.sv | top_counter.arch | pass
+axilite_fuzz_test | AxiLiteRegs | AxiLiteRegs.sv | - | pass | axilite_regs_test.harc | - | AxiLiteFuzzTest
+heartbeat_idle_test | Top | top_counter.sv | - | pass
+wait_until_quiesce_test | Top | top_counter.sv | - | pass
+agent_periodic_test | Top | top_counter.sv | - | pass
+watchdog_quiesce_test | Top | top_counter.sv | - | pass
+watchdog_trip_diagnostic_test | Top | top_counter.sv | - | fail
+env_quiesced_phase_test | Top | top_counter.sv | - | pass
+transactor_state_field_test | Mshr_Addr_Cam_Dual | cam_dual_basic.sv | - | pass
+axilite_seqdrv_test | AxiLiteRegs | AxiLiteRegs.sv | - | pass
+event_driven_transactor_test | Top | top_counter.sv | top_counter.arch | pass
+transactor_agent_mode_test | AxiLiteRegs | AxiLiteRegs.sv | - | pass
+transactor_env_mode_test | AxiLiteRegs | AxiLiteRegs.sv | - | pass
+dma_engine_tlm_target_test | DmaEngineTlmMem | dma_engine_tlm_mem.sv dma_engine.sv | - | pass
+dma_engine_tlm_mem_model_test | DmaEngineTlmMem | dma_engine_tlm_mem.sv dma_engine.sv | - | pass
+tlm_bind_remap_test | TlmMemory | TlmMemory.sv | - | pass
+probe_basic_test | CpuPipe | cpu_pipeline.sv | - | pass
+probe_force_test | CpuPipe | cpu_pipeline.sv | - | pass
+testbench_probe_dut_test | CpuPipe | cpu_pipeline.sv | - | pass
+axilite_connect_test | AxiLiteRegs | AxiLiteRegs.sv | - | pass
+mshr_cocotb_test | cache_mshr | cache_mshr.sv | - | pass
+transactor_bound_initiator_state_test | AxiLiteRegs | AxiLiteRegs.sv | - | pass
+tlm_method_bus_test | TlmMemory | TlmMemory.sv | - | pass
+transactor_active_test | AxiLiteRegs | AxiLiteRegs.sv | - | pass
+transactor_passive_only_test | AxiLiteRegs | AxiLiteRegs.sv | - | pass
+axilite_bound_mon_test | AxiLiteRegs | AxiLiteRegs.sv | - | pass
+stream_burst_mon_test | stream_burst | stream_burst.sv | - | pass
+bound_component_split_bindings_test | DualByteSource | DualByteSource.sv | - | pass
+axilite_multi_payload_test | AxiLiteRegs | AxiLiteRegs.sv | - | pass
+tlm_target_forwarding_test | TlmForwardingTop | TlmForwardingTop.sv TlmMemory.sv TlmReadInitiatorPair.sv | - | pass
+tlm_target_fork_forwarding_test | TlmForkForwardingTop | TlmForkForwardingTop.sv TlmMemory.sv TlmReadInitiatorPair.sv | - | pass
+transactor_record_param_test | Top | top_counter.sv | - | pass
+axilite_regs_full_test | AxiLiteRegs | AxiLiteRegs.sv | - | pass
+transactor_parse_test | AxiLiteRegs | AxiLiteRegs.sv | - | pass
+relation_inlining_test | Top | top_counter.sv | top_counter.arch | pass
+pipe_reg_test | PipeRegTest | pipe_reg_test.sv | - | pass
+extern_fn_ref_test | Top | top_counter.sv | - | pass | - | extern_fn_ref.cpp
+tlm_target_ooo_lanes_test | TlmOooReadInitiatorPair | TlmOooReadInitiatorPair.sv | - | pass
+tlm_pairing_arch_initiator_test | TlmPairingArchInitiator | TlmPairingArchInitiator.sv | TlmPairingArchInitiator.arch | pass
+tlm_pairing_arch_target_test | TlmPairingArchTarget | TlmPairingArchTarget.sv | TlmPairingArchTarget.arch | pass
+regblock_record_api_test | AxiLiteRegs | AxiLiteRegs.sv | - | pass
+tlm_pairing_arch_burst_target_test | TlmPairingArchBurstTarget | TlmPairingArchBurstTarget.sv | - | pass
+tlm_pairing_arch_burst_initiator_test | TlmPairingArchBurstInitiator | TlmPairingArchBurstInitiator.sv | - | pass
+bind_remap_test | axil_amba | axil_amba.sv | - | pass
+axilite_hooks_test | AxiLiteRegs | AxiLiteRegs.sv | - | pass
+regblock_record_test | AxiLiteRegs | AxiLiteRegs.sv | - | pass
+regblock_wide_fields_test | AxiLiteRegs | AxiLiteRegs.sv | - | pass
+regblock_record_narrow_callback_test | AxiLiteRegs | AxiLiteRegs.sv | - | pass
+regblock_record_recursion_test | AxiLiteRegs | AxiLiteRegs.sv | - | fail
+queue_empty_pop_test | Top | top_counter.sv | - | fail
+aes_cipher_top_test | AesCipherTop | aes_cipher_top.sv aes_key_expand_128.sv xtime.sv | - | pass
+dma_engine_test | DmaEngine | dma_engine.sv | - | pass
+scoreboard_typed_queue_test | ScoreboardTypedQueue | scoreboard_typed_queue.sv | - | pass
+testbench_periodic_post_eval_test | ScoreboardTypedQueue | scoreboard_typed_queue.sv | - | pass
+testbench_periodic_period2_test | ScoreboardTypedQueue | scoreboard_typed_queue.sv | - | pass
+axilite_env_test | AxiLiteRegs | AxiLiteRegs.sv | - | pass
+post_eval_provider_test | PostEvalProvider | post_eval_provider.sv | - | pass
+bus_bind_generic_test | BusRwBind | BusRwBind.sv | - | pass
+wide1024_tlm_test | wide1024_tlm | wide1024_tlm.sv | - | pass
+lz4_decomp_test | Lz4Decomp | Lz4Decomp.sv | Lz4Decomp.arch | pass
+passive_multi_instance_test | Top | top_counter.sv | top_counter.arch | pass
+passive_transactor_state_update_test | Top | top_counter.sv | top_counter.arch | pass
+component_fixed_vec_test | Top | top_counter.sv | top_counter.arch | pass
+zero_fixed_vec_test | Top | top_counter.sv | top_counter.arch | pass
+fixed_vec_event_payload_test | Top | top_counter.sv | top_counter.arch | pass
+nested_fixed_vec_event_payload_test | Top | top_counter.sv | top_counter.arch | pass
+record_fixed_vec_event_payload_test | Top | top_counter.sv | top_counter.arch | pass
+fixed_vec_queue_test | Top | top_counter.sv | top_counter.arch | pass
+fixed_vec_queue_pop_test | Top | top_counter.sv | top_counter.arch | fail
+record_fixed_vec_queue_test | Top | top_counter.sv | top_counter.arch | pass
+record_fixed_vec_queue_pop_test | Top | top_counter.sv | top_counter.arch | fail
+dynamic_list_queue_test | Top | top_counter.sv | top_counter.arch | pass
+dynamic_list_queue_pop_test | Top | top_counter.sv | top_counter.arch | fail
+record_list_queue_test | Top | top_counter.sv | top_counter.arch | pass
+record_list_queue_pop_test | Top | top_counter.sv | top_counter.arch | fail
+scoreboard_record_state_test | Top | top_counter.sv | top_counter.arch | pass
+scoreboard_list_state_test | Top | top_counter.sv | top_counter.arch | pass
+record_list_randomize_test | Top | top_counter.sv | - | pass
+record_list_unsat_test | Top | top_counter.sv | - | fail
+
+# Added by the harc#551 coverage audit. Keep the solver and multi-actor cases
+# in this runtime sweep so TB-IR acceptance alone cannot mask a broken binary.
+tbir_backend_smoke_test | Top | top_counter.sv | top_counter.arch | pass
+multi_active_instance_test | Top | top_counter.sv | - | pass
+soft_constraint_randomize_test | Top | top_counter.sv | - | pass
+target_record_state_test | TlmReadInitiator | TlmReadInitiator.sv | - | pass
+uint64_unique_randomize_test | Top | top_counter.sv | - | pass | - | uint64_unique_randomize_ref.cpp
+transactor_heartbeat_predicates_test | Top | top_counter.sv | top_counter.arch | pass
+component_cycle_post_eval_test | Top | top_counter.sv | - | pass
+component_event_directions_test | Top | top_counter.sv | - | pass
+wide_transactor_return_test | Top | top_counter.sv | top_counter.arch | pass
+fixed_vec_transactor_param_test | Top | top_counter.sv | top_counter.arch | pass
+fixed_vec_pure_helper_test | Top | top_counter.sv | top_counter.arch | pass
+fixed_vec_testbench_method_test | Top | top_counter.sv | top_counter.arch | pass
+nested_record_vec_schema_test | Top | top_counter.sv | - | pass
+enum_variant_scope_test | Top | top_counter.sv | top_counter.arch | pass
+
+randomize_range_preference_test | Top | top_counter.sv | top_counter.arch | pass
+randomize_range_boundary_test | Top | top_counter.sv | top_counter.arch | pass
+
+signed_numeric_range_test | Top | top_counter.sv | - | pass
+ternary_impure_helper_test | Top | top_counter.sv | - | pass
+randomize_rotating_preferences_test | Top | top_counter.sv | top_counter.arch | pass

@@ -613,12 +613,28 @@ pub struct WatchdogDecl {
     pub span: Span,
 }
 
+/// Source level access to a component member. Unmodified members are public.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MemberVisibility {
+    #[default]
+    Public,
+    Private,
+}
+
 /// A field of a component — `name : Type` or `name : direction event<T>` etc.
 #[derive(Debug, Clone)]
 pub struct ComponentField {
+    pub visibility: MemberVisibility,
+    /// Publicly readable field whose mutation is reserved to its declaring component type.
+    pub is_readonly: bool,
     pub name: Ident,
     pub direction: Option<Direction>, // `in` / `out` for ports on driver/monitor
     pub ty: TypeExpr,
+    /// `ref` / `const ref` field — explicit shared reference to a component-shaped
+    /// declaration. By-value remains the default; a reference must be bound
+    /// with `ref <target>` before use. See issue #329.
+    pub is_ref: bool,
+    pub is_const: bool,
     /// `agent : AxiAgent bound to BusAxi4#(...)` — per-instance binding (§11).
     pub bound_to: Option<TypeExpr>,
     pub default: Option<Expr>,
@@ -654,6 +670,7 @@ pub struct ConnectEdge {
 
 #[derive(Debug, Clone)]
 pub struct HookableMethod {
+    pub visibility: MemberVisibility,
     pub name: Ident,
     pub params: Vec<Param>,
     /// Optional `-> Type` clause. `None` for void methods.
@@ -670,6 +687,9 @@ pub struct HookableMethod {
     /// `[&]`-capturing lambda named `<Type>_<method>` resolved by
     /// `resolve_component_method_call` at any call site.
     pub is_hookable: bool,
+    /// Explicit receiver-readonly contract (`readonly function`). Hookable
+    /// methods are not readonly until hook dispatch has a sound const contract.
+    pub is_readonly: bool,
 }
 
 // ── Transactor (§8.1) ──────────────────────────────────────────────────────
@@ -1210,6 +1230,10 @@ pub enum ExprKind {
         expr: Expr,
         ty: TypeExpr,
     },
+    /// `ref <expr>` — explicit reference binding (issue #329). `ref y`
+    /// denotes the address of `y` for assignment to a `ref` field:
+    /// `a.sb = ref sb` binds `a.sb` to the same instance as `sb`.
+    Ref(Expr),
     /// `dut.s_axi_awready <- 1` — channel send / state write target.
     Send {
         target: Expr,
@@ -1245,6 +1269,8 @@ pub enum ExprKind {
     },
     /// `[a..b]` range expression — used in `[range(a,b)]`, `bins`, etc.
     RangeLit {
+        /// Explicit upper endpoint for coverage bins and constraint sums. None denotes legacy `..`.
+        end: Option<RangeEnd>,
         lo: Option<Expr>,
         hi: Option<Expr>,
     },
@@ -1334,45 +1360,7 @@ pub enum UnaryOp {
     BitNot, // ~
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BinaryOp {
-    // arithmetic
-    Add,
-    AddWrap,
-    Sub,
-    SubWrap,
-    Mul,
-    MulWrap,
-    Div,
-    Mod,
-    // comparison
-    Eq,
-    Ne,
-    Lt,
-    Le,
-    Gt,
-    Ge,
-    // logical
-    AndAnd,
-    OrOr,
-    AndKw,
-    OrKw,
-    // bitwise
-    BitAnd,
-    BitOr,
-    BitXor,
-    Shl,
-    Shr,
-    // temporal SVA
-    PipeImplies,     // |->
-    PipeImpliesNext, // |=>
-    Throughout,
-    Within,
-    Intersect,
-    // membership
-    In,
-    Inside,
-}
+pub use crate::numeric_semantics::BinaryOp;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SystemFn {
@@ -1674,8 +1662,16 @@ pub struct Probe {
     pub span: Span,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RangeEnd {
+    Exclusive,
+    Inclusive,
+}
+
 #[derive(Debug, Clone)]
 pub struct ForStmt {
+    /// Explicit endpoint semantics; None retains legacy inclusive behavior.
+    pub range_end: Option<RangeEnd>,
     pub var: Ident,
     pub iter: Expr,
     pub body: Block,
@@ -2148,7 +2144,7 @@ pub(crate) fn expr_node_count(e: &Expr) -> u32 {
             ExprKind::Membership { expr, set } => n(expr).saturating_add(n(set)),
             ExprKind::Cast { expr, .. } => n(expr),
             ExprKind::SetLit(items) => items.iter().fold(0, |a, x| a.saturating_add(n(x))),
-            ExprKind::RangeLit { lo, hi } => lo
+            ExprKind::RangeLit { lo, hi, .. } => lo
                 .as_ref()
                 .map_or(0, n)
                 .saturating_add(hi.as_ref().map_or(0, n)),

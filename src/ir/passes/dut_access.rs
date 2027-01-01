@@ -18,6 +18,7 @@ fn collect_component_covergroups(
         ))
     })?;
     for field in &schema.fields {
+        if field.is_ref { continue; }
         match &field.kind {
             crate::ir::ComponentFieldKind::Covgroup { covgroup } => {
                 out.insert(*covgroup);
@@ -71,7 +72,7 @@ fn record_covergroup_reads_at(
                             expr,
                         )?;
                     }
-                    crate::ir::CovBinValue::Range { lo, hi } => {
+                    crate::ir::CovBinValue::Range { lo, hi, .. } => {
                         for bound in [lo, hi].into_iter().flatten() {
                             if let crate::ir::CovBinBound::Runtime(expr) = bound {
                                 record_expr_reads_at(
@@ -87,7 +88,7 @@ fn record_covergroup_reads_at(
                             }
                         }
                     }
-                    crate::ir::CovBinValue::Eq(crate::ir::CovBinBound::Const(_)) => {}
+                    crate::ir::CovBinValue::Eq(crate::ir::CovBinBound::Const(_) | crate::ir::CovBinBound::ConstSigned(_)) => {}
                 }
             }
         }
@@ -140,6 +141,9 @@ pub struct DutInterfacePort {
     packed_lane_width: Option<u32>,
     packed_lane_type: Option<IrType>,
     unpacked_elements: Option<u32>,
+    index_is_zero_based: bool,
+    sv_index_range: Option<(i64, i64)>,
+    sv_packed_lane_type: Option<IrType>,
 }
 
 impl DutInterfacePort {
@@ -181,6 +185,9 @@ impl DutInterfacePort {
             packed_lane_width,
             packed_lane_type,
             unpacked_elements,
+            index_is_zero_based: true,
+            sv_index_range: None,
+            sv_packed_lane_type: None,
         }
     }
 
@@ -203,6 +210,9 @@ impl DutInterfacePort {
             packed_lane_width,
             packed_lane_type,
             unpacked_elements,
+            index_is_zero_based: true,
+            sv_index_range: None,
+            sv_packed_lane_type: None,
         }
     }
 
@@ -234,6 +244,25 @@ impl DutInterfacePort {
     pub fn packed_lane_type(&self) -> Option<&IrType> {
         self.packed_lane_type.as_ref()
     }
+
+    pub(crate) fn with_zero_based_index(mut self, value: bool) -> Self {
+        self.index_is_zero_based = value;
+        self
+    }
+
+    pub(crate) fn with_sv_packed_lane_type(mut self, value: Option<IrType>) -> Self {
+        self.sv_packed_lane_type = value;
+        self
+    }
+    pub fn sv_packed_lane_type(&self) -> Option<&IrType> { self.sv_packed_lane_type.as_ref() }
+
+    pub fn index_is_zero_based(&self) -> bool { self.index_is_zero_based }
+
+    pub(crate) fn with_sv_index_range(mut self, range: Option<(i64, i64)>) -> Self {
+        self.sv_index_range = range;
+        self
+    }
+    pub fn sv_index_range(&self) -> Option<(i64, i64)> { self.sv_index_range }
 
     pub fn unpacked_elements(&self) -> Option<u32> {
         self.unpacked_elements
@@ -311,6 +340,18 @@ impl DutInterfaceCatalog {
                     "DUT interface port `{}` has an invalid zero-sized lane shape",
                     port.name
                 )));
+            }
+            if let Some((left, right)) = port.sv_index_range {
+                let declared = (i128::from(left) - i128::from(right)).abs() + 1;
+                let elements = port.unpacked_elements.or_else(|| {
+                    port.packed_lane_width.and_then(|lane| port.width.map(|w| w / lane))
+                });
+                if elements.map(i128::from) != Some(declared) {
+                    return Err(DutAccessPlanError(format!(
+                        "DUT interface port `{}` range [{left}:{right}] disagrees with its indexed shape",
+                        port.name
+                    )));
+                }
             }
             if let Some(lane_type) = &port.packed_lane_type {
                 let lane_width = match lane_type {
@@ -624,7 +665,7 @@ impl DutAccessPlan {
         let mut lines = vec![format!("dut={}", self.dut_type)];
         for port in self.interface.ports() {
             lines.push(format!(
-                "port:name={}:direction={:?}:width={:?}:type={:?}:packed_lane={:?}:packed_lane_type={:?}:unpacked_elements={:?}",
+                "port:name={}:direction={:?}:width={:?}:type={:?}:packed_lane={:?}:packed_lane_type={:?}:unpacked_elements={:?}:zero_based_index={}:sv_packed_lane_type={:?}:sv_index_range={:?}",
                 port.name(),
                 port.direction(),
                 port.resolved_width(),
@@ -632,6 +673,9 @@ impl DutAccessPlan {
                 port.packed_lane_width(),
                 port.packed_lane_type(),
                 port.unpacked_elements(),
+                port.index_is_zero_based(),
+                port.sv_packed_lane_type(),
+                port.sv_index_range(),
             ));
         }
         for probe in &self.probes {
@@ -1091,7 +1135,7 @@ fn analyze_impl(
                                 expr,
                             )?;
                         }
-                        crate::ir::CovBinValue::Range { lo, hi } => {
+                        crate::ir::CovBinValue::Range { lo, hi, .. } => {
                             for bound in [lo, hi].into_iter().flatten() {
                                 if let crate::ir::CovBinBound::Runtime(expr) = bound {
                                     record_expr_reads_at(
@@ -1107,7 +1151,7 @@ fn analyze_impl(
                                 }
                             }
                         }
-                        crate::ir::CovBinValue::Eq(crate::ir::CovBinBound::Const(_)) => {}
+                        crate::ir::CovBinValue::Eq(crate::ir::CovBinBound::Const(_) | crate::ir::CovBinBound::ConstSigned(_)) => {}
                     }
                 }
             }
@@ -1138,7 +1182,12 @@ fn analyze_impl(
         }
 
         for (block_index, block) in function.blocks.iter().enumerate() {
-            for stmt in &block.stmts {
+            for (statement, stmt) in block.stmts.iter().enumerate() {
+                let resolved_type = |expression: &crate::ir::integer_semantics::TypedExpr| {
+                    if expression.ty.signed { IrType::SInt(Some(expression.ty.width)) }
+                    else { IrType::UInt(Some(expression.ty.width)) }
+                };
+                let sv_write_type = prepared_sv_write_type(function, block_index, statement);
                 match stmt {
                     Stmt::DutWrite(port, value) => record_use(
                         prog,
@@ -1153,13 +1202,26 @@ fn analyze_impl(
                         } else {
                             DutAccessOperation::Write
                         },
-                        super::super::verify::assignment_expr_type(prog, function, value),
+                        sv_write_type.or_else(|| super::super::verify::assignment_expr_type(prog, function, value)),
                     )?,
                     Stmt::DutRead(destination, port) => {
                         let local_type = function
                             .locals
                             .get(destination.index())
                             .map(|local| local.ty.clone());
+                        // Prepared SV reads have a checked, explicit conversion
+                        // after sampling. Validate the access at its source type;
+                        // the converted result must still match the local type.
+                        let access_type = if let Some(row) = function.sv_assignments.as_ref().and_then(|rows| rows.iter().find(|row| {
+                            row.block.index() == block_index && row.statement == statement && row.destination == *destination
+                        })) {
+                            let converted = resolved_type(&row.expression);
+                            if local_type.as_ref() != Some(&converted)
+                                && !(local_type == Some(IrType::Bool) && converted == IrType::UInt(Some(1))) {
+                                return Err(use_error(function.id, &function.name, block_index, port, "SV read conversion does not match destination type"));
+                            }
+                            port.value_type.clone()
+                        } else { local_type.clone() };
                         record_use(
                             prog,
                             interface,
@@ -1169,7 +1231,7 @@ fn analyze_impl(
                             block_index,
                             port,
                             DutAccessOperation::Read,
-                            local_type.clone(),
+                            access_type,
                         )?;
                         if matches!(local_type, Some(IrType::Unknown)) {
                             let resolved = if port.origin == PortOrigin::Dut {
@@ -1555,6 +1617,22 @@ fn propagate_inferred_local_types(
     }
 }
 
+fn prepared_sv_write_type(
+    function: &crate::ir::TbFunction,
+    block: usize,
+    statement: usize,
+) -> Option<IrType> {
+    let row = function.sv_writes.as_ref()?.iter().find(|row| {
+        row.block.index() == block && row.statement == Some(statement)
+    })?;
+    let ty = row.expression.ty;
+    Some(if ty.signed {
+        IrType::SInt(Some(ty.width))
+    } else {
+        IrType::UInt(Some(ty.width))
+    })
+}
+
 fn validate_resolved_scalar_uses(
     prog: &TbProgram,
     interface: &DutInterfaceCatalog,
@@ -1606,7 +1684,7 @@ fn validate_resolved_scalar_uses(
     }
     for function in &prog.functions {
         for (block_index, block) in function.blocks.iter().enumerate() {
-            for stmt in &block.stmts {
+            for (statement, stmt) in block.stmts.iter().enumerate() {
                 validate_resolved_statement_sinks(
                     prog,
                     function,
@@ -1651,24 +1729,50 @@ fn validate_resolved_scalar_uses(
                                     "has no resolved scalar destination type",
                                 )
                             })?;
-                        validate_contextual_scalar_value(
-                            prog,
-                            function,
-                            value,
-                            &destination,
-                            interface,
-                            entries,
-                            inferred,
-                        )
-                        .map_err(|detail| {
-                            use_error(
+                        if let Some(actual) =
+                            prepared_sv_write_type(function, block_index, statement)
+                        {
+                            if actual != destination
+                                && !(destination == IrType::Bool && actual == IrType::UInt(Some(1)))
+                            {
+                                return Err(use_error(
+                                    function.id,
+                                    &function.name,
+                                    block_index,
+                                    port,
+                                    &format!(
+                                        "SV write conversion type {actual:?} does not match destination type {destination:?}"
+                                    ),
+                                ));
+                            }
+                        } else if function.sv_writes.is_some() {
+                            return Err(use_error(
                                 function.id,
                                 &function.name,
                                 block_index,
                                 port,
-                                &format!("has incompatible written value: {detail}"),
+                                "missing prepared SV write",
+                            ));
+                        } else {
+                            validate_contextual_scalar_value(
+                                prog,
+                                function,
+                                value,
+                                &destination,
+                                interface,
+                                entries,
+                                inferred,
                             )
-                        })?;
+                            .map_err(|detail| {
+                                use_error(
+                                    function.id,
+                                    &function.name,
+                                    block_index,
+                                    port,
+                                    &format!("has incompatible written value: {detail}"),
+                                )
+                            })?;
+                        }
                     }
                     Stmt::ComponentCall {
                         function: target,

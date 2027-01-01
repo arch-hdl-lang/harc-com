@@ -16,6 +16,12 @@ impl Emitter {
         depth: usize,
     ) {
         self.push_probe_shadow_scope();
+        // A `let` must remain visible to later siblings in this source block,
+        // so guarding only its declaration would change lexical scope. Keep
+        // one guard open from each declaration through the end of the block:
+        // the declaration is skipped after an earlier return, while later
+        // statements can still refer to it on the live path.
+        let mut let_regions = 0usize;
         for (index, stmt) in block.stmts.iter().enumerate() {
             let prior_source_id = self.current_source_id;
             let source_id = block.stmt_source(index);
@@ -23,19 +29,28 @@ impl Emitter {
                 self.current_source_id = source_id;
             }
             if matches!(stmt.kind, StmtKind::Let(_)) {
-                self.emit_target_tlm_stmt(stmt, rsp_var, rsp_ty, returned_var, depth);
+                let region_depth = depth + let_regions;
+                self.pad(region_depth);
+                writeln!(self.out, "if (!{returned_var}) {{").ok();
+                self.emit_target_tlm_stmt(stmt, rsp_var, rsp_ty, returned_var, region_depth + 1);
                 if let StmtKind::Let(let_stmt) = &stmt.kind {
                     self.declare_probe_shadow(&let_stmt.name.name);
                 }
+                let_regions += 1;
                 self.current_source_id = prior_source_id;
                 continue;
             }
-            self.pad(depth);
+            let stmt_depth = depth + let_regions;
+            self.pad(stmt_depth);
             writeln!(self.out, "if (!{returned_var}) {{").ok();
-            self.emit_target_tlm_stmt(stmt, rsp_var, rsp_ty, returned_var, depth + 1);
-            self.pad(depth);
+            self.emit_target_tlm_stmt(stmt, rsp_var, rsp_ty, returned_var, stmt_depth + 1);
+            self.pad(stmt_depth);
             writeln!(self.out, "}}").ok();
             self.current_source_id = prior_source_id;
+        }
+        for region in (0..let_regions).rev() {
+            self.pad(depth + region);
+            writeln!(self.out, "}}").ok();
         }
         self.pop_probe_shadow_scope();
     }
@@ -106,16 +121,10 @@ impl Emitter {
                 if let ExprKind::RangeLit {
                     lo: Some(lo),
                     hi: Some(hi),
+                    ..
                 } = &*f.iter.kind
                 {
-                    write!(self.out, "for (int64_t {var} = ").ok();
-                    self.emit_expr(lo);
-                    // `for i in lo .. hi` is INCLUSIVE of `hi` (matches ARCH);
-                    // emit `<=`, not `<`. Keep in lockstep with the tbir
-                    // lowering in `ir::lower::control::lower_for`.
-                    write!(self.out, "; {var} <= ").ok();
-                    self.emit_expr(hi);
-                    writeln!(self.out, "; {var}++) {{").ok();
+                    self.emit_numeric_for_header(f, lo, hi);
                     self.push_probe_shadow_scope();
                     self.declare_probe_shadow(var);
                     self.emit_target_tlm_body(&f.body, rsp_var, rsp_ty, returned_var, depth + 1);
@@ -140,9 +149,10 @@ impl Emitter {
             }
             StmtKind::Repeat(r) => {
                 self.pad(depth);
-                write!(self.out, "for (int64_t _r = 0; _r < ").ok();
+                let counter = self.fresh_internal_name("repeat_counter");
+                write!(self.out, "for (int64_t {counter} = 0; {counter} < ").ok();
                 self.emit_expr(&r.count);
-                writeln!(self.out, "; _r++) {{").ok();
+                writeln!(self.out, "; {counter}++) {{").ok();
                 self.emit_target_tlm_body(&r.body, rsp_var, rsp_ty, returned_var, depth + 1);
                 self.pad(depth + 1);
                 writeln!(self.out, "if ({returned_var}) break;").ok();

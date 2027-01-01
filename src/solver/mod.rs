@@ -6,6 +6,7 @@
 
 pub mod problem_table;
 pub mod runtime;
+pub(crate) mod sv_z3;
 pub mod z3;
 
 use std::collections::BTreeMap;

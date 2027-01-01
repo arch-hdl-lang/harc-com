@@ -1,0 +1,282 @@
+{
+  "issue_shift": {
+    "width": 64,
+    "hex": "0000010000000000"
+  },
+  "issue_not": {
+    "width": 64,
+    "hex": "fffffffffffffff0"
+  },
+  "issue_nested": {
+    "width": 64,
+    "hex": "0000000000000080"
+  },
+  "narrow_shift": {
+    "width": 8,
+    "hex": "00"
+  },
+  "narrow_not": {
+    "width": 8,
+    "hex": "f0"
+  },
+  "narrow_nested": {
+    "width": 8,
+    "hex": "00"
+  },
+  "concat_boundary": {
+    "width": 64,
+    "hex": "0000000000000000"
+  },
+  "signed_logical": {
+    "width": 8,
+    "hex": "40"
+  },
+  "signed_arithmetic": {
+    "width": 8,
+    "hex": "c0"
+  },
+  "unsigned_arithmetic": {
+    "width": 8,
+    "hex": "40"
+  },
+  "signed_negative_count": {
+    "width": 8,
+    "hex": "00"
+  },
+  "arithmetic_context": {
+    "width": 9,
+    "hex": "100"
+  },
+  "arithmetic_narrow": {
+    "width": 8,
+    "hex": "00"
+  },
+  "comparison_context": {
+    "width": 1,
+    "hex": "1"
+  },
+  "ternary_context": {
+    "width": 9,
+    "hex": "100"
+  },
+  "wide_count": {
+    "width": 64,
+    "hex": "0000010000000000"
+  },
+  "count64": {
+    "width": 64,
+    "hex": "0000000000000000"
+  },
+  "count65": {
+    "width": 65,
+    "hex": "00000000000000000"
+  },
+  "count128": {
+    "width": 128,
+    "hex": "00000000000000000000000000000000"
+  },
+  "count129": {
+    "width": 129,
+    "hex": "000000000000000000000000000000000"
+  },
+  "edge64": {
+    "width": 64,
+    "hex": "8000000000000000"
+  },
+  "edge65": {
+    "width": 65,
+    "hex": "10000000000000000"
+  },
+  "edge128": {
+    "width": 128,
+    "hex": "80000000000000000000000000000000"
+  },
+  "edge129": {
+    "width": 129,
+    "hex": "100000000000000000000000000000000"
+  },
+  "truth_high": {
+    "width": 1,
+    "hex": "1"
+  },
+  "predicate_shift": {
+    "width": 1,
+    "hex": "1"
+  },
+  "predicate_not": {
+    "width": 1,
+    "hex": "1"
+  },
+  "predicate_ternary": {
+    "width": 1,
+    "hex": "1"
+  },
+  "control_count": {
+    "width": 8,
+    "hex": "03"
+  },
+  "control_sum": {
+    "width": 8,
+    "hex": "04"
+  },
+  "conv_zero": {
+    "width": 16,
+    "hex": "0080"
+  },
+  "conv_sign": {
+    "width": 16,
+    "hex": "ff80"
+  },
+  "conv_resize": {
+    "width": 16,
+    "hex": "ff80"
+  },
+  "conv_cast_unsigned": {
+    "width": 16,
+    "hex": "ff80"
+  },
+  "conv_cast_signed": {
+    "width": 16,
+    "hex": "0080"
+  },
+  "conv_trunc": {
+    "width": 4,
+    "hex": "0"
+  },
+  "conv_boundary": {
+    "width": 64,
+    "hex": "000000000000007f"
+  },
+  "cast_boundary": {
+    "width": 64,
+    "hex": "0000000000000000"
+  },
+  "typed_cast_context": {
+    "width": 64,
+    "hex": "0000010000000000"
+  },
+  "indexed_wide": {
+    "width": 128,
+    "hex": "00000010000000000000000000000000"
+  },
+  "indexed_not": {
+    "width": 128,
+    "hex": "ffffffefffffffffffffffffffffffff"
+  },
+  "indexed_negative": {
+    "width": 128,
+    "hex": "ffffffffffffffffffffffffffffffff"
+  },
+  "indexed_packed": {
+    "width": 8,
+    "hex": "80"
+  },
+  "indexed_unsigned": {
+    "width": 1,
+    "hex": "1"
+  },
+  "indexed_element": {
+    "width": 16,
+    "hex": "ff80"
+  },
+  "indexed_oob_packed": {
+    "width": 8,
+    "hex": "00"
+  },
+  "indexed_oob_array": {
+    "width": 8,
+    "hex": "00"
+  },
+  "indexed_oob_constant": {
+    "width": 8,
+    "hex": "00"
+  },
+  "indexed_write_guard_packed": {
+    "width": 8,
+    "hex": "17"
+  },
+  "indexed_write_guard_array": {
+    "width": 8,
+    "hex": "25"
+  },
+  "range_wide_hi": {
+    "width": 128,
+    "hex": "80000000000000000000000000000005"
+  },
+  "range_wide_lo": {
+    "width": 128,
+    "hex": "40000000000000000000000000000002"
+  },
+  "range_signed": {
+    "width": 65,
+    "hex": "1ffffffffffffffff"
+  },
+  "range_extended": {
+    "width": 128,
+    "hex": "fffffffffffffffffffffffffffffffe"
+  },
+  "range_ascending_hi": {
+    "width": 8,
+    "hex": "11"
+  },
+  "range_ascending_lo": {
+    "width": 8,
+    "hex": "44"
+  },
+  "range_negative_hi": {
+    "width": 8,
+    "hex": "55"
+  },
+  "range_negative_lo": {
+    "width": 8,
+    "hex": "88"
+  },
+  "range_ascending_write": {
+    "width": 32,
+    "hex": "aa2233bb"
+  },
+  "range_negative_write": {
+    "width": 32,
+    "hex": "cc6677dd"
+  },
+  "const_shift": {
+    "width": 64,
+    "hex": "0000010000000000"
+  },
+  "const_mask": {
+    "width": 64,
+    "hex": "fffffffffffffff0"
+  },
+  "const_trunc": {
+    "width": 8,
+    "hex": "34"
+  },
+  "const_wide": {
+    "width": 128,
+    "hex": "00000010000000000000000000000000"
+  },
+  "const_logical": {
+    "width": 8,
+    "hex": "40"
+  },
+  "arithmetic_widen": {
+    "width": 64,
+    "hex": "ffffffffffffffc0"
+  },
+  "arithmetic_wide": {
+    "width": 128,
+    "hex": "ffffffffffffffff8000000000000000"
+  },
+  "arithmetic_unsigned_context": {
+    "width": 1,
+    "hex": "1"
+  },
+  "arithmetic_overshift": {
+    "width": 8,
+    "hex": "ff"
+  },
+  "arithmetic_negative_count": {
+    "width": 8,
+    "hex": "ff"
+  }
+}

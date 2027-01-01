@@ -1,0 +1,57 @@
+testbench SvIntegerIndexedTb
+    dut : SvIntegerIndexed
+end testbench SvIntegerIndexedTb
+
+impl SvIntegerIndexedTest for SvIntegerIndexedTb
+    run
+        let one : uint<8> = 1
+        let i : uint<8> = 2
+        dut.wide_in = one << 100
+        dut.edge_in = one << 64
+        dut.signed_in = -1
+        dut.packed_in = 0
+        dut.packed_in[0] = 23
+        dut.array_in[0] = 37
+        dut.packed_in[i] = one << 7
+        dut.named_in = 16'hffff
+        dut.signed_packed_in = 16'hffff
+        dut.array_in[i] = -128
+        wait 1 cycle
+        assert dut.wide_out == 128'h10000000000000000000000000 else fail("wide shift")
+        assert dut.edge_out == 65'h10000000000000000 else fail("65 bit boundary")
+        assert dut.signed_out < 0 else fail("signed128")
+        let signed_snapshot = dut.signed_out
+        let signed65 : sint<65> = -1
+        assert signed65 < 0 else fail("signed65 storage")
+        log(info, "SIGNED_WIDE a=${signed_snapshot:x} b=${signed65:x}")
+        let wide_snapshot = dut.wide_out
+        let lane = dut.packed_out[i]
+        let signed_lane = dut.array_out[i]
+        assert lane == 128 && signed_lane < 0 else fail("indexed reads")
+        assert dut.named_out[0] < 0 else fail("named signed packed element")
+        assert dut.signed_packed_out[0] > 0 else fail("packed selections are unsigned")
+        let narrow : uint<8> = (dut.wide_out >> 96).trunc<8>()
+        assert narrow == 16 else fail("wide narrowing")
+        let extended : sint<128> = signed_lane.sext<128>()
+        assert extended < 0 else fail("extension to128")
+        let over : uint<128> = one << 128
+        assert over == 0 else fail("128 overshift")
+        let huge : uint<128> = 128'h10000000000000000
+        let negative : sint<8> = -1
+        assert dut.packed_out[99] == 0 else fail("constant out of range")
+        assert dut.packed_out[huge] == 0 else fail("large index read")
+        assert dut.array_out[negative] == 0 else fail("negative index read")
+        log(info, "INDEX_GUARD packed=${dut.packed_out[huge]} array=${dut.array_out[negative]}")
+        dut.packed_in[huge] = 1
+        dut.array_in[huge] = 1
+        dut.wide_in = ~dut.wide_out
+        dut.edge_in = 0
+        wait 1 cycle
+        assert dut.packed_out[i] == 128 else fail("out of range write")
+        assert dut.packed_out[0] == 23 && dut.array_out[0] == 37 else fail("full width index guard")
+        assert dut.array_out[i] < 0 else fail("array out of range write")
+        assert wide_snapshot == 128'h10000000000000000000000000 else fail("wide snapshot")
+        assert dut.wide_out == 128'hffffffefffffffffffffffffffffffff else fail("wide complement")
+        log(info, "SV_INDEXED_WIDE_PASS narrow=${narrow} lane=${lane}")
+    end run
+end impl SvIntegerIndexedTest

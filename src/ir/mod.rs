@@ -7,7 +7,10 @@
 //! rejected at lowering time with a precise diagnostic — the IR never
 //! silently mis-lowers or redirects users to the retired v1 backend.
 
+pub mod component_ref_binding;
 pub mod display;
+pub mod integer_semantics;
+pub mod integer_source;
 pub mod lower;
 pub mod passes;
 pub(crate) mod scalar;
@@ -151,6 +154,11 @@ impl TseqElem {
 /// `merge_for_sim` + impl-for desugaring).
 #[derive(Debug, Clone, Default)]
 pub struct TbProgram {
+    /// Lowered with deferred SV checks; executable emission must prepare it first.
+    pub requires_sv_preparation: bool,
+    /// Folded SV constants retain width and sign for captured source expressions.
+    pub sv_constants: Option<std::collections::BTreeMap<String, Expr>>,
+    pub sv_relations: std::collections::BTreeMap<String, crate::ast::RelationDecl>,
     pub functions: Vec<TbFunction>,
     /// Canonical reusable testbench declarations. Multiple `impl` tests may
     /// point at one type while each keeps its own per-run `TestbenchSchema`.
@@ -421,6 +429,10 @@ pub struct CoverCheckSchema {
 /// solver. See `docs/tbir-mvp.md` for the divergence record.
 #[derive(Debug, Clone)]
 pub struct ConstraintSite {
+    /// Original SV lexical bindings, retained until source types are resolved.
+    pub sv_source: Option<crate::constraints::sv::SvConstraintSource>,
+    /// Resolved SV scalar clauses. The runtime must use these in SV mode.
+    pub sv_constraints: Option<crate::constraints::sv::SvConstraints>,
     /// Record type name (`transaction`/`struct`) of the target local.
     pub record: String,
     /// Source `randomize(t)` target expression. Together with `source_id`,
@@ -437,6 +449,12 @@ pub struct ConstraintSite {
     /// `randomize(t)` (false) vs blocking `randomize(t) with ...` (the
     /// AST `blocking` flag) — selects v1's queued vs blocking solve shell.
     pub blocking: bool,
+    /// Lexically visible scalar bindings at this site. Preserve local identity
+    /// across shadowing and backend-specific C++ name assignment.
+    pub scalar_bindings: Vec<(String, LocalId, IrType)>,
+    /// Lexically visible record bindings used to type captured record fields
+    /// in constraints (including their declared signedness and width).
+    pub record_bindings: Vec<(String, String)>,
     /// Stable problem-table identity (`ConstraintProblemId.0`) when the typed
     /// constraint IR built a Z3-ready problem for this site; `None` when
     /// the site has no solver problem (lower/backend error — v1 then
@@ -502,6 +520,10 @@ pub struct RegFieldSchema {
     pub bit_pos: u32,
     /// Field width in bits (derived from the field type).
     pub bit_width: u32,
+    /// The field type is `sint<N>` / `SInt<N>`: a read sign-extends the
+    /// extracted bits and yields `sint<N>`. A write stores the value's
+    /// low `N` bits, i.e. the two's-complement pattern.
+    pub signed: bool,
     /// Field access policy (the field's own, defaulting to the
     /// register's policy when the field decl omits an `access` clause).
     pub access: RegAccess,
@@ -667,6 +689,8 @@ pub struct TransactorMethodSchema {
     /// a hookable method may be targeted by `on ... pre/post` handlers or
     /// hook-triggered covergroups.
     pub hookable: bool,
+    /// Receiver-readonly source contract (`readonly function`).
+    pub readonly: bool,
     /// True when this method is declared inside the transactor's `when
     /// active` block (as opposed to the always-on body). A method that is
     /// active-only is NOT callable on a `passive` instance — the call site
@@ -743,9 +767,9 @@ pub struct RecordFieldSchema {
     /// field or a dynamic `list<T>`. The element type/width is carried in
     /// `ty`; lists are distinguished by `IrType::Seq(T)`.
     pub vec_len: Option<usize>,
-    /// Declared `default <lit>` value (int/bool literals only), or
-    /// `None` for the type-appropriate zero — same fallback as v1.
-    pub default: Option<u64>,
+    /// Declared `default` value, or `None` for the type-appropriate zero —
+    /// same fallback as v1.
+    pub default: Option<ScalarDefault>,
     /// `!` prefix — pinned during randomization. Inert until the
     /// randomize slice lands; carried for the constraint seam.
     pub non_random: bool,
@@ -823,12 +847,66 @@ pub enum ScoreboardFieldKind {
     Queue { elem: QueueElem },
 }
 
-/// Width-preserving initializer for persistent scoreboard scalar state.
-#[derive(Debug, Clone)]
-pub enum ScoreboardScalarDefault {
+/// Width-preserving initializer for a persistent scalar field (component,
+/// scoreboard, transactor-state, record and testbench fields).
+///
+/// `Narrow(v)` is the field's value `v` (a 64-bit pattern read with the
+/// field's signedness for a field of at most 64 bits; for a wider field
+/// lowering only produces `Narrow` for `0 ..= 2^63 - 1`). `Wide(words)` is
+/// the full value of a field wider than 64 bits as LSB-first 32-bit words,
+/// exactly as many as the field's carrier holds (4 for `_harc_u128`,
+/// `ceil(W / 32)` for `HarcWide`), two's-complement sign-extended across all
+/// of them for a negative signed value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScalarDefault {
     Narrow(u64),
     /// LSB-first 32-bit words, matching `Expr::WideLiteral`.
     Wide(Vec<u32>),
+}
+
+/// The scoreboard spelling the default type was introduced under.
+pub type ScoreboardScalarDefault = ScalarDefault;
+
+impl ScalarDefault {
+    /// The value as a 64-bit pattern: the `Narrow` value, or the low two
+    /// words of a `Wide` one. Only meaningful for fields of at most 64 bits.
+    pub fn low_u64(&self) -> u64 {
+        match self {
+            ScalarDefault::Narrow(v) => *v,
+            ScalarDefault::Wide(words) => {
+                let lo = words.first().copied().unwrap_or(0) as u64;
+                let hi = words.get(1).copied().unwrap_or(0) as u64;
+                lo | (hi << 32)
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for ScalarDefault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ScalarDefault::Narrow(v) => write!(f, "{v}"),
+            ScalarDefault::Wide(words) => {
+                write!(f, "0x")?;
+                let significant = words
+                    .iter()
+                    .rposition(|w| *w != 0)
+                    .map_or(1, |top| top + 1)
+                    .min(words.len());
+                if significant == 0 {
+                    return write!(f, "0");
+                }
+                for (i, w) in words[..significant].iter().rev().enumerate() {
+                    if i == 0 {
+                        write!(f, "{w:x}")?;
+                    } else {
+                        write!(f, "{w:08x}")?;
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 /// The element type of a `queue<T>` field: an exact scalar IR type, a
@@ -1443,6 +1521,10 @@ impl ComponentKindTag {
 pub struct ComponentFieldSchema {
     pub name: String,
     pub kind: ComponentFieldKind,
+    pub is_ref: bool,
+    /// A `const ref` is a read-only view of its target. This qualifier is
+    /// attached to the binding slot, not the target object itself.
+    pub is_const_ref: bool,
     /// The source body that declared this field.
     pub activation: Activation,
 }
@@ -1456,7 +1538,7 @@ pub struct FixedVecSchema {
 #[derive(Debug, Clone)]
 pub enum ComponentFieldKind {
     /// `count : uint<32> default 0` — a scalar host counter.
-    Scalar { ty: IrType, default: u64 },
+    Scalar { ty: IrType, default: ScalarDefault },
     /// `words : Vec<uint<64>, 4>` — fixed, by-value component state.
     FixedVec(FixedVecSchema),
     /// `current : Sample` — a value-record held as persistent host-side
@@ -1600,6 +1682,8 @@ pub struct ComponentMethodSchema {
     /// false for `function` (no hooks). Mirrors v1's
     /// `HookableMethod::is_hookable`.
     pub hookable: bool,
+    /// Receiver-readonly source contract for `readonly function` methods.
+    pub readonly: bool,
     /// Covergroup auto-samplers that subscribe to this component method's
     /// pre/post hook boundary (`covergroup G @(sb.observe(t) post)`).
     pub cov_hook_subs: Vec<(CovgroupId, crate::ast::HookSide)>,
@@ -1897,6 +1981,8 @@ pub struct TestbenchMethodSchema {
     pub module_param_types: Vec<Option<String>>,
     pub ret_ty: Option<IrType>,
     pub hookable: bool,
+    /// Receiver-readonly source contract (`readonly function`).
+    pub readonly: bool,
 }
 
 /// One testbench-scoped `on <N> cycles ... end on` periodic handler
@@ -2035,8 +2121,8 @@ pub struct RegblockBinding {
 pub struct TbScalarFieldSchema {
     pub name: String,
     pub ty: IrType,
-    /// Declared `default <lit>` value, or 0 (v1's fallback).
-    pub default: u64,
+    /// Declared `default` value, or 0 (v1's fallback).
+    pub default: ScalarDefault,
 }
 
 /// One testbench-owned FIFO (`pending : queue<uint<32>>` or
@@ -2070,7 +2156,7 @@ pub struct StateFieldSchema {
 pub enum StateFieldKind {
     /// `read_count : uint<32> default 0` — a scalar host counter/latch.
     /// `default` is the declared initializer literal (0 fallback).
-    Scalar { ty: IrType, default: u64 },
+    Scalar { ty: IrType, default: ScalarDefault },
     /// `pending : queue<uint<32>>` / `pending : queue<Record>` — a FIFO
     /// whose element is an exact scalar type through 1024 bits or a
     /// value-record. Manipulated through the state-queue ops
@@ -2500,8 +2586,60 @@ pub(crate) fn sequence_element_compatible(expected: &IrType, actual: &IrType) ->
     }
 }
 
+/// Original assignment syntax and lexical bindings, before runtime lowering.
+/// Block/statement coordinates refer to the freshly lowered function only.
+#[derive(Debug, Clone)]
+pub struct AssignmentSource {
+    pub source_id: crate::ast::SourceId,
+    pub ports: std::collections::BTreeMap<String, PortRef>,
+    pub block: BlockId,
+    pub statement: usize,
+    pub destination: LocalId,
+    /// None for a source declaration with implicit default initialization.
+    pub expression: Option<crate::ast::Expr>,
+    pub bindings: std::collections::BTreeMap<String, LocalId>,
+    /// Some(true): declared let; Some(false): inferred let; None: assignment/return.
+    pub declaration: Option<bool>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedAssignment {
+    pub block: BlockId,
+    pub statement: usize,
+    pub destination: LocalId,
+    pub expression: integer_semantics::TypedExpr,
+}
+
+/// Original condition syntax and lexical bindings, before runtime lowering.
+/// None identifies a branch terminator; Some identifies an immediate check.
+#[derive(Debug, Clone)]
+pub struct ConditionSource {
+    pub source_id: crate::ast::SourceId,
+    pub ports: std::collections::BTreeMap<String, PortRef>,
+    pub block: BlockId,
+    pub statement: Option<usize>,
+    pub expression: crate::ast::Expr,
+    pub bindings: std::collections::BTreeMap<String, LocalId>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedCondition {
+    pub block: BlockId,
+    pub statement: Option<usize>,
+    pub expression: integer_semantics::TypedExpr,
+}
+
 #[derive(Debug, Clone)]
 pub struct TbFunction {
+    /// Present only in a prepared experimental SV codegen clone.
+    pub sv_assignments: Option<Vec<ResolvedAssignment>>,
+    pub assignment_sources: Vec<AssignmentSource>,
+    pub sv_conditions: Option<Vec<ResolvedCondition>>,
+    pub condition_sources: Vec<ConditionSource>,
+    pub write_sources: Vec<ConditionSource>,
+    /// Locals introduced solely to sample a port while lowering an expression.
+    pub port_snapshots: std::collections::BTreeSet<LocalId>,
+    pub sv_writes: Option<Vec<ResolvedCondition>>,
     pub id: FunctionId,
     pub name: String,
     pub kind: FunctionKind,
@@ -2734,6 +2872,8 @@ pub enum Stmt {
     Log {
         level: LogLevel,
         args: FmtArgs,
+        /// Per-message `verbosity=` / `id=` (spec §7.7); default = none.
+        attrs: LogAttrs,
     },
     AssertCheck {
         cond: Expr,
@@ -2823,6 +2963,10 @@ pub enum Stmt {
         dest: Option<LocalId>,
         call: Expr,
     },
+    /// Statement-position invocation of a pure helper with no declared
+    /// return type.  The call is kept out of `Assign` because a void helper
+    /// has no return local and therefore cannot carry value-return metadata.
+    HelperCall { call: Expr },
     /// One `wait until … timeout` failure-diagnostic line: a
     /// `sim_log_line("FAIL", …)` that does NOT bump the error counter
     /// (v1 bumps `errors` exactly once per timed-out wait — that bump
@@ -2957,6 +3101,7 @@ pub enum Stmt {
         dst: ComponentBase,
         field: String,
         src: ComponentBase,
+        is_ref: bool,
     },
     /// `<dst> = <src>` — a whole composite-component value copy where the
     /// destination is itself a testbench-owned component binding.
@@ -3095,7 +3240,8 @@ pub enum ScoreboardOp {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LogLevel {
-    /// `log(debug, ...)` — printed with a DEBUG tag; no test-result
+    /// `log(debug, ...)` — printed with a DEBUG tag when the runtime
+    /// `--verbosity` threshold is HIGH or above; no test-result
     /// effect (v1 passes any severity ident through uppercased).
     Debug,
     Info,
@@ -3107,6 +3253,63 @@ pub enum LogLevel {
         path: String,
         level: FileLogLevel,
     },
+}
+
+/// Per-message `log` attributes (spec §7.7). `verbosity` overrides the
+/// severity's default verbosity; `id` selects a `--verbosity-of ID=LEVEL`
+/// threshold. Hidden messages are omitted from all report destinations.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LogAttrs {
+    pub verbosity: Option<LogVerbosity>,
+    pub id: Option<String>,
+}
+
+impl LogAttrs {
+    pub fn is_empty(&self) -> bool {
+        self.verbosity.is_none() && self.id.is_none()
+    }
+}
+
+/// Verbosity levels, ordered LOW < MEDIUM < HIGH < DEBUG < FULL (§7.7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LogVerbosity {
+    Low,
+    Medium,
+    High,
+    Debug,
+    Full,
+}
+
+impl LogVerbosity {
+    pub const ALL: [LogVerbosity; 5] = [
+        LogVerbosity::Low,
+        LogVerbosity::Medium,
+        LogVerbosity::High,
+        LogVerbosity::Debug,
+        LogVerbosity::Full,
+    ];
+
+    /// Rank used by the runtime (`HarcVerbosity`): LOW = 0 … FULL = 4.
+    pub fn rank(self) -> u8 {
+        self as u8
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            LogVerbosity::Low => "LOW",
+            LogVerbosity::Medium => "MEDIUM",
+            LogVerbosity::High => "HIGH",
+            LogVerbosity::Debug => "DEBUG",
+            LogVerbosity::Full => "FULL",
+        }
+    }
+
+    /// Case-insensitive level name.
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|v| v.name().eq_ignore_ascii_case(name))
+    }
 }
 
 /// Severity inside a `logf` file sink (no nested `File`).
@@ -3627,6 +3830,9 @@ pub enum IdleKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WidthCastKind {
     Trunc,
+    /// A coverpoint `.trunc<N>()` whose receiver width must be checked once
+    /// the emitter has bound it. Bare casts and masks use `Trunc`.
+    TruncMethod,
     Zext,
     Sext,
     Resize,
@@ -3764,6 +3970,7 @@ pub enum BinOp {
     BitXor,
     Shl,
     Shr,
+    Ashr,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3928,7 +4135,7 @@ pub struct CoverBinSchema {
 /// One member of a bin's value set: an exact value (`{3}`) or an
 /// inclusive range (`[a..b]`, with either bound open). A bin spec like
 /// `{[1..3], 7}` lowers to `[Range{1,3}, Eq(7)]`. Range bounds are
-/// inclusive on both ends — v1's hit test is `_v >= lo && _v <= hi`.
+/// lower-inclusive; `upper_exclusive` selects `< hi` instead of `<= hi`.
 ///
 /// BOTH forms carry a [`CovBinBound`]: either a folded compile-time
 /// constant (`{3}`, `[1..3]`, `[LO..HI]` const names) or a genuine
@@ -3942,6 +4149,7 @@ pub struct CoverBinSchema {
 pub enum CovBinValue {
     Eq(CovBinBound),
     Range {
+        upper_exclusive: bool,
         lo: Option<CovBinBound>,
         hi: Option<CovBinBound>,
     },
@@ -3953,6 +4161,10 @@ pub enum CovBinValue {
 #[derive(Debug, Clone)]
 pub enum CovBinBound {
     Const(u64),
+    /// A folded signed constant. Keeping signedness here prevents a
+    /// negative constant's two's-complement carrier bits from becoming an
+    /// unsigned C++ comparison operand during covergroup emission.
+    ConstSigned(i64),
     Runtime(Expr),
 }
 

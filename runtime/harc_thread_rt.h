@@ -32,8 +32,13 @@
 #pragma once
 
 #include <coroutine>
+#include <memory>
+#include <unordered_set>
+#include <algorithm>
 #include <functional>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <initializer_list>
 #include <type_traits>
 #include <utility>
@@ -49,6 +54,27 @@
 typedef unsigned __int128 _harc_u128;
 
 namespace harc_rt {
+
+struct HarcFatalAbort {};
+
+// Fatal cancellation is test-local and shared atomically with actor workers.
+struct FatalFlag {
+    std::atomic<bool> value{false};
+    FatalFlag(bool initial = false) : value(initial) {}
+    void operator=(bool v) { value.store(v, std::memory_order_release); }
+    operator bool() const { return value.load(std::memory_order_acquire); }
+    void check() const { if (*this) throw HarcFatalAbort{}; }
+};
+inline thread_local const FatalFlag* active_fatal = nullptr;
+// Each OS worker installs the same token; nested test scopes restore their
+// predecessor so cancellation cannot leak into a later test.
+struct FatalScope {
+    const FatalFlag* previous;
+    explicit FatalScope(const FatalFlag& flag) : previous(active_fatal) { active_fatal = &flag; }
+    ~FatalScope() { active_fatal = previous; }
+    FatalScope(const FatalScope&) = delete;
+};
+inline void cancellation_point() { if (active_fatal) active_fatal->check(); }
 
 // ── Wide-vector interop ─────────────────────────────────────────────────────
 //
@@ -69,6 +95,65 @@ namespace harc_rt {
 // `_harc_u128` typedef is at file scope above; the helpers below use
 // it for the value type so codegen can emit `_harc_u128` literals
 // without namespace qualification.
+
+// BEGIN FORMAL WORD KERNELS
+// Arithmetic kernels operate on distinct, valid arrays of `count` words.
+// Runtime wrappers supply std::array storage; proofs use the same bodies.
+inline void harc_word_mask(uint32_t* words, unsigned count, unsigned width) {
+    const unsigned total = count * 32;
+    if (width >= total) return;
+    const unsigned keep_words = width / 32;
+    const unsigned keep_bits = width % 32;
+    for (unsigned i = keep_words + (keep_bits ? 1 : 0); i < count; ++i) words[i] = 0;
+    if (keep_words < count) {
+        if (keep_bits == 0) {
+            for (unsigned i = keep_words; i < count; ++i) words[i] = 0;
+        } else {
+            words[keep_words] &= (static_cast<uint32_t>(1) << keep_bits) - 1u;
+        }
+    }
+}
+
+inline void harc_word_sext(uint32_t* words, unsigned count, unsigned source_width, unsigned dest_width) {
+    harc_word_mask(words, count, source_width);
+    if (source_width == 0 || dest_width == 0) {
+        for (unsigned i = 0; i < count; ++i) words[i] = 0;
+        return;
+    }
+    const unsigned sign_bit = source_width - 1;
+    const unsigned sign_word = sign_bit / 32;
+    const unsigned sign_off = sign_bit % 32;
+    const bool neg = sign_word < count && ((words[sign_word] >> sign_off) & 1u);
+    if (neg) {
+        for (unsigned i = 0; i < count; ++i) {
+            const unsigned low = i * 32;
+            if (source_width <= low) words[i] = ~static_cast<uint32_t>(0);
+            else if (source_width < low + 32)
+                words[i] |= ~static_cast<uint32_t>(0) << (source_width - low);
+        }
+    }
+    harc_word_mask(words, count, dest_width);
+}
+
+inline void harc_word_add(uint32_t* out, const uint32_t* lhs, const uint32_t* rhs, unsigned count) {
+    uint64_t carry = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        const uint64_t sum = static_cast<uint64_t>(lhs[i]) + rhs[i] + carry;
+        out[i] = static_cast<uint32_t>(sum);
+        carry = sum >> 32;
+    }
+}
+
+inline void harc_word_sub(uint32_t* out, const uint32_t* lhs, const uint32_t* rhs, unsigned count) {
+    uint64_t borrow = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        const uint64_t l = lhs[i];
+        const uint64_t r = static_cast<uint64_t>(rhs[i]) + borrow;
+        out[i] = static_cast<uint32_t>(l - r);
+        borrow = l < r ? 1 : 0;
+    }
+}
+// END FORMAL WORD KERNELS
 
 template<std::size_t N>
 struct HarcWide {
@@ -184,6 +269,13 @@ inline long long harc_printf_ll(const T& v) {
     }
 }
 
+// `%llu` twin of `harc_printf_ll`, for an unsigned value of 64 bits or more
+// (the low 64 bits of a wider one, as `harc_printf_ll` prints).
+template<typename T>
+inline unsigned long long harc_printf_ull(const T& v) {
+    return static_cast<unsigned long long>(static_cast<uint64_t>(v));
+}
+
 template<std::size_t A, std::size_t B>
 inline bool operator==(const HarcWide<A>& lhs, const HarcWide<B>& rhs) {
     constexpr std::size_t M = (A > B) ? A : B;
@@ -222,18 +314,7 @@ inline bool operator!=(T lhs, const HarcWide<N>& rhs) {
 
 template<std::size_t N>
 inline HarcWide<N> harc_wide_mask_bits(HarcWide<N> value, unsigned width) {
-    const unsigned total = static_cast<unsigned>(N * 32);
-    if (width >= total) return value;
-    const unsigned keep_words = width / 32;
-    const unsigned keep_bits = width % 32;
-    for (std::size_t i = keep_words + (keep_bits ? 1 : 0); i < N; ++i) value.words[i] = 0;
-    if (keep_words < N) {
-        if (keep_bits == 0) {
-            for (std::size_t i = keep_words; i < N; ++i) value.words[i] = 0;
-        } else {
-            value.words[keep_words] &= (uint32_t{1} << keep_bits) - 1u;
-        }
-    }
+    harc_word_mask(value.words.data(), static_cast<unsigned>(N), width);
     return value;
 }
 
@@ -307,17 +388,8 @@ inline HarcWide<N> harc_wide_trunc(const HarcWide<M>& value, unsigned width) {
 template<std::size_t N, typename T>
 inline HarcWide<N> harc_wide_sext(T value, unsigned source_width, unsigned dest_width) {
     HarcWide<N> out = HarcWide<N>(value);
-    out = harc_wide_mask_bits(out, source_width);
-    if (source_width == 0 || dest_width == 0) return HarcWide<N>();
-    const unsigned sign_bit = source_width - 1;
-    const std::size_t sign_word = sign_bit / 32;
-    const unsigned sign_off = sign_bit % 32;
-    const bool neg = sign_word < N && ((out.words[sign_word] >> sign_off) & 1u);
-    if (!neg) return harc_wide_mask_bits(out, dest_width);
-    for (unsigned bit = source_width; bit < dest_width && bit < N * 32; ++bit) {
-        out.words[bit / 32] |= uint32_t{1} << (bit % 32);
-    }
-    return harc_wide_mask_bits(out, dest_width);
+    harc_word_sext(out.words.data(), static_cast<unsigned>(N), source_width, dest_width);
+    return out;
 }
 
 template<std::size_t N>
@@ -376,25 +448,14 @@ inline HarcWide<OutWords> harc_wide_extract_bits(
 template<std::size_t N>
 inline HarcWide<N> operator+(const HarcWide<N>& lhs, const HarcWide<N>& rhs) {
     HarcWide<N> out;
-    uint64_t carry = 0;
-    for (std::size_t i = 0; i < N; ++i) {
-        const uint64_t sum = static_cast<uint64_t>(lhs.words[i]) + rhs.words[i] + carry;
-        out.words[i] = static_cast<uint32_t>(sum);
-        carry = sum >> 32;
-    }
+    harc_word_add(out.words.data(), lhs.words.data(), rhs.words.data(), static_cast<unsigned>(N));
     return out;
 }
 
 template<std::size_t N>
 inline HarcWide<N> operator-(const HarcWide<N>& lhs, const HarcWide<N>& rhs) {
     HarcWide<N> out;
-    uint64_t borrow = 0;
-    for (std::size_t i = 0; i < N; ++i) {
-        const uint64_t l = lhs.words[i];
-        const uint64_t r = static_cast<uint64_t>(rhs.words[i]) + borrow;
-        out.words[i] = static_cast<uint32_t>(l - r);
-        borrow = l < r ? 1 : 0;
-    }
+    harc_word_sub(out.words.data(), lhs.words.data(), rhs.words.data(), static_cast<unsigned>(N));
     return out;
 }
 
@@ -770,6 +831,7 @@ inline uint64_t harc_bits(_harc_u128 value, uint32_t hi, uint32_t lo) {
     return static_cast<uint64_t>(shifted & mask);
 }
 
+// BEGIN FORMAL U128 KERNELS
 inline _harc_u128 harc_mask_u128(unsigned width) {
     if (width >= 128) return ~static_cast<_harc_u128>(0);
     if (width == 0) return 0;
@@ -834,13 +896,15 @@ inline _harc_u128 harc_ashr_u128(_harc_u128 value, uint64_t shift, unsigned widt
     value = harc_trunc_u128(value, width);
     if (width == 0) return 0;
     const bool negative = ((value >> (width - 1)) & 1u) != 0;
-    if (shift >= width) return negative ? harc_mask_u128(width) : 0;
+    if (shift >= width) return negative ? harc_mask_u128(width) : static_cast<_harc_u128>(0);
     _harc_u128 out = value >> shift;
     if (negative && shift != 0) {
         out |= harc_mask_u128(width) & ~harc_mask_u128(width - shift);
     }
     return harc_trunc_u128(out, width);
 }
+
+// END FORMAL U128 KERNELS
 
 template<std::size_t N>
 inline HarcWide<N> harc_wide_ashr(HarcWide<N> value, uint64_t shift, unsigned width) {
@@ -871,6 +935,294 @@ inline _harc_u128 harc_sext_u128(_harc_u128 value, unsigned source_width, unsign
     if ((value & sign) == 0) return value & harc_mask_u128(dest_width);
     const _harc_u128 fill = harc_mask_u128(dest_width) & ~harc_mask_u128(source_width);
     return (value | fill) & harc_mask_u128(dest_width);
+}
+
+// ── Scalar-tier shifts (<= 64-bit carriers) ─────────────────────────────────
+//
+// A <= 64-bit HARC value is evaluated in its 64-bit host carrier, so a shift
+// count of 64 or more shifts every bit out: `<<` and logical `>>` give 0, an
+// arithmetic `>>` gives the sign fill (0 or -1). C++ leaves `x << 64` and
+// `x >> 64` undefined (arm64 and x86-64 both reduce the count mod 64), so the
+// emitted code must never spell a bare shift with an unclamped count. A
+// negative signed count reaches here converted to `uint64_t` and therefore
+// saturates too. The > 64-bit tiers saturate at their declared width through
+// `harc_shl_u128` / `harc_shr_u128` / `harc_ashr_u128` and the wide helpers.
+inline uint64_t harc_shl_u64(uint64_t value, uint64_t shift) {
+    return shift >= 64 ? 0 : (value << shift);
+}
+
+inline uint64_t harc_shr_u64(uint64_t value, uint64_t shift) {
+    return shift >= 64 ? 0 : (value >> shift);
+}
+
+inline int64_t harc_ashr_i64(int64_t value, uint64_t shift) {
+    if (shift >= 64) return value < 0 ? -1 : 0;
+    return value >> shift;
+}
+
+// Declared-width shifts for a `uint<W>` / `sint<W>` operand with W < 64. A
+// shift does not widen (ARCH, IEEE 1800 §11.6.1): the result keeps the left
+// operand's width W, so `<<` drops the bits shifted past W and any count
+// >= W shifts everything out. The operand is first normalized to its W-bit
+// value (masked, or sign-extended from bit W - 1); a signed result is the
+// sign-extended W-bit value, like every `sint<W>` in its `int64_t` carrier.
+inline uint64_t harc_mask_u64(unsigned width) {
+    return width >= 64 ? ~0ULL : ((1ULL << width) - 1);
+}
+
+inline int64_t harc_sext_i64(uint64_t value, unsigned width) {
+    if (width == 0) return 0;
+    if (width >= 64) return static_cast<int64_t>(value);
+    const unsigned fill = 64 - width;
+    return static_cast<int64_t>(value << fill) >> fill;
+}
+
+inline uint64_t harc_shl_uw(uint64_t value, uint64_t shift, unsigned width) {
+    if (shift >= width) return 0;
+    return (value << shift) & harc_mask_u64(width);
+}
+
+inline int64_t harc_shl_iw(int64_t value, uint64_t shift, unsigned width) {
+    if (shift >= width) return 0;
+    return harc_sext_i64(static_cast<uint64_t>(value) << shift, width);
+}
+
+inline uint64_t harc_shr_uw(uint64_t value, uint64_t shift, unsigned width) {
+    if (shift >= width) return 0;
+    return (value & harc_mask_u64(width)) >> shift;
+}
+
+inline int64_t harc_ashr_iw(int64_t value, uint64_t shift, unsigned width) {
+    const int64_t v = harc_sext_i64(static_cast<uint64_t>(value), width);
+    if (shift >= width) return v < 0 ? -1 : 0;
+    return v >> shift;
+}
+
+// ── Runtime arithmetic faults ───────────────────────────────────────────────
+//
+// Division or modulo by zero, and signed `MIN / -1` / `MIN % -1` at the
+// operation's declared width, are runtime FATAL errors at every width (the
+// constant folder rejects the same expressions at compile time). The checked
+// entry points below test the operands and report through an installed
+// reporter, the same shape as the empty-queue path in `harc_queue_rt.h`: the
+// generated `run_<Test>()` prologue installs `HarcArithFatalScope`, whose
+// reporter logs a FATAL line, bumps the error count and sets the fatal flag,
+// so the run stops at the next scheduler tick with its log and trace intact.
+// The faulting expression itself yields a deterministic value (0, or the
+// wrapped dividend for `MIN / -1`) — never C++ undefined behaviour.
+//
+// The unchecked kernels (`harc_sdiv_u128`, `harc_wide_sdiv`, the `HarcWide`
+// `operator/`, ...) keep their documented zero-divisor policies; emitted code
+// reaches them only through these guards, after the fault cases are excluded.
+inline std::function<void(const char*)> harc_arith_fatal_reporter;
+
+// Backstop with no reporter installed (a unit test, or a caller outside a
+// generated run): there is no test context to fail through, so abort loudly
+// rather than continue with a silently wrong value.
+[[noreturn]] inline void harc_arith_fatal_abort(const char* message) {
+    std::fflush(stdout);
+    std::fprintf(stderr, "HARC-ERROR: %s\n", message);
+    std::fflush(stderr);
+    std::abort();
+}
+
+inline void harc_arith_fatal(const char* message) {
+    if (harc_arith_fatal_reporter) {
+        harc_arith_fatal_reporter(message);
+        return;
+    }
+    harc_arith_fatal_abort(message);
+}
+
+// Installs `report` as the arithmetic-fault reporter for its own lifetime.
+struct HarcArithFatalScope {
+    std::function<void(const char*)> previous;
+
+    explicit HarcArithFatalScope(std::function<void(const char*)> report)
+        : previous(std::move(harc_arith_fatal_reporter)) {
+        harc_arith_fatal_reporter = std::move(report);
+    }
+    ~HarcArithFatalScope() {
+        harc_arith_fatal_reporter = std::move(previous);
+    }
+    HarcArithFatalScope(const HarcArithFatalScope&) = delete;
+    HarcArithFatalScope& operator=(const HarcArithFatalScope&) = delete;
+};
+
+inline constexpr const char* harc_div_zero_message = "runtime arithmetic error: division by zero";
+inline constexpr const char* harc_mod_zero_message = "runtime arithmetic error: modulo by zero";
+inline constexpr const char* harc_div_overflow_message =
+    "runtime arithmetic error: signed division overflow (MIN / -1)";
+inline constexpr const char* harc_mod_overflow_message =
+    "runtime arithmetic error: signed modulo overflow (MIN % -1)";
+
+template<typename T>
+inline bool harc_value_is_zero(const T& value) {
+    if constexpr (is_harc_wide_v<T>) {
+        return harc_wide_is_zero(value);
+    } else {
+        return value == 0;
+    }
+}
+
+// Unsigned (or width-erased) division at any carrier tier: the operator the
+// emitter used to spell bare, behind a zero-divisor guard.
+template<typename A, typename B>
+inline auto harc_checked_div(const A& lhs, const B& rhs) -> decltype(lhs / rhs) {
+    if (harc_value_is_zero(rhs)) {
+        harc_arith_fatal(harc_div_zero_message);
+        return decltype(lhs / rhs){};
+    }
+    return lhs / rhs;
+}
+
+template<typename A, typename B>
+inline auto harc_checked_mod(const A& lhs, const B& rhs) -> decltype(lhs % rhs) {
+    if (harc_value_is_zero(rhs)) {
+        harc_arith_fatal(harc_mod_zero_message);
+        return decltype(lhs % rhs){};
+    }
+    return lhs % rhs;
+}
+
+// Signed <= 64-bit division. `width` is the operation's declared width; the
+// carrier holds the sign-extended value, so MIN is -(2^(width-1)).
+inline bool harc_is_smin_i64(int64_t value, unsigned width) {
+    if (width == 0 || width >= 64) return value == INT64_MIN;
+    return value == -(static_cast<int64_t>(1) << (width - 1));
+}
+
+inline int64_t harc_sdiv_i64(int64_t lhs, int64_t rhs, unsigned width) {
+    if (rhs == 0) {
+        harc_arith_fatal(harc_div_zero_message);
+        return 0;
+    }
+    if (rhs == -1 && harc_is_smin_i64(lhs, width)) {
+        harc_arith_fatal(harc_div_overflow_message);
+        return lhs;
+    }
+    return lhs / rhs;
+}
+
+inline int64_t harc_smod_i64(int64_t lhs, int64_t rhs, unsigned width) {
+    if (rhs == 0) {
+        harc_arith_fatal(harc_mod_zero_message);
+        return 0;
+    }
+    if (rhs == -1 && harc_is_smin_i64(lhs, width)) {
+        harc_arith_fatal(harc_mod_overflow_message);
+        return 0;
+    }
+    return lhs % rhs;
+}
+
+// Signed 65..128-bit division over the `_harc_u128` carrier.
+inline bool harc_is_smin_u128(_harc_u128 value, unsigned width) {
+    if (width == 0) return false;
+    return (value & harc_mask_u128(width)) == (static_cast<_harc_u128>(1) << (width - 1));
+}
+
+inline bool harc_is_minus_one_u128(_harc_u128 value, unsigned width) {
+    return width != 0 && (value & harc_mask_u128(width)) == harc_mask_u128(width);
+}
+
+inline _harc_u128 harc_sdiv_u128_checked(_harc_u128 lhs, _harc_u128 rhs, unsigned width) {
+    if ((rhs & harc_mask_u128(width)) == 0) {
+        harc_arith_fatal(harc_div_zero_message);
+        return 0;
+    }
+    if (harc_is_minus_one_u128(rhs, width) && harc_is_smin_u128(lhs, width)) {
+        harc_arith_fatal(harc_div_overflow_message);
+        return lhs & harc_mask_u128(width);
+    }
+    return harc_sdiv_u128(lhs, rhs, width);
+}
+
+inline _harc_u128 harc_smod_u128_checked(_harc_u128 lhs, _harc_u128 rhs, unsigned width) {
+    if ((rhs & harc_mask_u128(width)) == 0) {
+        harc_arith_fatal(harc_mod_zero_message);
+        return 0;
+    }
+    if (harc_is_minus_one_u128(rhs, width) && harc_is_smin_u128(lhs, width)) {
+        harc_arith_fatal(harc_mod_overflow_message);
+        return 0;
+    }
+    return harc_smod_u128(lhs, rhs, width);
+}
+
+// Signed > 128-bit division over `HarcWide<N>`.
+template<std::size_t N>
+inline bool harc_wide_is_smin(HarcWide<N> value, unsigned width) {
+    if (width == 0) return false;
+    value = harc_wide_mask_bits(value, width);
+    HarcWide<N> min;
+    harc_wide_set_bit(min, width - 1);
+    return value == min;
+}
+
+template<std::size_t N>
+inline bool harc_wide_is_minus_one(HarcWide<N> value, unsigned width) {
+    if (width == 0) return false;
+    value = harc_wide_mask_bits(value, width);
+    return value == harc_wide_mask_bits(~HarcWide<N>(), width);
+}
+
+template<std::size_t N>
+inline HarcWide<N> harc_wide_sdiv_checked(HarcWide<N> lhs, HarcWide<N> rhs, unsigned width) {
+    if (harc_wide_is_zero(harc_wide_mask_bits(rhs, width))) {
+        harc_arith_fatal(harc_div_zero_message);
+        return HarcWide<N>();
+    }
+    if (harc_wide_is_minus_one(rhs, width) && harc_wide_is_smin(lhs, width)) {
+        harc_arith_fatal(harc_div_overflow_message);
+        return harc_wide_mask_bits(lhs, width);
+    }
+    return harc_wide_sdiv(lhs, rhs, width);
+}
+
+template<std::size_t N>
+inline HarcWide<N> harc_wide_smod_checked(HarcWide<N> lhs, HarcWide<N> rhs, unsigned width) {
+    if (harc_wide_is_zero(harc_wide_mask_bits(rhs, width))) {
+        harc_arith_fatal(harc_mod_zero_message);
+        return HarcWide<N>();
+    }
+    if (harc_wide_is_minus_one(rhs, width) && harc_wide_is_smin(lhs, width)) {
+        harc_arith_fatal(harc_mod_overflow_message);
+        return HarcWide<N>();
+    }
+    return harc_wide_smod(lhs, rhs, width);
+}
+
+// Width-aware equality for one scalar record field: two values are equal iff
+// their low `width` bits are. The bits above a field's declared width are
+// carrier padding, and producers disagree about it (a sign-extending store
+// fills it with ones, a masking helper clears it), so a raw carrier `==`
+// could call two equal records unequal.
+template<typename T>
+inline bool harc_eq_width(const T& lhs, const T& rhs, unsigned width) {
+    if constexpr (is_harc_wide_v<T>) {
+        return harc_wide_mask_bits(lhs, width) == harc_wide_mask_bits(rhs, width);
+    } else {
+        const _harc_u128 mask = harc_mask_u128(width);
+        return (static_cast<_harc_u128>(lhs) & mask) == (static_cast<_harc_u128>(rhs) & mask);
+    }
+}
+
+template<typename T, std::size_t L>
+inline bool harc_eq_width(const std::array<T, L>& lhs, const std::array<T, L>& rhs, unsigned width) {
+    for (std::size_t i = 0; i < L; ++i) {
+        if (!harc_eq_width(lhs[i], rhs[i], width)) return false;
+    }
+    return true;
+}
+
+template<typename T>
+inline bool harc_eq_width(const std::vector<T>& lhs, const std::vector<T>& rhs, unsigned width) {
+    if (lhs.size() != rhs.size()) return false;
+    for (std::size_t i = 0; i < lhs.size(); ++i) {
+        if (!harc_eq_width(lhs[i], rhs[i], width)) return false;
+    }
+    return true;
 }
 
 template<std::size_t N>
@@ -1163,13 +1515,21 @@ struct ThreadScheduler;
 // handle is owned by the scheduler via a ThreadSlot.
 struct HarcThread {
     struct promise_type {
+        // Do not aggregate-initialize the promise from coroutine arguments:
+        // a ThreadSlot* argument can otherwise initialize this bool to true.
+        promise_type() = default;
+        bool fatal_aborted = false;
         HarcThread get_return_object() {
             return HarcThread{ std::coroutine_handle<promise_type>::from_promise(*this) };
         }
         std::suspend_always initial_suspend() noexcept { return {}; }
         std::suspend_always final_suspend()   noexcept { return {}; }
         void return_void() noexcept {}
-        void unhandled_exception() { std::terminate(); }
+        void unhandled_exception() noexcept {
+            try { throw; }
+            catch (const HarcFatalAbort&) { fatal_aborted = true; }
+            catch (...) { std::terminate(); }
+        }
     };
     std::coroutine_handle<promise_type> h = nullptr;
     HarcThread() = default;
@@ -1187,7 +1547,13 @@ struct HarcThread {
     }
     ~HarcThread() { destroy(); }
     bool done() const { return !h || h.done(); }
-    void resume() { if (h && !h.done()) h.resume(); }
+    bool fatal_aborted() const { return h && h.promise().fatal_aborted; }
+    void resume() {
+        cancellation_point();
+        if (h && !h.done()) h.resume();
+        if (fatal_aborted()) throw HarcFatalAbort{};
+        cancellation_point();
+    }
     void destroy() { if (h) { h.destroy(); h = nullptr; } }
 };
 
@@ -1207,6 +1573,7 @@ enum class WaitKind : uint8_t { Ready, WaitUntil, WaitUntilTimeout, WaitCycles, 
 // the fields when a coroutine suspends.
 struct ThreadSlot {
     HarcThread thread;
+    bool callback_owned = false;
     WaitKind   kind = WaitKind::Ready;
     uint32_t   cycles_remaining = 0;
     std::function<bool()> pred;  // for WaitUntil + WaitUntilTimeout
@@ -1266,21 +1633,30 @@ struct WaitCyclesAwaiter {
 // Short-circuit when pred is already true at entry: `await_ready`
 // returns true and the coroutine never suspends — matches the
 // existing polling-loop semantics where `pred-true-at-entry` doesn't
-// wait. The `ready_satisfied` flag is per-awaiter (lives in the
-// coroutine frame), not on the slot, so multiple in-flight
-// `wait_until_timeout` calls in the same coroutine don't interfere.
+// wait. The immediate-completion flags are per-awaiter (live in the
+// coroutine frame), not on the slot, so a zero-budget wait cannot consume
+// stale state left by an earlier suspended wait in the same coroutine.
 struct WaitUntilTimeoutAwaiter {
     std::function<bool()> pred;
     ThreadSlot* slot;
     uint32_t max_cycles;
     bool ready_satisfied = false;
+    bool completed_immediately = false;
 
     bool await_ready() noexcept {
-        if (pred && pred()) { ready_satisfied = true; return true; }
+        if (pred && pred()) {
+            ready_satisfied = true;
+            completed_immediately = true;
+            return true;
+        }
         // N == 0 + pred false: also short-circuit (immediate timeout).
         // Same semantics as the existing polling-loop's
         // `(cycle_count - start) < 0` guard skipping the loop body.
-        if (max_cycles == 0) { ready_satisfied = false; return true; }
+        if (max_cycles == 0) {
+            ready_satisfied = false;
+            completed_immediately = true;
+            return true;
+        }
         return false;
     }
     void await_suspend(std::coroutine_handle<>) noexcept {
@@ -1290,9 +1666,10 @@ struct WaitUntilTimeoutAwaiter {
         slot->timed_out = false;
     }
     bool await_resume() noexcept {
-        // Short-circuit path: ready_satisfied was set by await_ready.
-        // Suspend path: scheduler set slot->timed_out.
-        return ready_satisfied || !slot->timed_out;
+        // Short-circuit paths are complete independently of the slot's
+        // timed_out state, which may describe a prior wait on this slot.
+        // Suspended paths use the scheduler's result for this wait.
+        return completed_immediately ? ready_satisfied : !slot->timed_out;
     }
 };
 
@@ -1300,12 +1677,50 @@ struct WaitUntilTimeoutAwaiter {
 // the surrounding test class / main scope.
 struct ThreadScheduler {
     std::vector<ThreadSlot*> slots;
+    // Only callback instances are owned here; run/actor slots remain external.
+    std::vector<std::unique_ptr<ThreadSlot>> callback_slots;
+    std::vector<std::unordered_set<ThreadSlot*>*> active_passes;
+    size_t dispatch_depth = 0;
+
+    void reap_callbacks() {
+        if (dispatch_depth) return;
+        std::erase_if(slots, [](const auto* slot) {
+            return slot->callback_owned && slot->thread.done();
+        });
+        std::erase_if(callback_slots, [](const auto& slot) { return slot->thread.done(); });
+    }
+    struct DispatchGuard {
+        ThreadScheduler& scheduler;
+        explicit DispatchGuard(ThreadScheduler& s) : scheduler(s) { ++s.dispatch_depth; }
+        ~DispatchGuard() { if (--scheduler.dispatch_depth == 0) scheduler.reap_callbacks(); }
+    };
+    ThreadSlot& new_callback() {
+        auto& slot = *callback_slots.emplace_back(std::make_unique<ThreadSlot>());
+        slot.callback_owned = true;
+        slots.push_back(&slot);
+        return slot;
+    }
+    void start_callback(ThreadSlot& slot) {
+        DispatchGuard guard(*this);
+        // Launching runs up to the first wait. Every enclosing dispatch must
+        // respect that wait, including when a launch happens in a nested tick.
+        for (auto* pass : active_passes) pass->insert(&slot);
+        slot.thread.resume();
+        if (slot.thread.done()) slot.kind = WaitKind::Done;
+    }
+    struct PassGuard {
+        ThreadScheduler& scheduler;
+        explicit PassGuard(ThreadScheduler& s, std::unordered_set<ThreadSlot*>& resumed)
+            : scheduler(s) { scheduler.active_passes.push_back(&resumed); }
+        ~PassGuard() { scheduler.active_passes.pop_back(); }
+    };
 
     // Run all initially-Ready slots until they hit their first wait.
     // Called once after coroutines are constructed and before the
     // first posedge — so test setup statements (driving rst, default
     // signal values) run before the DUT samples anything.
-    void bootstrap() {
+    void bootstrap() try {
+        DispatchGuard dispatch(*this);
         // A capsule may construct actor coroutines while bootstrapping its
         // run coroutine. Indexing re-reads `slots.size()` and remains valid
         // if that setup appends actor slots; a range iterator would be
@@ -1317,7 +1732,7 @@ struct ThreadScheduler {
                 if (s->thread.done()) s->kind = WaitKind::Done;
             }
         }
-    }
+    } catch (const HarcFatalAbort&) {}
 
     // Called by the test loop after the posedge eval / checker pass.
     // Semantics:
@@ -1335,11 +1750,16 @@ struct ThreadScheduler {
     // both promise at-least-one-cycle quantum from the suspend.
     void tick() { tick_except(nullptr); }
 
-    void tick_except(ThreadSlot* excluded) {
-        std::vector<bool> resumed(slots.size(), false);
+    void tick_except(ThreadSlot* excluded) try {
+        cancellation_point();
+        DispatchGuard dispatch(*this);
+        std::unordered_set<ThreadSlot*> resumed;
+        PassGuard pass(*this, resumed);
 
         // Pass 1: advance counters / preds based on prior-tick state.
-        for (auto* s : slots) {
+        const auto initial_size = slots.size();
+        for (size_t i = 0; i < initial_size; ++i) {
+            auto* s = slots[i];
             if (s == excluded) continue;
             if (s->kind == WaitKind::WaitCycles) {
                 if (s->cycles_remaining > 0) --s->cycles_remaining;
@@ -1378,8 +1798,8 @@ struct ThreadScheduler {
             changed = false;
             for (size_t i = 0; i < slots.size(); ++i) {
                 if (slots[i] == excluded) continue;
-                if (slots[i]->kind == WaitKind::Ready && !resumed[i]) {
-                    resumed[i] = true;
+                if (slots[i]->kind == WaitKind::Ready && !resumed.contains(slots[i])) {
+                    resumed.insert(slots[i]);
                     slots[i]->thread.resume();
                     if (slots[i]->thread.done()) slots[i]->kind = WaitKind::Done;
                     changed = true;
@@ -1387,13 +1807,13 @@ struct ThreadScheduler {
             }
             for (size_t i = 0; i < slots.size(); ++i) {
                 if (slots[i] == excluded) continue;
-                if (!resumed[i] && slots[i]->kind == WaitKind::WaitUntil) {
+                if (!resumed.contains(slots[i]) && slots[i]->kind == WaitKind::WaitUntil) {
                     if (slots[i]->pred && slots[i]->pred()) {
                         slots[i]->kind = WaitKind::Ready;
                         changed = true;
                     }
                 }
-                if (!resumed[i] && slots[i]->kind == WaitKind::WaitUntilTimeout) {
+                if (!resumed.contains(slots[i]) && slots[i]->kind == WaitKind::WaitUntilTimeout) {
                     // Same priority rule as Pass 1: pred-true wins
                     // over a coincident timeout.
                     if (slots[i]->pred && slots[i]->pred()) {
@@ -1404,7 +1824,7 @@ struct ThreadScheduler {
                 }
             }
         }
-    }
+    } catch (const HarcFatalAbort&) {}
 
     bool all_done() const {
         for (auto* s : slots) if (s->kind != WaitKind::Done) return false;
@@ -1419,6 +1839,7 @@ inline void harc_destroy_scheduler_threads(ThreadScheduler& scheduler) {
         slot->thread.destroy();
     }
     scheduler.slots.clear();
+    scheduler.callback_slots.clear();
 }
 
 // Convenience constructors. Pass the slot the caller is parked in so
@@ -1427,7 +1848,13 @@ inline WaitUntilAwaiter  wait_until (ThreadSlot* s, std::function<bool()> p) { r
 inline WaitCyclesAwaiter wait_cycles(ThreadSlot* s, uint32_t n)              { return {n, s}; }
 inline WaitUntilTimeoutAwaiter wait_until_timeout(
     ThreadSlot* s, std::function<bool()> p, uint32_t n
-) { return {std::move(p), s, n, /*ready_satisfied=*/false}; }
+) {
+    return {
+        std::move(p), s, n,
+        /*ready_satisfied=*/false,
+        /*completed_immediately=*/false,
+    };
+}
 
 // Awaiter: `co_await harc_lifecycle_yield()` (#619 M4b).
 //

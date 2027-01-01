@@ -29,7 +29,7 @@ impl SignedWideOpsTest for SignedWideTb
         assert a100 > -100 else fail("sint100 compare vs negative literal")
         let q100 : sint<100> = a100 / b100
         assert q100 < 0 else fail("sint100 sdiv keeps sign")
-        let z100 : sint<100> = 0 - q100
+        let z100 : sint<100> = -q100
         assert z100 == 2 else fail("sint100 -(a/b) == 2")
         let r100 : sint<100> = a100 % b100
         assert r100 < 0 else fail("sint100 smod keeps sign")
@@ -40,7 +40,7 @@ impl SignedWideOpsTest for SignedWideTb
         assert a256 < b256 else fail("sint256 slt")
         assert a256 < 0 else fail("sint256 sign")
         let q256 : sint<256> = a256 / b256
-        let neg_q : sint<256> = 0 - q256
+        let neg_q : sint<256> = -q256
         assert neg_q > 0 else fail("sint256 sdiv sign: -(neg/pos) > 0")
         assert (a256 >> 1) < 0 else fail("sint256 arithmetic shift keeps sign")
 
@@ -51,8 +51,126 @@ impl SignedWideOpsTest for SignedWideTb
         assert !(w < n) else fail("mixed-width signed !(w < n)")
         assert !(n < w) else fail("mixed-width signed !(n < w)")
         let one256 : sint<256> = 1
-        let big : sint<256> = 0 - (one256 << 200)
+        let big : sint<256> = -(one256 << 200)
         assert big < n else fail("mixed-width signed: very negative < -5")
+
+        // Width-method receiver metadata must survive compound expressions,
+        // inferred locals, and nested casts. Direct and explicit typed forms
+        // serve as controls for each source-width tier.
+        let source65 : sint<65> = -8 / 3
+        let zero65 : sint<65> = 0
+        let direct65 : sint<129> = source65.sext<129>()
+        let compound65 : sint<129> = (source65 + zero65).sext<129>()
+        let compound65_100 : sint<100> = (source65 + zero65).sext<100>()
+        let inferred65 = source65 + zero65
+        let inferred65_sext : sint<129> = inferred65.sext<129>()
+        let cast65 : sint<129> = ((source65 + zero65) as sint<65>).sext<129>()
+        let nested65 : uint<65> = ((source65 + zero65).sext<129>()).trunc<65>()
+        assert direct65 == -2 else fail("direct sext<129> lost signed65 source")
+        assert compound65 == -2 else fail("compound sext<129> lost signed65 source")
+        assert compound65_100 == -2 else fail("compound sext<100> lost signed65 source")
+        assert inferred65_sext == -2 else fail("inferred sext<129> lost signed65 source")
+        assert cast65 == -2 else fail("explicit cast sext<129> changed")
+        assert nested65 == 0x1FFFFFFFFFFFFFFFE
+            else fail("nested sext/trunc lost signed65 source")
+
+        let source129 : sint<129> = -2
+        let zero129 : sint<129> = 0
+        let compound129_256 : sint<256> = (source129 + zero129).sext<256>()
+        assert compound129_256 == -2
+            else fail("compound sext<256> lost signed129 source")
+
+        // `source65 & 0xFF` is an 8-bit unsigned value (a literal mask bounds
+        // `&`, spec: result widths of binary operators), and a width method
+        // sees its receiver's result width: the direct masked expression and
+        // the inferred local agree, both sign-extending from bit 7.
+        let masked_sext : sint<129> = (source65 & 0xFF).sext<129>()
+        let masked_trunc : uint<16> = ((source65 & 0xFF) as uint<8>).zext<16>()
+        let inferred_mask : uint<8> = source65 & 0xFF
+        let inferred_mask_sext : sint<129> = inferred_mask.sext<129>()
+        assert masked_sext == -2
+            else fail("masked direct sext must extend from the 8-bit mask result")
+        assert masked_trunc == 0xFE
+            else fail("masked direct trunc changed semantic width")
+        assert inferred_mask_sext == -2
+            else fail("inferred masked local changed narrowed width")
+
+        let source8 : sint<8> = -1
+        let zero8 : sint<8> = 0
+        let direct8 : uint<16> = source8.zext<16>()
+        let compound8 : uint<16> = (source8 + zero8).zext<16>()
+        let inferred8 = source8 + zero8
+        let inferred8_zext : uint<16> = inferred8.zext<16>()
+        assert direct8 == 255 else fail("direct zext<16> lost signed8 source")
+        // `source8 + zero8` is a `sint<9>` (spec §2.4 result widths), so
+        // zero-extending it keeps its 9-bit pattern: -1 is 0x1FF.
+        assert compound8 == 511 else fail("compound zext<16> must keep the 9-bit sum pattern")
+        assert inferred8_zext == 511 else fail("inferred zext<16> must keep the 9-bit sum pattern")
+
+        // --- mixed signed scalar arithmetic (narrower sign-extends) ---
+        let q65 : sint<65> = -8 / 3
+        let zero100 : sint<100> = 0
+        let one100 : sint<100> = 1
+        assert q65 + zero100 == -2 else fail("mixed-width signed add")
+        assert zero100 + q65 == -2 else fail("mixed-width signed add reversed")
+        assert q65 - zero100 == -2 else fail("mixed-width signed sub")
+        assert zero100 - q65 == 2 else fail("mixed-width signed sub reversed")
+        assert q65 * one100 == -2 else fail("mixed-width signed mul")
+        assert (q65 | zero100) == -2 else fail("mixed-width signed or")
+        assert (q65 ^ zero100) == -2 else fail("mixed-width signed xor")
+
+        // Boundary matrix for implicit signed normalization. Division
+        // produces a masked negative value whose logical width is retained
+        // only by the IR; the native carrier must be sign-extended before
+        // mixed-width arithmetic. 129 and 160 share five carrier words;
+        // 256 uses eight words. Both operand orders and non-negative
+        // controls cover the same and different word-count paths.
+        let q128 : sint<128> = -8 / 3
+        let q129 : sint<129> = -8 / 3
+        let q160 : sint<160> = -8 / 3
+        let q256 : sint<256> = -8 / 3
+        let p129 : sint<129> = 8 / 3
+        let p256 : sint<256> = 8 / 3
+        let zero129 : sint<129> = 0
+        let zero160 : sint<160> = 0
+        let zero256 : sint<256> = 0
+        let one160 : sint<160> = 1
+        assert q128 + zero160 == -2 else fail("signed128 to signed160 add")
+        assert zero160 + q128 == -2 else fail("signed128 to signed160 add reversed")
+        assert q129 + zero160 == -2 else fail("signed129 to signed160 add")
+        assert zero160 + q129 == -2 else fail("signed129 to signed160 add reversed")
+        assert q129 - zero160 == -2 else fail("signed129 to signed160 sub")
+        assert zero160 - q129 == 2 else fail("signed129 to signed160 sub reversed")
+        assert q129 * one160 == -2 else fail("signed129 to signed160 mul")
+        assert one160 * q129 == -2 else fail("signed129 to signed160 mul reversed")
+        assert (q129 | zero160) == -2 else fail("signed129 to signed160 or")
+        assert (zero160 | q129) == -2 else fail("signed129 to signed160 or reversed")
+        assert (q129 ^ zero160) == -2 else fail("signed129 to signed160 xor")
+        assert (zero160 ^ q129) == -2 else fail("signed129 to signed160 xor reversed")
+        assert q129 + zero256 == -2 else fail("signed129 to signed256 add")
+        assert zero256 + q129 == -2 else fail("signed129 to signed256 add reversed")
+        assert q160 + zero256 == -2 else fail("signed160 to signed256 add")
+        assert zero256 + q160 == -2 else fail("signed160 to signed256 add reversed")
+        assert q256 + zero129 == -2 else fail("signed256 to signed129 add")
+        assert zero129 + q256 == -2 else fail("signed256 to signed129 add reversed")
+        assert q256 - zero129 == -2 else fail("signed256 to signed129 sub")
+        assert zero129 - q256 == 2 else fail("signed256 to signed129 sub reversed")
+        assert q256 * one100 == -2 else fail("signed256 to signed100 mul")
+        assert one100 * q256 == -2 else fail("signed100 to signed256 mul reversed")
+        assert (q256 | zero129) == -2 else fail("signed256 to signed129 or")
+        assert (zero129 | q256) == -2 else fail("signed129 to signed256 or reversed")
+        assert (q256 ^ zero129) == -2 else fail("signed256 to signed129 xor")
+        assert (zero129 ^ q256) == -2 else fail("signed129 to signed256 xor reversed")
+        assert p129 + zero256 == 2 else fail("nonnegative signed129 control")
+        assert zero256 + p129 == 2 else fail("nonnegative signed129 control reversed")
+        assert p256 + zero129 == 2 else fail("nonnegative signed256 control")
+        assert zero129 + p256 == 2 else fail("nonnegative signed256 control reversed")
+        // The conditional shares the same normalization: the narrower
+        // signed arm is sign-extended to the common carrier width.
+        let pick : bool = true
+        assert (pick ? q129 : zero256) == -2 else fail("signed129 ternary arm widened to 256")
+        assert (pick ? q129 : zero160) == -2 else fail("signed129 ternary arm widened to 160")
+        assert (pick ? zero256 : q129) == 0 else fail("signed256 ternary arm control")
 
         // --- signed equality with a negative literal (padding-safe) ---
         let e : sint<129> = -4
