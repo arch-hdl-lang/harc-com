@@ -9,6 +9,9 @@
 # from `cargo build --release --bin harc`).
 set -uo pipefail
 
+source "$(dirname "${BASH_SOURCE[0]}")/fixture_sharding.sh"
+fixture_shard_init || exit 1
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HARC="${HARC:-./target/release/harc}"
 DUT_DIR="tests/dut"
@@ -44,9 +47,8 @@ esac
 # separated. The 6th field (test_struct) is passed via `--test` when the
 # loaded harc files declare more than one test struct.
 TABLE="$SCRIPT_DIR/fixtures.tbl"
-# Fail CLOSED. This was a heredoc until the table was shared with
-# run_emit_parity.sh; a heredoc could not go missing, a path can. Without
-# this the primary sim gate reports success over an empty corpus.
+# Fail CLOSED. A missing table would make the primary sim gate report success
+# over an empty corpus.
 [ -s "$TABLE" ] || { echo "error: $TABLE missing or empty" >&2; exit 1; }
 FIXTURES="$(cat "$TABLE")"
 
@@ -80,21 +82,40 @@ run_one() {
     local harc_files=("$FIX_DIR/$test.harc")
     for f in $extras; do harc_files+=("$FIX_DIR/$f"); done
 
-    local test_args=()
-    [ -n "$test_struct" ] && test_args=("--test" "$test_struct")
+    # Which tests to run, one `harc sim` each. Normally one run: the row's
+    # test_struct, or (empty) the whole suite, which `harc sim` runs in full
+    # without `--test`. `--cosim dpi` runs one test per simulation and
+    # rejects an unselected multi-test suite, so under co-sim a multi-test
+    # row runs each of its tests separately and must pass them all.
+    local selections=("$test_struct")
+    if [ -z "$test_struct" ] && [[ " ${HARC_SIM_EXTRA_ARGS:-} " == *" --cosim "* ]]; then
+        local names
+        names="$(sed -nE 's/^[[:space:]]*(test|impl)[[:space:]]+([A-Za-z_][A-Za-z0-9_]*)([[:space:]]+for[[:space:]].*)?[[:space:]]*$/\2/p' "${harc_files[@]}" | sort -u)"
+        if [ "$(printf '%s\n' "$names" | grep -c .)" -gt 1 ]; then
+            # shellcheck disable=SC2206
+            selections=($names)
+        fi
+    fi
 
     rm -rf "$outdir"
-    local out
-    # `${ref_args[@]:-}` tolerates an empty array under `set -u` (most
-    # fixtures don't pass any --ref-src). `--outdir` keeps each worker's
-    # verilator build isolated so parallel runs never collide.
-    # HARC_SIM_EXTRA_ARGS: optional extra `harc sim` flags, e.g.
-    # `--cosim dpi` (see tests/run_cosim_fixtures.sh). Word-split on
-    # purpose.
-    # shellcheck disable=SC2086
-    out="$("$HARC" sim "${sv_args[@]}" ${ref_args[@]+"${ref_args[@]}"} "${harc_files[@]}" --top "$top" ${test_args[@]+"${test_args[@]}"} --outdir "$outdir" ${HARC_SIM_EXTRA_ARGS:-} 2>&1)" || true
+    local out="" sel_out sel
+    local passed=1
+    for sel in "${selections[@]}"; do
+        local test_args=()
+        [ -n "$sel" ] && test_args=("--test" "$sel")
+        # `${ref_args[@]:-}` tolerates an empty array under `set -u` (most
+        # fixtures don't pass any --ref-src). `--outdir` keeps each worker's
+        # verilator build isolated so parallel runs never collide.
+        # HARC_SIM_EXTRA_ARGS: optional extra `harc sim` flags, e.g.
+        # `--cosim dpi` (see tests/run_cosim_fixtures.sh). Word-split on
+        # purpose.
+        # shellcheck disable=SC2086
+        sel_out="$("$HARC" sim "${sv_args[@]}" ${ref_args[@]+"${ref_args[@]}"} "${harc_files[@]}" --top "$top" ${test_args[@]+"${test_args[@]}"} --outdir "$outdir" ${HARC_SIM_EXTRA_ARGS:-} 2>&1)" || true
+        out="$out$sel_out"$'\n'
+        [[ "$sel_out" == *"ALL TESTS PASSED"* ]] || passed=0
+    done
 
-    if [[ "$out" == *"ALL TESTS PASSED"* ]]; then
+    if [ "$passed" -eq 1 ]; then
         echo "  PASS  $test"
         echo "__STATUS__ PASS $test"
     else
@@ -111,20 +132,31 @@ if [ "${1:-}" = "__worker" ]; then
     exit 0
 fi
 
-echo "Running ${PWD}/$DUT_DIR fixtures (JOBS=$JOBS)..."
+echo "Running ${PWD}/$DUT_DIR fixtures (JOBS=$JOBS, shard=$SHARD_INDEX/$SHARD_COUNT)..."
 
 # Materialize each non-empty row to a numbered file so workers can be
 # addressed by index — avoids quoting the pipe-delimited row through xargs.
 RESDIR="$(mktemp -d "${TMPDIR:-/tmp}/harc_fixtures.XXXXXX")"
 trap 'rm -rf "$RESDIR"' EXIT
 n=0
+row_index=0
 while IFS= read -r row; do
     [ -z "$(echo "$row" | xargs)" ] && continue
     # `#` comments, as in every sibling list file in tests/.
     case "$(echo "$row" | xargs)" in '#'*) continue ;; esac
+    selected=0
+    fixture_shard_contains "$row_index" && selected=1
+    row_index=$((row_index + 1))
+    [ "$selected" -eq 1 ] || continue
     printf '%s\n' "$row" >"$RESDIR/$n.row"
     n=$((n + 1))
 done <<<"$FIXTURES"
+
+# Fail closed rather than scheduling row -1 or reporting an empty shard green.
+if [ "$n" -eq 0 ]; then
+    echo "error: shard $SHARD_INDEX/$SHARD_COUNT has no active fixtures" >&2
+    exit 1
+fi
 
 # Fan out: one worker per row, JOBS at a time. Each worker's stdout is
 # captured to <idx>.log so the aggregated output below is ordered and

@@ -1227,6 +1227,9 @@ fn collect_expr_locals(expr: &crate::ir::Expr, locals: &mut BTreeSet<LocalId>) {
         Expr::ComponentValue {
             base: ComponentBase::Local(local),
         }
+        | Expr::ComponentValue {
+            base: ComponentBase::LocalPath { local, .. },
+        }
         | Expr::ComponentIdle {
             base: ComponentBase::Local(local),
             ..
@@ -1692,6 +1695,8 @@ pub fn analyze(prog: &TbProgram) -> Result<RuntimeCellPlan, RuntimeCellError> {
         if !testbench.synthetic
             || !testbench.state_fields.is_empty()
             || !testbench.record_fields.is_empty()
+            || !testbench.cov_fields.is_empty()
+            || !testbench.scoreboard_fields.is_empty()
         {
             for heartbeat in [ComponentHeartbeat::Input, ComponentHeartbeat::Output] {
                 insert(

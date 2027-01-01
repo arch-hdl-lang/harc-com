@@ -8,7 +8,8 @@
 use super::func;
 use crate::ast::SourceFile;
 use crate::codegen::common_artifacts::{self, AbiAnchor, CommonArtifactPlan};
-use crate::codegen::cpp_tb::{EmitError, EmitOpts, TbirRandomizeEmissionPlan};
+use crate::codegen::emission::{EmitError, EmitOpts};
+use crate::codegen::randomize::TbirRandomizeEmissionPlan;
 pub use crate::ir::passes::callable_placement::{
     CallableOwner, CallablePlacement, CapsulePlacementReason, ComponentCallableMember,
     InvalidPlacementReason,
@@ -475,7 +476,7 @@ pub fn plan_common_tests_with_source(
     let randomize = if prog.constraint_sites.is_empty() {
         None
     } else {
-        Some(crate::codegen::cpp_tb::plan_tbir_randomize_emission(
+        Some(crate::codegen::randomize::plan_tbir_randomize_emission(
             file,
             opts,
             &prog.constraint_sites,
@@ -483,7 +484,7 @@ pub fn plan_common_tests_with_source(
         )?)
     };
     let mut extern_declarations = String::new();
-    crate::codegen::cpp_tb::emit_extern_fn_decls(&mut extern_declarations, file);
+    crate::codegen::render_support::emit_extern_fn_decls(&mut extern_declarations, file);
     plan_common_tests_impl(prog, opts, file_prefix, randomize, extern_declarations)
 }
 
@@ -494,6 +495,9 @@ fn plan_common_tests_impl(
     randomize: Option<TbirRandomizeEmissionPlan>,
     extern_declarations: String,
 ) -> Result<CommonCppPlan, EmitError> {
+    if opts.sv_integer_semantics || prog.requires_sv_preparation || prog.functions.iter().any(|f| f.sv_assignments.is_some()) {
+        return Err(EmitError("SV integer semantics is not supported by common emission yet".into()));
+    }
     if opts.cosim.is_some() {
         return Err(unsupported("DPI co-simulation", "ticket 09"));
     }
@@ -779,7 +783,7 @@ fn plan_common_tests_impl(
         program: prog.clone(),
         build_profile,
         interface_build_profile,
-        interface_abi_inputs: crate::codegen::cpp_tb::complete_common_abi_inputs(
+        interface_abi_inputs: crate::codegen::runtime_support::complete_common_abi_inputs(
             &opts.common_abi_inputs,
         ),
         runtime_build_profile,
@@ -928,6 +932,9 @@ fn validate_program_tables(prog: &TbProgram, has_randomize_plan: bool) -> Result
     // Keep this pattern exhaustive so a new program-level IR surface cannot
     // enter common layout until its ownership is classified deliberately.
     let TbProgram {
+        requires_sv_preparation: _,
+        sv_constants: _,
+        sv_relations: _,
         functions: _,
         testbench_types: _,
         testbenches: _,
@@ -1095,6 +1102,8 @@ fn plan_shared_types(prog: &TbProgram) -> Result<Vec<CommonSharedTypePlan>, Emit
             }
             CommonSharedTypeKind::Component(component) => {
                 for field in &prog.components[component.index()].fields {
+                    // Reference fields need only a forward declaration.
+                    if field.is_ref { continue; }
                     match &field.kind {
                         ir::ComponentFieldKind::Scalar { ty, .. } => {
                             push_ir_type_dependency(
@@ -1167,6 +1176,14 @@ fn plan_shared_types(prog: &TbProgram) -> Result<Vec<CommonSharedTypePlan>, Emit
                                 &mut deps,
                             )?
                         }
+                        ir::ComponentFieldKind::Covgroup { covgroup } => push_type_dependency(
+                            index,
+                            CommonSharedTypeKind::Covergroup(*covgroup),
+                            &format!("covergroup cg{} for field `{}`", covgroup.0, field.name),
+                            &nodes,
+                            &by_kind,
+                            &mut deps,
+                        )?,
                         ir::ComponentFieldKind::Event { .. }
                         | ir::ComponentFieldKind::Dut { .. } => {}
                     }
@@ -3106,7 +3123,8 @@ fn validate_shared_callable(
             Terminator::WaitTimePs(_, _)
                 if matches!(
                     surface,
-                    SharedCallableSurface::TestbenchMethod
+                    SharedCallableSurface::Tseq
+                        | SharedCallableSurface::TestbenchMethod
                         | SharedCallableSurface::ComponentMethod
                         | SharedCallableSurface::TransactorMethod
                 ) => {}
@@ -3149,7 +3167,9 @@ fn validate_component_base(
 ) -> Result<(), EmitError> {
     match base {
         ir::ComponentBase::SelfField | ir::ComponentBase::Path(_) => Ok(()),
-        ir::ComponentBase::Local(local) => validate_local(function, *local),
+        ir::ComponentBase::Local(local) | ir::ComponentBase::LocalPath { local, .. } => {
+            validate_local(function, *local)
+        }
     }
 }
 
@@ -3244,7 +3264,9 @@ fn validate_shared_component_base(
         ));
     };
     match base {
-        ir::ComponentBase::Local(local) => validate_local(function, *local),
+        ir::ComponentBase::Local(local) | ir::ComponentBase::LocalPath { local, .. } => {
+            validate_local(function, *local)
+        }
         ir::ComponentBase::Path(path) => {
             let Some(root) = path.first() else {
                 return Err(unsupported_function(
@@ -3896,6 +3918,13 @@ fn validate_test_function(
         testbench_record_locals: _,
         ret: _,
         implicit_returns: _,
+        sv_assignments: _,
+        condition_sources: _,
+        sv_conditions: _,
+        write_sources: _,
+        port_snapshots: _,
+        sv_writes: _,
+        assignment_sources: _, // Read-only source sizing metadata; no runtime effect.
     } = function;
     let expected_kind = FunctionKind::TestBody {
         test: test.id,
@@ -4006,6 +4035,7 @@ fn validate_stmt(
             validate_local(function, *local)?;
             validate_expr(opts, test, function, block, value)
         }
+        Stmt::HelperCall { call } => validate_expr(opts, test, function, block, call),
         Stmt::DutWrite(port, value) => {
             validate_port(opts, test, function, block, port)?;
             validate_expr(opts, test, function, block, value)
@@ -4590,6 +4620,7 @@ fn validate_stmt(
             validate_local(function, *local)?;
             validate_expr(opts, test, function, block, value)
         }
+        Stmt::ErrorIncrement => Ok(()),
         Stmt::TransactorStateWrite { .. }
         | Stmt::TransactorStateRecordFieldWrite { .. }
         | Stmt::TransactorStateQueuePush { .. }
@@ -4739,7 +4770,8 @@ fn validate_expr(
                 | ir::BinOp::BitOr
                 | ir::BinOp::BitXor
                 | ir::BinOp::Shl
-                | ir::BinOp::Shr => {}
+                | ir::BinOp::Shr
+                | ir::BinOp::Ashr => {}
             }
             validate_expr(opts, test, function, block, lhs)?;
             validate_expr(opts, test, function, block, rhs)
@@ -4769,6 +4801,7 @@ fn validate_expr(
         } => {
             match kind {
                 ir::WidthCastKind::Trunc
+                | ir::WidthCastKind::TruncMethod
                 | ir::WidthCastKind::Zext
                 | ir::WidthCastKind::Sext
                 | ir::WidthCastKind::Resize => {}
@@ -5320,6 +5353,7 @@ fn function_kind_ticket(kind: &FunctionKind) -> &'static str {
 fn stmt_kind(stmt: &Stmt) -> &'static str {
     match stmt {
         Stmt::Assign(_, _) => "scalar assignment",
+        Stmt::HelperCall { .. } => "pure helper call",
         Stmt::DutWrite(_, _) => "direct DUT write",
         Stmt::DutRead(_, _) => "direct DUT read",
         Stmt::ProbeRelease(_) => "probe release",
@@ -5348,6 +5382,7 @@ fn stmt_kind(stmt: &Stmt) -> &'static str {
         Stmt::CovReport(_) => "coverage report",
         Stmt::TransactorCall { .. } | Stmt::TransactorSelfCall { .. } => "transactor call",
         Stmt::FailDiag { .. } => "wait diagnostic",
+        Stmt::ErrorIncrement => "error increment",
         Stmt::ScoreboardOp { .. } => "scoreboard operation",
         Stmt::ComponentFieldWrite { .. }
         | Stmt::ComponentVecElementWrite { .. }
@@ -5407,11 +5442,13 @@ fn stmt_ticket(stmt: &Stmt) -> &'static str {
         | Stmt::ComponentAssign { .. } => "ticket 05",
         Stmt::TestbenchCall { .. } => "ticket 05",
         Stmt::Assign(_, _)
+        | Stmt::HelperCall { .. }
         | Stmt::DutWrite(_, _)
         | Stmt::DutRead(_, _)
         | Stmt::Log { .. }
         | Stmt::AssertCheck { .. }
         | Stmt::AssumeCheck { .. } => "ticket 02",
+        Stmt::ErrorIncrement => "ticket 02",
     }
 }
 
@@ -5589,7 +5626,11 @@ fn render_common_interface_template(plan: &CommonCppPlan) -> Result<String, Emit
     writeln!(out, "#include \"harc_trace_rt.h\"").ok();
     writeln!(out, "#include \"harc_log_rt.h\"").ok();
     writeln!(out).ok();
+    if prog.components.iter().any(|c| c.fields.iter().any(|f| f.is_ref)) {
+        super::runtime::component_ref_helper(&mut out);
+    }
     writeln!(out, "// === iface-begin ===").ok();
+    super::emit_component_ref_declarations(&mut out, prog);
     if !plan.extern_declarations.is_empty() {
         writeln!(
             out,
@@ -5693,10 +5734,10 @@ fn render_common_interface_template(plan: &CommonCppPlan) -> Result<String, Emit
     }
     writeln!(out, "struct HarcClockState {{").ok();
     writeln!(out, "{INDENT}const char* name;").ok();
-    writeln!(out, "{INDENT}long long half_period_ps;").ok();
-    writeln!(out, "{INDENT}long long next_edge_ps;").ok();
+    writeln!(out, "{INDENT}unsigned __int128 half_period_ps;").ok();
+    writeln!(out, "{INDENT}unsigned __int128 next_edge_ps;").ok();
     writeln!(out, "{INDENT}int level;").ok();
-    writeln!(out, "{INDENT}long long rising_count;").ok();
+    writeln!(out, "{INDENT}uint64_t rising_count;").ok();
     writeln!(out, "{INDENT}std::function<void(int)> drive;").ok();
     writeln!(out, "}};").ok();
     writeln!(out).ok();
@@ -5707,12 +5748,12 @@ fn render_common_interface_template(plan: &CommonCppPlan) -> Result<String, Emit
     writeln!(out, "{INDENT}HarcTraceC* tfp = nullptr;").ok();
     writeln!(out, "{INDENT}std::string wave_path;").ok();
     writeln!(out, "#endif").ok();
-    writeln!(out, "{INDENT}uint64_t trace_time = 0;").ok();
+    writeln!(out, "{INDENT}unsigned __int128 trace_time = 0;").ok();
     writeln!(out, "{INDENT}int errors = 0;").ok();
-    writeln!(out, "{INDENT}bool fatal = false;").ok();
+    writeln!(out, "{INDENT}harc_rt::FatalFlag fatal = false;").ok();
     writeln!(out, "{INDENT}bool run_complete = false;").ok();
-    writeln!(out, "{INDENT}int cycle_count = 0;").ok();
-    writeln!(out, "{INDENT}long long now_ps = 0;").ok();
+    writeln!(out, "{INDENT}uint64_t cycle_count = 0;").ok();
+    writeln!(out, "{INDENT}unsigned __int128 now_ps = 0;").ok();
     writeln!(out, "{INDENT}std::vector<HarcClockState> clocks;").ok();
     writeln!(out, "{INDENT}harc_rt::trace::HarcTraceWriter trace;").ok();
     writeln!(out, "{INDENT}harc_rt::log::HarcLogContext log_ctx;").ok();
@@ -5850,12 +5891,12 @@ fn render_common_interface_template(plan: &CommonCppPlan) -> Result<String, Emit
     }
     writeln!(
         out,
-        "void harc_eval_clocks_until(HarcTestContext& ctx, long long target_ps);"
+        "void harc_eval_clocks_until(HarcTestContext& ctx, unsigned __int128 target_ps);"
     )
     .ok();
     writeln!(
         out,
-        "void harc_wait_clock_cycles(HarcTestContext& ctx, const char* clock, long long cycles);"
+        "bool harc_wait_clock_cycles(HarcTestContext& ctx, const char* clock, long long cycles);"
     )
     .ok();
     writeln!(out, "void harc_tseq_tick(HarcTestContext& ctx);").ok();
@@ -6225,6 +6266,7 @@ fn render_common_runtime_template(plan: &CommonCppPlan) -> Result<String, EmitEr
     )
     .ok();
     writeln!(out, "{INDENT}HarcTestContext ctx;").ok();
+    writeln!(out, "{INDENT}harc_rt::FatalScope fatal_scope(ctx.fatal);").ok();
     writeln!(out, "{INDENT}ctx.verilated.commandArgs(argc, argv);").ok();
     writeln!(out, "{INDENT}ctx.dut = new V{dut_type}(&ctx.verilated);").ok();
     writeln!(out, "#if HARC_TRACE_ENABLED").ok();
@@ -6252,7 +6294,7 @@ fn render_common_runtime_template(plan: &CommonCppPlan) -> Result<String, EmitEr
     .ok();
     writeln!(
         out,
-        "{INDENT}harc_rt::log::harc_log_line(ctx.log_ctx.sim_log, &ctx.trace, ctx.cycle_count, \"INFO\", seed_message);"
+        "{INDENT}{{ harc_rt::log::HarcLogAttrScope _harc_seed_always(harc_rt::log::HARC_V_LOW, nullptr); harc_rt::log::harc_log_line(ctx.log_ctx.sim_log, &ctx.trace, ctx.cycle_count, \"INFO\", seed_message); }}"
     )
     .ok();
     writeln!(
@@ -6267,6 +6309,20 @@ fn render_common_runtime_template(plan: &CommonCppPlan) -> Result<String, EmitEr
     )
     .ok();
     writeln!(out, "{INDENT}{INDENT}harc_rt::log::harc_log_line(ctx.log_ctx.sim_log, &ctx.trace, ctx.cycle_count, \"FATAL\", \"queue front/pop on an empty queue -- guard it with .empty()/.size(), or wait until the producer has pushed\");").ok();
+    writeln!(out, "{INDENT}{INDENT}ctx.errors++;").ok();
+    writeln!(out, "{INDENT}{INDENT}ctx.fatal = true;").ok();
+    writeln!(out, "{INDENT}}});").ok();
+    // Runtime arithmetic faults (division/modulo by zero, signed MIN / -1)
+    // fail through the same FATAL path as an empty-queue read. The test
+    // stops at its next yield; until then later faults are not re-reported
+    // once the run is already fatal.
+    writeln!(
+        out,
+        "{INDENT}harc_rt::HarcArithFatalScope arith_fatal_scope([&](const char* message) {{"
+    )
+    .ok();
+    writeln!(out, "{INDENT}{INDENT}if (ctx.fatal) return;").ok();
+    writeln!(out, "{INDENT}{INDENT}harc_rt::log::harc_log_line(ctx.log_ctx.sim_log, &ctx.trace, ctx.cycle_count, \"FATAL\", message);").ok();
     writeln!(out, "{INDENT}{INDENT}ctx.errors++;").ok();
     writeln!(out, "{INDENT}{INDENT}ctx.fatal = true;").ok();
     writeln!(out, "{INDENT}}});").ok();
@@ -6311,53 +6367,45 @@ fn render_common_runtime_template(plan: &CommonCppPlan) -> Result<String, EmitEr
     .ok();
     if plan.mt {
         writeln!(out, "{INDENT}std::atomic<bool> worker_shutdown{{false}};").ok();
-        writeln!(out, "{INDENT}std::atomic<size_t> worker_turn{{0}};").ok();
         writeln!(
             out,
             "{INDENT}std::unique_ptr<harc_rt::Barrier> worker_start;"
         )
         .ok();
         writeln!(out, "{INDENT}std::unique_ptr<harc_rt::Barrier> worker_end;").ok();
-        writeln!(out, "{INDENT}std::vector<std::thread> workers;").ok();
+        writeln!(out, "{INDENT}std::thread actor_worker;").ok();
         writeln!(out, "{INDENT}if (!ctx.actor_schedulers.empty()) {{").ok();
-        writeln!(out, "{INDENT}{INDENT}worker_start = std::make_unique<harc_rt::Barrier>((uint32_t)ctx.actor_schedulers.size() + 1);").ok();
-        writeln!(out, "{INDENT}{INDENT}worker_end = std::make_unique<harc_rt::Barrier>((uint32_t)ctx.actor_schedulers.size() + 1);").ok();
-        writeln!(out, "{INDENT}{INDENT}for (size_t worker_index = 0; worker_index < ctx.actor_schedulers.size(); ++worker_index) {{").ok();
         writeln!(
             out,
-            "{INDENT}{INDENT}{INDENT}auto* scheduler = ctx.actor_schedulers[worker_index].get();"
+            "{INDENT}{INDENT}worker_start = std::make_unique<harc_rt::Barrier>(2);"
         )
         .ok();
         writeln!(
             out,
-            "{INDENT}{INDENT}{INDENT}workers.emplace_back([&, scheduler, worker_index]() {{"
+            "{INDENT}{INDENT}worker_end = std::make_unique<harc_rt::Barrier>(2);"
         )
         .ok();
-        writeln!(out, "{INDENT}{INDENT}{INDENT}{INDENT}while (true) {{").ok();
+        writeln!(out, "{INDENT}{INDENT}actor_worker = std::thread([&]() {{").ok();
+        writeln!(out, "{INDENT}harc_rt::FatalScope worker_fatal_scope(ctx.fatal);").ok();
+        writeln!(out, "{INDENT}{INDENT}{INDENT}while (true) {{").ok();
+        writeln!(out, "{INDENT}{INDENT}{INDENT}{INDENT}worker_start->wait();").ok();
         writeln!(
             out,
-            "{INDENT}{INDENT}{INDENT}{INDENT}{INDENT}worker_start->wait();"
+            "{INDENT}{INDENT}{INDENT}{INDENT}if (worker_shutdown.load(std::memory_order_acquire)) break;"
         )
         .ok();
-        writeln!(out, "{INDENT}{INDENT}{INDENT}{INDENT}{INDENT}if (worker_shutdown.load(std::memory_order_acquire)) break;").ok();
-        writeln!(out, "{INDENT}{INDENT}{INDENT}{INDENT}{INDENT}while (worker_turn.load(std::memory_order_acquire) != worker_index) std::this_thread::yield();").ok();
         writeln!(
             out,
-            "{INDENT}{INDENT}{INDENT}{INDENT}{INDENT}scheduler->tick();"
+            "{INDENT}{INDENT}{INDENT}{INDENT}for (auto& scheduler : ctx.actor_schedulers) scheduler->tick();"
         )
         .ok();
-        writeln!(out, "{INDENT}{INDENT}{INDENT}{INDENT}{INDENT}worker_turn.fetch_add(1, std::memory_order_release);").ok();
-        writeln!(
-            out,
-            "{INDENT}{INDENT}{INDENT}{INDENT}{INDENT}worker_end->wait();"
-        )
-        .ok();
-        writeln!(out, "{INDENT}{INDENT}{INDENT}{INDENT}}}").ok();
-        writeln!(out, "{INDENT}{INDENT}{INDENT}}});").ok();
-        writeln!(out, "{INDENT}{INDENT}}}").ok();
+        writeln!(out, "{INDENT}{INDENT}{INDENT}{INDENT}worker_end->wait();").ok();
+        writeln!(out, "{INDENT}{INDENT}{INDENT}}}").ok();
+        writeln!(out, "{INDENT}{INDENT}}});").ok();
         writeln!(out, "{INDENT}}}").ok();
-        writeln!(out, "{INDENT}if (worker_start) ctx.advance_actor_schedulers = [&]() {{ worker_turn.store(0, std::memory_order_release); worker_start->wait(); worker_end->wait(); }};").ok();
+        writeln!(out, "{INDENT}if (worker_start) ctx.advance_actor_schedulers = [&]() {{ worker_start->wait(); worker_end->wait(); harc_rt::cancellation_point(); }};").ok();
     }
+    writeln!(out, "{INDENT}try {{").ok();
     writeln!(out, "{INDENT}if (ctx.clocks.empty()) {{").ok();
     writeln!(out, "{INDENT}{INDENT}harc_eval_clockless_edge(ctx, 0);").ok();
     writeln!(out, "{INDENT}{INDENT}harc_trace_clockless_edge(ctx, 0);").ok();
@@ -6365,12 +6413,12 @@ fn render_common_runtime_template(plan: &CommonCppPlan) -> Result<String, EmitEr
     writeln!(out, "{INDENT}{INDENT}ctx.dut->eval();").ok();
     writeln!(
         out,
-        "{INDENT}{INDENT}ctx.trace.set_timing((uint64_t)ctx.now_ps, \"\", 0);"
+        "{INDENT}{INDENT}ctx.trace.set_timing(ctx.now_ps, \"\", 0);"
     )
     .ok();
     writeln!(
         out,
-        "{INDENT}{INDENT}HARC_RT_DUMP_WAVE_TRACE(ctx.tfp, (uint64_t)ctx.now_ps);"
+        "{INDENT}{INDENT}HARC_RT_DUMP_WAVE_TRACE(ctx.tfp, harc_rt::trace::harc_wave_time(ctx.now_ps));"
     )
     .ok();
     writeln!(out, "{INDENT}}}").ok();
@@ -6393,9 +6441,9 @@ fn render_common_runtime_template(plan: &CommonCppPlan) -> Result<String, EmitEr
     writeln!(out, "{INDENT}{INDENT}{INDENT}ctx.cycle_count++;").ok();
     super::runtime::post_eval_services(&mut out, 3, "ctx._post_eval_services", "ctx.dut");
     writeln!(out, "{INDENT}{INDENT}{INDENT}if (!ctx._post_eval_services.empty()) harc_trace_clockless_edge(ctx, (uint64_t)ctx.cycle_count);").ok();
-    writeln!(out, "{INDENT}{INDENT}{INDENT}ctx.scheduler.tick();").ok();
+    writeln!(out, "{INDENT}{INDENT}{INDENT}ctx.scheduler.tick(); harc_rt::cancellation_point();").ok();
     if plan.mt {
-        writeln!(out, "{INDENT}{INDENT}{INDENT}if (worker_start && !ctx.run_complete && !ctx.fatal) {{ worker_turn.store(0, std::memory_order_release); worker_start->wait(); worker_end->wait(); }}").ok();
+        writeln!(out, "{INDENT}{INDENT}{INDENT}if (worker_start && !ctx.run_complete && !ctx.fatal) {{ worker_start->wait(); worker_end->wait(); harc_rt::cancellation_point(); }}").ok();
     }
     writeln!(
         out,
@@ -6411,7 +6459,7 @@ fn render_common_runtime_template(plan: &CommonCppPlan) -> Result<String, EmitEr
     writeln!(out, "{INDENT}{INDENT}}} else {{").ok();
     writeln!(
         out,
-        "{INDENT}{INDENT}{INDENT}long long target = ctx.now_ps + ctx.clocks[0].half_period_ps * 2;"
+        "{INDENT}{INDENT}{INDENT}unsigned __int128 target = ctx.now_ps + ctx.clocks[0].half_period_ps * 2;"
     )
     .ok();
     writeln!(
@@ -6422,14 +6470,15 @@ fn render_common_runtime_template(plan: &CommonCppPlan) -> Result<String, EmitEr
     if plan.mt {
         writeln!(out, "{INDENT}{INDENT}{INDENT}ctx.actor_tick_due = true;").ok();
     }
-    writeln!(out, "{INDENT}{INDENT}{INDENT}ctx.scheduler.tick();").ok();
+    writeln!(out, "{INDENT}{INDENT}{INDENT}ctx.scheduler.tick(); harc_rt::cancellation_point();").ok();
     if plan.mt {
-        writeln!(out, "{INDENT}{INDENT}{INDENT}if (ctx.actor_tick_due && worker_start && !ctx.run_complete && !ctx.fatal) {{ ctx.advance_actor_schedulers(); ctx.actor_tick_due = false; }}").ok();
+        writeln!(out, "{INDENT}{INDENT}{INDENT}if (ctx.actor_tick_due && worker_start && !ctx.run_complete && !ctx.fatal) {{ ctx.advance_actor_schedulers(); harc_rt::cancellation_point(); ctx.actor_tick_due = false; }}").ok();
     }
     super::runtime::checker_callbacks(&mut out, 3, "ctx._checkers");
     writeln!(out, "{INDENT}{INDENT}}}").ok();
     writeln!(out, "{INDENT}}}").ok();
     writeln!(out).ok();
+    writeln!(out, "{INDENT}}} catch (const harc_rt::HarcFatalAbort&) {{}}").ok();
     if plan.mt {
         writeln!(out, "{INDENT}if (worker_start) {{").ok();
         writeln!(
@@ -6438,11 +6487,7 @@ fn render_common_runtime_template(plan: &CommonCppPlan) -> Result<String, EmitEr
         )
         .ok();
         writeln!(out, "{INDENT}{INDENT}worker_start->wait();").ok();
-        writeln!(
-            out,
-            "{INDENT}{INDENT}for (auto& worker : workers) worker.join();"
-        )
-        .ok();
+        writeln!(out, "{INDENT}{INDENT}actor_worker.join();").ok();
         writeln!(out, "{INDENT}}}").ok();
     }
     super::runtime::automatic_coverage_reports(&mut out, 1, "ctx._auto_cov_reports");
@@ -6507,36 +6552,41 @@ fn emit_common_tseq_tick(out: &mut String, plan: &CommonCppPlan) {
         "static void harc_trace_clockless_edge(HarcTestContext& ctx, uint64_t clock_cycle) {{"
     )
     .ok();
-    writeln!(out, "{INDENT}uint64_t time = ctx.trace_time++;").ok();
+    writeln!(out, "{INDENT}unsigned __int128 time = ctx.trace_time++;").ok();
     writeln!(
         out,
         "{INDENT}ctx.trace.set_timing(time, \"clk\", clock_cycle);"
     )
     .ok();
-    writeln!(out, "{INDENT}ctx.now_ps = (long long)ctx.trace_time;").ok();
-    writeln!(out, "{INDENT}HARC_RT_DUMP_WAVE_TRACE(ctx.tfp, time);").ok();
+    writeln!(out, "{INDENT}ctx.now_ps = (unsigned __int128)ctx.trace_time;").ok();
+    writeln!(out, "{INDENT}HARC_RT_DUMP_WAVE_TRACE(ctx.tfp, harc_rt::trace::harc_wave_time(time));").ok();
     writeln!(out, "}}").ok();
     writeln!(out).ok();
     writeln!(
         out,
-        "void harc_eval_clocks_until(HarcTestContext& ctx, long long target_ps) {{"
+        "void harc_eval_clocks_until(HarcTestContext& ctx, unsigned __int128 target_ps) {{ harc_rt::cancellation_point();"
     )
     .ok();
     writeln!(out, "{INDENT}if (ctx.clocks.empty()) {{").ok();
-    writeln!(out, "{INDENT}{INDENT}if (target_ps <= ctx.now_ps) return;").ok();
+    // Time does not advance once a fatal has been raised, as on the
+    // clocked path below (spec §7.7).
+    writeln!(out, "{INDENT}{INDENT}if (target_ps <= ctx.now_ps || ctx.fatal) return;").ok();
     writeln!(out, "{INDENT}{INDENT}ctx.now_ps = target_ps;").ok();
     writeln!(out, "{INDENT}{INDENT}ctx.dut->eval();").ok();
-    writeln!(out, "{INDENT}{INDENT}ctx.trace.set_timing((uint64_t)ctx.now_ps, \"\", (uint64_t)ctx.cycle_count);").ok();
+    writeln!(out, "{INDENT}{INDENT}ctx.trace.set_timing(ctx.now_ps, \"\", (uint64_t)ctx.cycle_count);").ok();
     writeln!(
         out,
-        "{INDENT}{INDENT}HARC_RT_DUMP_WAVE_TRACE(ctx.tfp, (uint64_t)ctx.now_ps);"
+        "{INDENT}{INDENT}HARC_RT_DUMP_WAVE_TRACE(ctx.tfp, harc_rt::trace::harc_wave_time(ctx.now_ps));"
     )
     .ok();
-    writeln!(out, "{INDENT}{INDENT}if (ctx.trace_time <= (uint64_t)ctx.now_ps) ctx.trace_time = (uint64_t)ctx.now_ps + 1;").ok();
+    writeln!(out, "{INDENT}{INDENT}if (ctx.trace_time <= ctx.now_ps) ctx.trace_time = ctx.now_ps + 1;").ok();
     writeln!(out, "{INDENT}{INDENT}return;").ok();
     writeln!(out, "{INDENT}}}").ok();
-    writeln!(out, "{INDENT}while (ctx.now_ps < target_ps) {{").ok();
-    writeln!(out, "{INDENT}{INDENT}long long next = target_ps;").ok();
+    // Complete the current edge (including post-eval services), then stop
+    // before any later edge once a service raises fatal, as the default
+    // layout's `eval_clocks_until` does.
+    writeln!(out, "{INDENT}while (ctx.now_ps < target_ps && !ctx.fatal) {{").ok();
+    writeln!(out, "{INDENT}{INDENT}unsigned __int128 next = target_ps;").ok();
     writeln!(out, "{INDENT}{INDENT}for (auto& clock : ctx.clocks) if (clock.next_edge_ps < next) next = clock.next_edge_ps;").ok();
     writeln!(out, "{INDENT}{INDENT}ctx.now_ps = next;").ok();
     writeln!(out, "{INDENT}{INDENT}bool primary_rising = false;").ok();
@@ -6576,7 +6626,7 @@ fn emit_common_tseq_tick(out: &mut String, plan: &CommonCppPlan) {
     writeln!(out, "{INDENT}{INDENT}ctx.dut->eval();").ok();
     writeln!(
         out,
-        "{INDENT}{INDENT}ctx.trace.set_timing((uint64_t)ctx.now_ps, last_edge_clock, last_edge_cycle);"
+        "{INDENT}{INDENT}ctx.trace.set_timing(ctx.now_ps, last_edge_clock, last_edge_cycle);"
     )
     .ok();
     writeln!(out, "{INDENT}{INDENT}if (primary_rising) {{").ok();
@@ -6584,7 +6634,7 @@ fn emit_common_tseq_tick(out: &mut String, plan: &CommonCppPlan) {
     writeln!(out, "{INDENT}{INDENT}}}").ok();
     writeln!(
         out,
-        "{INDENT}{INDENT}HARC_RT_DUMP_WAVE_TRACE(ctx.tfp, (uint64_t)ctx.now_ps);"
+        "{INDENT}{INDENT}HARC_RT_DUMP_WAVE_TRACE(ctx.tfp, harc_rt::trace::harc_wave_time(ctx.now_ps));"
     )
     .ok();
     writeln!(out, "{INDENT}}}").ok();
@@ -6592,46 +6642,50 @@ fn emit_common_tseq_tick(out: &mut String, plan: &CommonCppPlan) {
     writeln!(out).ok();
     writeln!(
         out,
-        "void harc_wait_clock_cycles(HarcTestContext& ctx, const char* name, long long cycles) {{"
+        "bool harc_wait_clock_cycles(HarcTestContext& ctx, const char* name, long long cycles) {{"
     )
     .ok();
-    writeln!(out, "{INDENT}if (cycles <= 0) return;").ok();
+    // Returns false when a fatal ended the wait with edges still owed
+    // (after the same checker pass as a completed wait); run and callable
+    // callers then abort instead of reaching their successor, while test
+    // hooks ignore the result (see `emit_local_qualified_clock_wait`).
+    writeln!(out, "{INDENT}if (cycles <= 0) return true;").ok();
     writeln!(out, "{INDENT}size_t index = ctx.clocks.size();").ok();
     writeln!(out, "{INDENT}for (size_t i = 0; i < ctx.clocks.size(); ++i) if (std::strcmp(ctx.clocks[i].name, name) == 0) {{ index = i; break; }}").ok();
     writeln!(
         out,
-        "{INDENT}if (index == ctx.clocks.size()) {{ ctx.errors++; ctx.fatal = true; return; }}"
+        "{INDENT}if (index == ctx.clocks.size()) {{ ctx.errors++; ctx.fatal = true; return false; }}"
     )
     .ok();
+    writeln!(out, "{INDENT}uint64_t remaining = (uint64_t)cycles;").ok();
+    writeln!(out, "{INDENT}if (ctx.actor_tick_due) {{ ctx.advance_actor_schedulers(); harc_rt::cancellation_point(); ctx.actor_tick_due = false; }}").ok();
     writeln!(
         out,
-        "{INDENT}long long target = ctx.clocks[index].rising_count + cycles;"
+        "{INDENT}while (remaining > 0 && !ctx.fatal) {{"
     )
     .ok();
-    writeln!(out, "{INDENT}if (ctx.actor_tick_due) {{ ctx.advance_actor_schedulers(); ctx.actor_tick_due = false; }}").ok();
+    writeln!(out, "{INDENT}{INDENT}uint64_t before_rising = ctx.clocks[index].rising_count;").ok();
+    writeln!(out, "{INDENT}{INDENT}uint64_t before_cycle = ctx.cycle_count;").ok();
     writeln!(
         out,
-        "{INDENT}while (ctx.clocks[index].rising_count < target && !ctx.fatal) {{"
-    )
-    .ok();
-    writeln!(out, "{INDENT}{INDENT}int before_cycle = ctx.cycle_count;").ok();
-    writeln!(
-        out,
-        "{INDENT}{INDENT}long long next = ctx.clocks[0].next_edge_ps;"
+        "{INDENT}{INDENT}unsigned __int128 next = ctx.clocks[0].next_edge_ps;"
     )
     .ok();
     writeln!(out, "{INDENT}{INDENT}for (auto& clock : ctx.clocks) if (clock.next_edge_ps < next) next = clock.next_edge_ps;").ok();
     writeln!(out, "{INDENT}{INDENT}harc_eval_clocks_until(ctx, next);").ok();
+    writeln!(out, "{INDENT}{INDENT}uint64_t advanced = ctx.clocks[index].rising_count - before_rising;").ok();
+    writeln!(out, "{INDENT}{INDENT}if (advanced > 0) remaining = advanced >= remaining ? 0 : remaining - advanced;").ok();
     writeln!(
         out,
-        "{INDENT}{INDENT}if (ctx.cycle_count != before_cycle) ctx.advance_actor_schedulers();"
+        "{INDENT}{INDENT}if (ctx.cycle_count != before_cycle) ctx.advance_actor_schedulers(); harc_rt::cancellation_point();"
     )
     .ok();
     writeln!(out, "{INDENT}}}").ok();
     super::runtime::checker_callbacks(out, 1, "ctx._checkers");
+    writeln!(out, "{INDENT}return remaining == 0;").ok();
     writeln!(out, "}}").ok();
     writeln!(out).ok();
-    writeln!(out, "void harc_tseq_tick(HarcTestContext& ctx) {{").ok();
+    writeln!(out, "void harc_tseq_tick(HarcTestContext& ctx) {{ harc_rt::cancellation_point();").ok();
     writeln!(out, "{INDENT}if (ctx.clocks.empty()) {{").ok();
     writeln!(out, "{INDENT}{INDENT}harc_eval_clockless_edge(ctx, 0);").ok();
     writeln!(
@@ -6704,6 +6758,7 @@ fn add_component_registration_access_sites(
         }
     }
     for field in &schema.fields {
+        if field.is_ref { continue; }
         let ir::ComponentFieldKind::Sub {
             component: child, ..
         } = &field.kind
@@ -7388,12 +7443,15 @@ fn render_common_capsule_template(
                     },
                     runtime_cells: runtime_cell_binding,
                     common_contextual_tseqs: Some(&plan.contextual_tseqs),
+                    randomize_snippets: plan.randomize_snippets(),
+                    outofline_lifecycle: Some(&outofline_lifecycle),
                     durable_capture: true,
+                    async_scheduler: "ctx.scheduler",
                 },
             )?;
         }
         for edge in &tb.connects {
-            super::emit_one_connect(&mut out, prog, "_harc_run_state", edge, Some("ctx"));
+            super::emit_one_connect(&mut out, prog, "_harc_run_state", edge, Some("ctx"), 1);
         }
         for binding in &tb.component_fields {
             let instance = format!("_harc_run_state.{}", binding.field);
@@ -7402,7 +7460,7 @@ fn render_common_capsule_template(
                 .map_err(|detail| EmitError(format!("tbir: test `{}`: {detail}", test.name)))?;
             for edge in &binding.connects {
                 if super::edge_is_enabled(prog, binding.component, binding.mode, edge) {
-                    super::emit_one_connect(&mut out, prog, &instance, edge, Some("ctx"));
+                    super::emit_one_connect(&mut out, prog, &instance, edge, Some("ctx"), 1);
                 }
             }
             super::emit_nested_connects(
@@ -7412,6 +7470,7 @@ fn render_common_capsule_template(
                 &instance,
                 binding.mode,
                 Some("ctx"),
+                1,
             );
             super::emit_on_handler_regs(
                 &mut out,
@@ -7423,11 +7482,20 @@ fn render_common_capsule_template(
                 bound_bus,
                 Some(&plan.bus_adapters),
                 Some("ctx"),
+                1,
+            )?;
+            super::emit_component_covergroup_registrations(
+                &mut out,
+                prog,
+                binding.component,
+                &instance,
+                &plan.vec_lane_widths,
+                &plan.vec_lane_widths,
+                Some(&plan.dut_access),
             )?;
             super::emit_lifecycle_checkers(
                 &mut out,
                 prog,
-                &plan.runtime_cells,
                 binding.component,
                 &instance,
                 binding.mode,
@@ -7437,6 +7505,7 @@ fn render_common_capsule_template(
                 bound_bus,
                 Some(&plan.bus_adapters),
                 Some("ctx"),
+                1,
             )?;
         }
         if !tb.periodic_services.is_empty() || !tb.cycle_services.is_empty() {

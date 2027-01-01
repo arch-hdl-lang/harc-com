@@ -46,13 +46,14 @@ see tbir-mvp.md divergence 1). `probe_basic_test`, `probe_force_test`,
 and `testbench_probe_dut_test` (all `cpu_pipeline.sv`) are registered,
 trace-diff clean v1↔tbir at seed 1. See the **probe/force group** below.
 
-## ✅ COVERAGE COMPLETE (2026-06-13)
+## ✅ COVERAGE COMPLETE (2026-06-13 historical closure snapshot)
 
 The TB-IR (`--codegen tbir`) backend now covers the **entire admissible
-HARC fixture corpus**. The registry (`tests/tbir_equiv_fixtures.txt`)
+HARC fixture corpus**. At the time of this snapshot, the former registry
+(`tests/tbir_equiv_fixtures.txt`)
 holds **120 rows**, every one passing under BOTH `--codegen v1` and
 `--codegen tbir` with `harc trace-diff` clean at seed 1
-(`tests/run_tbir_equiv.sh` = 119 fixture-pairs + the registry-only
+(`tests/run_tbir_equiv.sh`, since retired, = 119 fixture-pairs + the registry-only
 `fatal_path_test` deliberate-failure row). The closing wave (#401–#405)
 landed the last constructs: the wide-value (>64-bit) method ABI
 (`aes_cipher`), the transactor-composition cluster (reactive-monitor
@@ -93,14 +94,14 @@ not a coverage gap:
    | `transactor_forward_ref_consumer_test` | `codegen.rs` struct-ordering unit-test fixture; v1 emits non-compilable C++ — no behavioral sim |
    | `transactor_hookable_call_graph_edge_test` | `codegen.rs` call-edge ordering unit-test fixture; targets a `DummyDut` with no SV — no runnable sim |
 
-**This file is a snapshot, not a source of truth.** The registry
-(`tests/tbir_equiv_fixtures.txt`) is the source of truth for what is
-covered. Regenerate this report by re-running the sweep: for every
-manifest row of `tests/run_fixtures.sh` not in the registry, run
-`harc dump-ir tests/fixtures/<test>.harc [extras...]`; rows that lower
-cleanly then go through the full v1-vs-tbir equivalence pair exactly as
-`tests/run_tbir_equiv.sh` does (both codegens, same seed, separate
-outdirs, `harc trace-diff`).
+**This file is a historical snapshot, not a current source of truth.**
+After V1 parity retirement, the current registry is
+`tests/tbir_regression_fixtures.txt`, consumed by
+`tests/run_tbir_regression.sh` and `tests/run_arch_dut_fixtures.sh`.
+Every registered row must reach its declared pass/fail verdict under TBIR;
+new runtime-capable fixtures should be added there and run through the
+TBIR regression sweep. The former V1-vs-TBIR trace-diff workflow above is
+retained only as migration history.
 
 ## Sweep result summary
 
@@ -930,9 +931,11 @@ constraint-IR seam: `Terminator::Randomize { target, constraints:
 ConstraintRef, succ }` + a `TbProgram::constraint_sites` table the
 `ConstraintRef` indexes. Lowering merges transaction `keep`s ahead of
 the call-site `with {...}` body (spec §4) and records the
-`ConstraintProblemId` handle per site. The tbir backend reuses v1's
-Z3-solve emission verbatim (`cpp_tb::emit_randomize_snippets`) — see
-docs/tbir-mvp.md divergence 14.
+`ConstraintProblemId` handle per site. TBIR now owns the focused
+randomization renderer in `codegen::randomize_renderer`; v1 keeps a
+compatibility-only renderer until that backend is deleted. An exact-output
+parity test pins solver snippets, runtime cells, and record helpers during
+the retirement window — see docs/tbir-mvp.md divergence 14.
 
 Two fixtures registered (both trace-clean v1↔tbir at seed 1):
 
@@ -1110,13 +1113,13 @@ v1-vs-tbir equivalence pair (verdicts + trace-diff clean), but could
 not be registered: it needs a second HARC file
 (`async_fifo_domains.harc`), and registry schema v2
 (`test_name | top | sv_files | arch_dut | expect`) had no extra-files
-column — `run_tbir_equiv.sh` built `HARC_FILES` from `test_name`
+column — the former `run_tbir_equiv.sh` built `HARC_FILES` from `test_name`
 alone.
 
 **Resolved**: schema v3 shipped with the wait-on-clock slice —
 optional trailing `extra_harc | ref_src | test_struct` columns (`-` =
 none; 5-column v2 rows parse unchanged in both consumers,
-`run_tbir_equiv.sh` and `run_arch_dut_fixtures.sh`).
+the current `run_tbir_regression.sh` and `run_arch_dut_fixtures.sh`).
 `synchronizer_basic_test` is registered with its domains file, as are
 the wait-on-clock fixtures needing extras (`synchronizer_pulse_test`,
 `multi_clock_test`). `ref_src` and `test_struct` are wired through to
@@ -1172,3 +1175,31 @@ no schema v4 needed.
    `extern_fn_ref_test` (extern fn), `dma_engine_test` (scoreboard),
    `keep_constraints_test` (randomize seam), `mshr_cocotb_test`
    (transactor), probes (own group above).
+
+## Explicit bin endpoints
+
+Explicit bracketed bin ranges use `[lo ..< hi]` to exclude the upper endpoint
+and `[lo ..= hi]` to include it. Both include the lower endpoint: `[0 ..< 5]`
+and `[0 ..= 4]` match 0 through 4. Bare `[lo .. hi]` keeps its existing
+inclusive behavior and does not receive the numeric-loop bare-range warning.
+
+An omitted bound is unbounded: `[..< hi]` matches values below `hi`,
+`[..= hi]` includes `hi`, and `[lo ..<]` / `[lo ..=]` match values at least
+`lo`. `[..<]` and `[..=]` match every sampled value. Equal endpoints are empty
+for `..<` and a singleton for `..=`; reversed endpoints match nothing.
+These are predicates, not enumerated sequences, and never subtract from an
+endpoint. Ranges may appear in nested bin sets, for example
+`{[0 ..< 5], {[8 ..= 9], 12}}`. Parenthesize low-precedence bound expressions.
+
+Bounds retain the existing coverage scalar typing rules, including strict
+constant fit to a declared coverpoint type. Signed ranges compare signed
+values; unsigned ranges preserve the full unsigned domain. Constants fold
+at compilation. Runtime bounds are reevaluated at each sample event, using
+the existing left-to-right, short-circuit membership evaluation (an upper
+bound need not be evaluated when the lower comparison fails). They are not
+frozen on the first sample. Existing purity and supported-expression checks
+still apply.
+
+TB-IR supports explicit ranges on its supported scalar and wide coverpoints.
+The legacy v1 emitter supports scalar targets/bounds through 64 bits; wider
+explicit targets or bounds require `--codegen tbir`. Constraint sums also support explicit endpoints.

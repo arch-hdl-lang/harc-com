@@ -168,9 +168,9 @@ impl Display for TbProgram {
                     if fld.non_random { "!" } else { "" },
                     fld.name,
                 )?;
-                if let Some(d) = fld.default {
+                if let Some(d) = &fld.default {
                     if fld.ty == IrType::Bool {
-                        write!(f, " default {}", d != 0)?;
+                        write!(f, " default {}", d.low_u64() != 0)?;
                     } else {
                         write!(f, " default {d}")?;
                     }
@@ -334,6 +334,9 @@ impl Display for TbProgram {
                             EventPayload::FixedVec { .. } => type_str(&payload.value_ir_type()),
                         };
                         format!("out event<{inner}>")
+                    }
+                    ComponentFieldKind::Covgroup { covgroup } => {
+                        format!("covergroup cg{}", covgroup.0)
                     }
                     ComponentFieldKind::Sub { component, mode } => format!(
                         "sub c{}{}",
@@ -568,6 +571,13 @@ static EMPTY_CHECK_SCOPE: std::sync::LazyLock<TbFunction> =
         ret: None,
         testbench_record_locals: Vec::new(),
         implicit_returns: Vec::new(),
+            assignment_sources: Vec::new(),
+            sv_assignments: None,
+            condition_sources: Vec::new(),
+            sv_conditions: None,
+            write_sources: Vec::new(),
+            port_snapshots: std::collections::BTreeSet::new(),
+            sv_writes: None,
     });
 
 impl Display for TbFunction {
@@ -637,6 +647,11 @@ fn kind_str(k: &FunctionKind) -> String {
             format!("TestbenchLifecycle(tb{}, {})", testbench.0, phase.keyword())
         }
     }
+}
+
+/// Debug spelling of an IR type (the `dump-ir` form).
+pub(crate) fn ir_type_str(t: &IrType) -> String {
+    type_str(t)
 }
 
 fn type_str(t: &IrType) -> String {
@@ -862,8 +877,15 @@ fn stmt_str(func: &TbFunction, s: &Stmt) -> String {
                 local_str(func, *dest)
             )
         }
-        Stmt::Log { level, args } => {
-            format!("Log({}, {})", level_str(level), fmt_args_str(func, args))
+        Stmt::Log { level, args, attrs } => {
+            let mut extra = String::new();
+            if let Some(v) = attrs.verbosity {
+                extra.push_str(&format!(", verbosity={}", v.name()));
+            }
+            if let Some(id) = &attrs.id {
+                extra.push_str(&format!(", id={id:?}"));
+            }
+            format!("Log({}, {}{extra})", level_str(level), fmt_args_str(func, args))
         }
         Stmt::AssumeCheck { cond, on_fail } => format!(
             "AssumeCheck {{ cond: {}, on_fail: {} }}",
@@ -1025,9 +1047,10 @@ fn stmt_str(func: &TbFunction, s: &Stmt) -> String {
             local_str(func, *dest),
             comp_base_str(base)
         ),
-        Stmt::ComponentSubAssign { dst, field, src } => format!(
-            "ComponentSubAssign({}.{field} = {})",
+        Stmt::ComponentSubAssign { dst, field, src, is_ref } => format!(
+            "ComponentSubAssign({}.{field} = {}{})",
             comp_base_str(dst),
+            if *is_ref { "ref " } else { "" },
             comp_base_str(src)
         ),
         Stmt::ComponentAssign { dst, src } => format!(
@@ -1045,6 +1068,8 @@ fn stmt_str(func: &TbFunction, s: &Stmt) -> String {
             let descs: Vec<String> = pending.iter().map(|d| tlm_fork_desc_str(func, d)).collect();
             format!("TlmJoinAll([{}])", descs.join(", "))
         }
+        Stmt::ErrorIncrement => "ErrorIncrement".to_string(),
+        Stmt::HelperCall { call } => format!("HelperCall({call:?})"),
     }
 }
 
@@ -1072,6 +1097,9 @@ fn comp_base_str(base: &crate::ir::ComponentBase) -> String {
         ComponentBase::SelfField => "self".to_string(),
         ComponentBase::Path(path) => path.join("."),
         ComponentBase::Local(l) => format!("local(l{})", l.0),
+        ComponentBase::LocalPath { local, path } => {
+            format!("local(l{}).{}", local.0, path.join("."))
+        }
     }
 }
 
@@ -1172,14 +1200,20 @@ fn bin_value_str(v: &CovBinValue) -> String {
     fn bound_str(b: &CovBinBound) -> String {
         match b {
             CovBinBound::Const(x) => x.to_string(),
+            CovBinBound::ConstSigned(x) => x.to_string(),
             CovBinBound::Runtime(e) => cover_expr_str(e),
         }
     }
     match v {
         CovBinValue::Eq(x) => bound_str(x),
-        CovBinValue::Range { lo, hi } => format!(
-            "[{}..{}]",
+        CovBinValue::Range {
+            lo,
+            hi,
+            upper_exclusive,
+        } => format!(
+            "[{}{}{}]",
             lo.as_ref().map(bound_str).unwrap_or_default(),
+            if *upper_exclusive { "..<" } else { ".." },
             hi.as_ref().map(bound_str).unwrap_or_default()
         ),
     }
@@ -1515,7 +1549,7 @@ pub(crate) fn expr_str(func: &TbFunction, e: &Expr) -> String {
             inner,
         } => {
             let k = match kind {
-                WidthCastKind::Trunc => "trunc",
+                WidthCastKind::Trunc | WidthCastKind::TruncMethod => "trunc",
                 WidthCastKind::Zext => "zext",
                 WidthCastKind::Sext => "sext",
                 WidthCastKind::Resize => "resize",
@@ -1611,7 +1645,7 @@ fn cover_expr_str(e: &Expr) -> String {
             kind, width, inner, ..
         } => {
             let k = match kind {
-                WidthCastKind::Trunc => "trunc",
+                WidthCastKind::Trunc | WidthCastKind::TruncMethod => "trunc",
                 WidthCastKind::Zext => "zext",
                 WidthCastKind::Sext => "sext",
                 WidthCastKind::Resize => "resize",
@@ -1677,6 +1711,7 @@ pub(crate) fn bin_op_str(op: BinOp) -> &'static str {
         BinOp::BitXor => "^",
         BinOp::Shl => "<<",
         BinOp::Shr => ">>",
+        BinOp::Ashr => ">>>",
     }
 }
 

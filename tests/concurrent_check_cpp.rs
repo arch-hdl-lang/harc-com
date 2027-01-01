@@ -100,7 +100,7 @@ end testbench MsgTb
 
 impl MsgTest for MsgTb
     run
-        let lo = 0
+        let lo : uint<64> = 0
         assert past(dut.a) == 0 else fail("a was ${dut.a} lo=${lo}")
         assert dut.b[lo:0] == 1 |-> dut.c == 1 else fail("b lsb set without c")
         wait 1 cycle
@@ -271,6 +271,7 @@ fn emitted_concurrent_checks_compile_and_evaluate() {
         &probe,
         format!(
             r#"#include "harc_thread_rt.h"
+#include "harc_log_rt.h"
 #include <cstdarg>
 #include <cstdio>
 #include <functional>
@@ -398,6 +399,7 @@ fn emitted_on_handlers_compile_and_fire_on_the_right_cycles() {
         &probe,
         format!(
             r#"#include "harc_thread_rt.h"
+#include "harc_log_rt.h"
 #include <cstdarg>
 #include <cstdio>
 #include <functional>
@@ -601,6 +603,7 @@ fn emitted_check_messages_and_runtime_slices_compile_and_print() {
         &probe,
         format!(
             r#"#include "harc_thread_rt.h"
+#include "harc_log_rt.h"
 #include <cstdarg>
 #include <cstdio>
 #include <functional>

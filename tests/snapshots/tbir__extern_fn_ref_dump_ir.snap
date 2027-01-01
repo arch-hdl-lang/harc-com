@@ -14,7 +14,7 @@ fn fn0 harc_crc8_step [kind=Helper]
     %0 crc : uint<8>
     %1 byte : uint<8>
     %2 __ret : uint<8>
-    %3 x : unknown
+    %3 x : uint<8>
     %4 _anon : unknown
   ret = %__ret
   entry = b0
@@ -31,8 +31,7 @@ fn fn0 harc_crc8_step [kind=Helper]
     -> Branch(((%x & 128) != 0), b6, b7)
 
   b3:
-    Assign(%_anon, (%_anon + 1))
-    -> Jump(b1)
+    -> Branch((%_anon == 7), b4, b8)
 
   b4:
     Assign(%__ret, %x)
@@ -49,10 +48,14 @@ fn fn0 harc_crc8_step [kind=Helper]
     Assign(%x, ((%x << 1) & 255))
     -> Jump(b5)
 
+  b8:
+    Assign(%_anon, (%_anon + 1))
+    -> Jump(b1)
+
 fn fn1 run_ExternFnRefTest [kind=Run, owner=tb0]
   locals:
-    %0 crc_ref : unknown
-    %1 crc_harc : unknown
+    %0 crc_ref : uint<8>
+    %1 crc_harc : uint<8>
     %2 i : unknown
     %3 b : unknown
   entry = b0
@@ -83,9 +86,12 @@ fn fn1 run_ExternFnRefTest [kind=Run, owner=tb0]
     -> Jump(b5)
 
   b5:
-    Assign(%i, (%i + 1))
-    -> Jump(b3)
+    -> Branch((%i == 15), b6, b7)
 
   b6:
     Log(info, "PASS: 16-byte CRC-8 round-trip matched C reference; final=0x%02llx", %crc_ref)
     -> Return
+
+  b7:
+    Assign(%i, (%i + 1))
+    -> Jump(b3)

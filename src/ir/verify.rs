@@ -668,6 +668,15 @@ fn fixed_vec_elem_valid(ty: &IrType) -> bool {
     }
 }
 
+fn persistent_fixed_vec_elem_valid(ty: &IrType) -> bool {
+    match ty {
+        IrType::Bool | IrType::Record(_) => true,
+        IrType::UInt(Some(width)) | IrType::SInt(Some(width)) => *width > 0,
+        IrType::FixedVec { elem, .. } => persistent_fixed_vec_elem_valid(elem),
+        _ => false,
+    }
+}
+
 fn ir_type_contains_string(ty: &IrType) -> bool {
     match ty {
         IrType::String => true,
@@ -745,8 +754,8 @@ fn verify_queue_elem_schema(
             let valid = matches!(
                 elem.as_ref(),
                 IrType::Bool
-                    | IrType::UInt(Some(1..=crate::MAX_WIDTH_METHOD_BITS))
-                    | IrType::SInt(Some(1..=64))
+                    | IrType::UInt(Some(1..))
+                    | IrType::SInt(Some(1..))
             ) || matches!(elem.as_ref(), IrType::Record(record) if record.index() < record_count);
             if !valid {
                 errs.push(VerifyError::BadProgramRef {
@@ -765,33 +774,48 @@ fn verify_scoreboard_scalar_schema(
     what: String,
     errs: &mut Vec<VerifyError>,
 ) {
-    // Signed and unsigned share the width ceiling now (harc#657): the
-    // emitter routes signed wide operators through the two's-complement
-    // helpers, so a `sint` past 64 is a real supported type, not the
-    // unsigned-by-magnitude carrier the cap once guarded against.
+    // Persistent scoreboard storage uses `_harc_u128` / `HarcWide<N>` and
+    // therefore has no expression-method width ceiling.
     let valid = match ty {
         IrType::Bool | IrType::UInt(None) | IrType::SInt(None) => true,
-        IrType::UInt(Some(width)) | IrType::SInt(Some(width)) => {
-            (1..=crate::MAX_WIDTH_METHOD_BITS).contains(width)
-        }
+        IrType::UInt(Some(width)) | IrType::SInt(Some(width)) => *width > 0,
         _ => false,
     };
     if !valid {
         errs.push(VerifyError::BadProgramRef {
             what: format!(
-                "{what} has invalid scalar type {ty:?}; expected bool or a scalar of \
-                 width 1..={} (signed or unsigned)",
-                crate::MAX_WIDTH_METHOD_BITS
+                "{what} has invalid scalar type {ty:?}; expected bool or a nonzero-width scalar"
             ),
         });
     }
-    let default_valid = match default {
-        // The default is only ever folded to zero for a wide field
-        // (source lowering rejects a non-zero wide default), and zero is
-        // in range for every width and sign, so the only bound worth
-        // checking is on the narrow signed/unsigned cases below.
-        crate::ir::ScoreboardScalarDefault::Narrow(value) => match ty {
+    if scalar_default_valid(ty, default) == Some(false) {
+        errs.push(VerifyError::BadProgramRef {
+            what: format!("{what} has invalid scalar default {default:?} for {ty:?}"),
+        });
+    }
+}
+
+/// Whether a persistent scalar field's `ScalarDefault` is a value of its
+/// declared type. Shared by every schema that carries one (component,
+/// scoreboard, transactor state, record, testbench). `None` for a field type
+/// this rule does not judge (an aggregate or `String` slot).
+///
+/// * `Narrow(v)` on a field of at most 64 bits is the 64-bit pattern read
+///   with the field's signedness, and must lie in the field's range.
+/// * `Narrow(v)` on a field wider than 64 bits is rendered as an unsigned
+///   decimal into the wide carrier, so it must be a non-negative value below
+///   2^63 (lowering uses `Wide` for anything else).
+/// * `Wide(words)` is checked by [`wide_default_valid`].
+fn scalar_default_valid(ty: &IrType, default: &crate::ir::ScalarDefault) -> Option<bool> {
+    if !matches!(ty, IrType::Bool | IrType::UInt(_) | IrType::SInt(_)) {
+        return None;
+    }
+    Some(match default {
+        crate::ir::ScalarDefault::Narrow(value) => match ty {
             IrType::Bool => *value <= 1,
+            IrType::UInt(Some(width)) | IrType::SInt(Some(width)) if *width > 64 => {
+                *value <= i64::MAX as u64
+            }
             IrType::UInt(Some(width)) if *width < 64 => *value < (1u64 << width),
             IrType::UInt(_) => true,
             IrType::SInt(Some(width)) if (1..64).contains(width) => {
@@ -799,20 +823,23 @@ fn verify_scoreboard_scalar_schema(
                 let limit = 1i64 << (*width - 1);
                 (-limit..limit).contains(&signed)
             }
-            // 64-bit and wider signed, and widthless: a zero default is
-            // always representable; a wider non-zero default cannot
-            // reach here (lowering folds absent/zero only).
-            IrType::SInt(Some(64)) | IrType::SInt(None) => true,
-            IrType::SInt(Some(_)) => *value == 0,
+            // `sint<64>` and widthless signed: every 64-bit pattern is a value.
+            IrType::SInt(_) => true,
             _ => false,
         },
-        crate::ir::ScoreboardScalarDefault::Wide(words) => {
-            !words.is_empty()
-                && words.last().is_some_and(|word| *word != 0)
-                && matches!(ty, IrType::UInt(Some(width)) if wide_literal_bits(words) > 64 && wide_literal_bits(words) <= *width)
-        }
-    };
-    if !default_valid {
+        crate::ir::ScalarDefault::Wide(words) => wide_default_valid(ty, words),
+    })
+}
+
+/// Report a component / record / transactor-state / testbench scalar
+/// default that is not a value of its field's type.
+fn check_scalar_default(
+    ty: &IrType,
+    default: &crate::ir::ScalarDefault,
+    what: &str,
+    errs: &mut Vec<VerifyError>,
+) {
+    if scalar_default_valid(ty, default) == Some(false) {
         errs.push(VerifyError::BadProgramRef {
             what: format!("{what} has invalid scalar default {default:?} for {ty:?}"),
         });
@@ -1168,6 +1195,9 @@ pub fn verify_program(prog: &TbProgram) -> Result<(), Vec<VerifyError>> {
         let mut names = std::collections::HashSet::new();
         for field in &record.fields {
             let what = format!("record r{ri} `{}` field `{}`", record.name, field.name);
+            if let (Some(default), None) = (&field.default, field.vec_len) {
+                check_scalar_default(&field.ty, default, &what, &mut errs);
+            }
             if !names.insert(field.name.as_str()) {
                 errs.push(VerifyError::BadProgramRef {
                     what: format!(
@@ -1189,8 +1219,8 @@ pub fn verify_program(prog: &TbProgram) -> Result<(), Vec<VerifyError>> {
                     let valid_elem = matches!(
                         elem.as_ref(),
                         IrType::Bool
-                            | IrType::UInt(Some(1..=crate::MAX_WIDTH_METHOD_BITS))
-                            | IrType::SInt(Some(1..=64))
+                            | IrType::UInt(Some(1..))
+                            | IrType::SInt(Some(1..))
                     );
                     if field.vec_len.is_some() || field.default.is_some() || !valid_elem {
                         errs.push(VerifyError::BadProgramRef {
@@ -1209,7 +1239,7 @@ pub fn verify_program(prog: &TbProgram) -> Result<(), Vec<VerifyError>> {
                 IrType::FixedVec { .. }
                     if field.vec_len.is_none()
                         || field.default.is_some()
-                        || !fixed_vec_elem_valid(&field.ty) =>
+                        || !persistent_fixed_vec_elem_valid(&field.ty) =>
                 {
                     errs.push(VerifyError::BadProgramRef {
                         what: format!(
@@ -1237,6 +1267,16 @@ pub fn verify_program(prog: &TbProgram) -> Result<(), Vec<VerifyError>> {
             if c.index() >= prog.functions.len() {
                 errs.push(VerifyError::BadProgramRef {
                     what: format!("test {} references missing check fn{}", t.name, c.0),
+                });
+            }
+        }
+        for clock in &t.clocks {
+            if clock.period_ps <= 0 || clock.period_ps % 2 != 0 {
+                errs.push(VerifyError::BadProgramRef {
+                    what: format!(
+                        "test {} clock `{}` has invalid period {} ps; clock periods must be positive and even",
+                        t.name, clock.name, clock.period_ps
+                    ),
                 });
             }
         }
@@ -1311,7 +1351,7 @@ pub fn verify_program(prog: &TbProgram) -> Result<(), Vec<VerifyError>> {
                     };
                     match value {
                         CovBinValue::Eq(bound) => check_bound(bound),
-                        CovBinValue::Range { lo, hi } => {
+                        CovBinValue::Range { lo, hi, .. } => {
                             if let Some(bound) = lo {
                                 check_bound(bound);
                             }
@@ -1705,6 +1745,22 @@ pub fn verify_program(prog: &TbProgram) -> Result<(), Vec<VerifyError>> {
             });
         }
         for field in &component.fields {
+            if field.is_const_ref && !field.is_ref {
+                errs.push(VerifyError::BadProgramRef {
+                    what: format!(
+                        "component c{ci} field `{}` is const-qualified but is not a reference",
+                        field.name
+                    ),
+                });
+            }
+            if let ComponentFieldKind::Scalar { ty, default } = &field.kind {
+                check_scalar_default(
+                    ty,
+                    default,
+                    &format!("component c{ci} field `{}`", field.name),
+                    &mut errs,
+                );
+            }
             if let ComponentFieldKind::Event { payload } = &field.kind {
                 if let Err(detail) = verify_event_payload_ref(prog, payload) {
                     errs.push(VerifyError::BadProgramRef {
@@ -1721,6 +1777,7 @@ pub fn verify_program(prog: &TbProgram) -> Result<(), Vec<VerifyError>> {
                 ComponentFieldKind::Queue { elem } => queue_elem_contains_string(elem),
                 ComponentFieldKind::Record { .. }
                 | ComponentFieldKind::Event { .. }
+                | ComponentFieldKind::Covgroup { .. }
                 | ComponentFieldKind::Sub { .. }
                 | ComponentFieldKind::Dut { .. }
                 | ComponentFieldKind::ScoreboardSub { .. } => false,
@@ -1848,13 +1905,16 @@ pub fn verify_program(prog: &TbProgram) -> Result<(), Vec<VerifyError>> {
                     // rejected here into an internal error. The scoreboard
                     // list decoder routes through the shared
                     // `field_scalar_width_ok`, so the two must agree.
-                    let valid_elem =
-                        matches!(elem, IrType::Bool | IrType::UInt(None) | IrType::SInt(None))
+                    fn valid_list_elem(ty: &IrType) -> bool {
+                        matches!(ty, IrType::Bool | IrType::UInt(None) | IrType::SInt(None))
                             || matches!(
-                                elem,
+                                ty,
                                 IrType::UInt(Some(width)) | IrType::SInt(Some(width))
-                                    if (1..=crate::MAX_WIDTH_METHOD_BITS).contains(width)
-                            );
+                                    if *width > 0
+                            )
+                            || matches!(ty, IrType::FixedVec { elem, .. } if valid_list_elem(elem))
+                    }
+                    let valid_elem = valid_list_elem(elem);
                     if !valid_elem {
                         errs.push(VerifyError::BadProgramRef {
                             what: format!(
@@ -1938,6 +1998,14 @@ pub fn verify_program(prog: &TbProgram) -> Result<(), Vec<VerifyError>> {
     // tables directly off these links.
     for (xi, x) in prog.transactors.iter().enumerate() {
         for field in &x.state_fields {
+            if let StateFieldKind::Scalar { ty, default } = &field.kind {
+                check_scalar_default(
+                    ty,
+                    default,
+                    &format!("transactor x{xi} state field `{}`", field.name),
+                    &mut errs,
+                );
+            }
             match &field.kind {
                 StateFieldKind::Scalar { ty, .. } if ir_type_contains_string(ty) => {
                     errs.push(VerifyError::BadProgramRef {
@@ -2311,6 +2379,12 @@ pub fn verify_program(prog: &TbProgram) -> Result<(), Vec<VerifyError>> {
         for field in &tb.state_fields {
             let name = match field {
                 TbStateFieldSchema::Scalar(field) => {
+                    check_scalar_default(
+                        &field.ty,
+                        &field.default,
+                        &format!("tb{ti} scalar field `{}`", field.name),
+                        &mut errs,
+                    );
                     if ir_type_contains_string(&field.ty) {
                         errs.push(VerifyError::BadProgramRef {
                             what: format!(
@@ -3334,6 +3408,11 @@ fn resolve_component_queue_elem(
                 local.0
             ));
         }
+        ComponentBase::LocalPath { .. } => {
+            return Err(format!(
+                "component queue `{queue}` uses a whole-value copy path"
+            ));
+        }
     };
     let schema = prog
         .components
@@ -4236,10 +4315,45 @@ impl Checker<'_> {
                     resolve_testbench_component_path(self.prog, tb, path)
                 }
             }
-            ComponentBase::Local(local) => Err(format!(
-                "component field uses local base %{}; only method calls may use local component values",
-                local.0
-            )),
+            // A component local (run-local instance, by-value copy or
+            // component-typed parameter), optionally through `Sub` fields.
+            ComponentBase::Local(local) | ComponentBase::LocalPath { local, .. } => {
+                let path: &[String] = match base {
+                    ComponentBase::LocalPath { path, .. } => path,
+                    _ => &[],
+                };
+                let Some(IrType::Component(mut cid)) =
+                    self.func.locals.get(local.index()).map(|l| l.ty.clone())
+                else {
+                    return Err(format!(
+                        "component field base %{} is not a component-typed local",
+                        local.0
+                    ));
+                };
+                for segment in path {
+                    let schema = self
+                        .prog
+                        .components
+                        .get(cid.index())
+                        .ok_or_else(|| format!("component c{} does not resolve", cid.0))?;
+                    cid = match schema.field(segment) {
+                        Some(ComponentFieldSchema {
+                            kind: ComponentFieldKind::Sub { component, .. },
+                            ..
+                        }) => *component,
+                        _ => {
+                            return Err(format!(
+                                "local path segment `{segment}` is not a sub-component"
+                            ))
+                        }
+                    };
+                }
+                self.prog
+                    .components
+                    .get(cid.index())
+                    .map(|_| cid)
+                    .ok_or_else(|| format!("component c{} does not resolve", cid.0))
+            }
         }
     }
 
@@ -4456,6 +4570,59 @@ impl Checker<'_> {
             },
             ComponentBase::Path(path) => self.component_value_path_id(path),
             ComponentBase::SelfField => self.component_base_id(base),
+            ComponentBase::LocalPath { local, path } => {
+                let root = self.component_value_base_id(&ComponentBase::Local(*local))?;
+                if path.is_empty() {
+                    return Err("empty component local path".to_string());
+                }
+                let inherited = self
+                    .component_local_initializer(*local)?
+                    .and_then(|(_, mode)| mode);
+                let mut prefix = Vec::with_capacity(path.len());
+                let mut component = root;
+                for field in path {
+                    let resolved = resolve_component_path_mode(
+                        &self.prog.components,
+                        root,
+                        inherited,
+                        &prefix,
+                    )
+                    .map_err(|error| error.to_string())?;
+                    let owner = self
+                        .prog
+                        .components
+                        .get(resolved.component.index())
+                        .ok_or_else(|| {
+                            format!("component c{} does not resolve", resolved.component.0)
+                        })?;
+                    let schema = owner.field(field).ok_or_else(|| {
+                        format!("component `{}` has no field `{field}`", owner.name)
+                    })?;
+                    let ComponentFieldKind::Sub { component: child, .. } = schema.kind else {
+                        return Err(format!(
+                            "component local path `{}` does not end in a sub-component",
+                            path.join(".")
+                        ));
+                    };
+                    if !component_mode_includes_activation(
+                        resolved.effective_mode,
+                        schema.activation,
+                    ) {
+                        return Err(format!(
+                            "component local %{} path `{}` is disabled by its instance mode",
+                            local.0,
+                            path.join(".")
+                        ));
+                    }
+                    self.prog
+                        .components
+                        .get(child.index())
+                        .ok_or_else(|| format!("component c{} does not resolve", child.0))?;
+                    component = child;
+                    prefix.push(field.clone());
+                }
+                Ok(component)
+            }
         }
     }
 
@@ -4556,6 +4723,9 @@ impl Checker<'_> {
                     .map(|_| copied)
                     .ok_or_else(|| format!("component c{} does not resolve", copied.0))
             }
+            ComponentBase::LocalPath { .. } => {
+                Err("component subfield destination uses a whole-value copy path".to_string())
+            }
         }
     }
 
@@ -4598,7 +4768,6 @@ impl Checker<'_> {
                 }
             },
         };
-
         for (position, segment) in subpath.iter().enumerate() {
             let terminal = position + 1 == subpath.len();
             let Some(schema) = self.prog.components.get(component.index()) else {
@@ -4655,9 +4824,15 @@ impl Checker<'_> {
                         .map_err(|err| err.to_string())?;
                 (resolved.component, resolved.effective_mode)
             }
+            ComponentBase::LocalPath { .. } => {
+                return Err("component event uses a whole-value copy path".to_string());
+            }
             _ => (self.component_base_id(base)?, None),
         };
-        for segment in if matches!(base, ComponentBase::Local(_)) {
+        for segment in if matches!(
+            base,
+            ComponentBase::Local(_)
+        ) {
             &[][..]
         } else {
             subpath
@@ -4716,7 +4891,7 @@ impl Checker<'_> {
             }
             // The root binding mode of a component parameter is unknown, but
             // an explicit passive descendant mode is statically decisive.
-            ComponentBase::Local(_)
+            ComponentBase::Local(_) | ComponentBase::LocalPath { .. }
                 if matches!(field.activation, Activation::ActiveOnly)
                     && matches!(local_effective_mode, Some(ComponentInstanceMode::Passive)) =>
             {
@@ -4726,6 +4901,7 @@ impl Checker<'_> {
                 ));
             }
             ComponentBase::Local(_) => {}
+            ComponentBase::LocalPath { .. } => unreachable!("rejected above"),
         }
         Ok(payload)
     }
@@ -4816,6 +4992,7 @@ impl Checker<'_> {
             }
             ComponentFieldKind::Queue { .. }
             | ComponentFieldKind::Event { .. }
+            | ComponentFieldKind::Covgroup { .. }
             | ComponentFieldKind::Sub { .. }
             | ComponentFieldKind::ScoreboardSub { .. }
             | ComponentFieldKind::Dut { .. } => Err(format!(
@@ -5800,6 +5977,76 @@ impl Checker<'_> {
     fn check_block(&mut self, b: &BasicBlock) {
         for s in &b.stmts {
             match s {
+                Stmt::HelperCall { call } => {
+                    let Expr::Call(
+                        CallTarget::Helper {
+                            function,
+                            name,
+                            ret,
+                        },
+                        args,
+                    ) = call
+                    else {
+                        self.errs.push(VerifyError::BadProgramRef {
+                            what: format!(
+                                "fn{} b{} malformed pure helper call",
+                                self.fid.0, self.bid.0
+                            ),
+                        });
+                        continue;
+                    };
+                    let helper = self
+                        .prog
+                        .functions
+                        .get(function.index())
+                        .filter(|candidate| {
+                            candidate.id == *function
+                                && candidate.kind == FunctionKind::Helper
+                                && candidate.name == *name
+                        });
+                    let Some(helper) = helper else {
+                        self.errs.push(VerifyError::BadProgramRef {
+                            what: format!(
+                                "fn{} b{} references missing helper `{name}`",
+                                self.fid.0, self.bid.0
+                            ),
+                        });
+                        continue;
+                    };
+                    if helper.ret.is_some() || !matches!(ret, IrType::Unknown) {
+                        self.errs.push(VerifyError::BadProgramRef {
+                            what: format!(
+                                "fn{} b{} non-void helper in statement call",
+                                self.fid.0, self.bid.0
+                            ),
+                        });
+                    }
+                    if helper.params.len() != args.len() {
+                        self.errs.push(VerifyError::BadProgramRef {
+                            what: format!(
+                                "fn{} b{} helper `{name}` arity mismatch",
+                                self.fid.0, self.bid.0
+                            ),
+                        });
+                    }
+                    for (index, (arg, param)) in args.iter().zip(&helper.params).enumerate() {
+                        if let Some(actual) = self.aggregate_assignment_expr_type(arg) {
+                            if !call_argument_type_compatible(&param.ty, &actual) {
+                                self.errs.push(VerifyError::BadProgramRef {
+                                    what: format!(
+                                        "fn{} b{} helper `{name}` argument {} has type {:?}, expected {:?}",
+                                        self.fid.0,
+                                        self.bid.0,
+                                        index + 1,
+                                        actual,
+                                        param.ty
+                                    ),
+                                });
+                            }
+                        }
+                        self.check_expr_inner(arg, false, "pure helper argument", false);
+                    }
+                }
                 Stmt::Assign(l, e) => {
                     self.check_local(*l);
                     // Transactor-call seam rule: the one sanctioned
@@ -5849,10 +6096,37 @@ impl Checker<'_> {
                     // Invariant 15.
                     if self.func.locals.get(l.index()).is_some() {
                         let expected = &self.func.local(*l).ty;
-                        if let Some(actual) = expr_type(self.prog, self.func, e) {
+                        // An untyped literal value (a wide literal or
+                        // untyped constant included) was judged against a
+                        // scalar local by strict fit at lowering.
+                        let literal_into_scalar = untyped_literal_fits(expected, e);
+                        let resolved = self.func.sv_assignments.as_ref().and_then(|rows| rows.iter().find(|row| {
+                            row.block == self.bid && self.func.blocks[row.block.index()].stmts.get(row.statement)
+                                .is_some_and(|stmt| std::ptr::eq(stmt, s))
+                        })).map(|row| {
+                            let ty = row.expression.ty;
+                            if ty.signed {
+                                IrType::SInt(Some(ty.width))
+                            } else if *expected == IrType::Bool && ty.width == 1 {
+                                // The integral resolver represents a Bool sink as BV1.
+                                IrType::Bool
+                            } else {
+                                IrType::UInt(Some(ty.width))
+                            }
+                        });
+                        if let Some(actual) = resolved.or_else(|| expr_type(self.prog, self.func, e)) {
+                            // SV-lowered scalar stores still await source-aware
+                            // conversion checking; structural and noninteger
+                            // verification remain active. Emission is gated on
+                            // successful mandatory SV preparation.
+                            let deferred_scalar = self.prog.requires_sv_preparation
+                                && matches!(expected, IrType::Bool | IrType::UInt(_) | IrType::SInt(_))
+                                && matches!(actual, IrType::Bool | IrType::UInt(_) | IrType::SInt(_));
                             if !string_value_compatible(expected, &actual)
                                 || (*expected != IrType::Unknown
                                     && actual != IrType::Unknown
+                                    && !literal_into_scalar
+                                    && !deferred_scalar
                                     && !assign_compatible(expected, &actual))
                             {
                                 self.errs.push(VerifyError::TypeMismatch {
@@ -6041,16 +6315,6 @@ impl Checker<'_> {
                             self.errs.push(VerifyError::BadProgramRef {
                                 what: format!(
                                     "fn{} b{} ComponentInit has invalid instance modes: {detail}",
-                                    self.fid.0, self.bid.0
-                                ),
-                            });
-                        }
-                        if let Some(detail) =
-                            component_local_runtime_requirement(&self.prog.components, *component)
-                        {
-                            self.errs.push(VerifyError::BadProgramRef {
-                                what: format!(
-                                    "fn{} b{} ComponentInit requires unsupported {detail}",
                                     self.fid.0, self.bid.0
                                 ),
                             });
@@ -6874,8 +7138,11 @@ impl Checker<'_> {
                                 self.scoreboard_scalar_type(*sb, scalar),
                                 self.aggregate_assignment_expr_type(value),
                             ) {
-                                if self.contains_invalid_record_composition(value)
-                                    || !aggregate_assignment_compatible(&expected, &actual)
+                                // An untyped literal was judged against the
+                                // field by strict fit at lowering.
+                                if !untyped_literal_fits(&expected, value)
+                                    && (self.contains_invalid_record_composition(value)
+                                        || !aggregate_assignment_compatible(&expected, &actual))
                                 {
                                     self.errs.push(VerifyError::BadProgramRef {
                                         what: format!(
@@ -6926,7 +7193,15 @@ impl Checker<'_> {
                         dst_ty,
                         Some(IrType::UInt(Some(w)) | IrType::SInt(Some(w))) if w > 64
                     );
-                    if non_vec_dest && wide_dest {
+                    // An untyped literal (`-1`, `5`) carries no width of
+                    // its own; lowering range-checks it against the field,
+                    // exactly as invariant 15 treats a literal into a
+                    // local. Classifying `-1` as `uint<1>` here raised an
+                    // internal error for `r = -1` on a `sint<200>` field.
+                    let untyped_literal = dst_ty
+                        .as_ref()
+                        .is_some_and(|ty| untyped_literal_fits(ty, value));
+                    if non_vec_dest && wide_dest && !untyped_literal {
                         if let (Some(expected), Some(actual)) =
                             (dst_ty, self.aggregate_assignment_expr_type(value))
                         {
@@ -7125,7 +7400,8 @@ impl Checker<'_> {
                     args,
                     dest,
                 } => {
-                    match self.component_value_base_id(base) {
+                    let resolved = self.component_value_base_id(base);
+                    match resolved {
                         Ok(actual) if actual == *component => {
                             let schema = &self.prog.components[component.index()];
                             match schema.method(method) {
@@ -7141,6 +7417,32 @@ impl Checker<'_> {
                                                 function.0
                                             ),
                                         });
+                                    }
+                                    // Check the effective mode at the end of a
+                                    // local subcomponent path, including ref edges.
+                                    if let ComponentBase::LocalPath { local, path } = base {
+                                        let mode = self.component_local_initializer(*local)
+                                            .and_then(|init| {
+                                                let root = match self.func.locals.get(local.index()).map(|l| &l.ty) {
+                                                    Some(IrType::Component(root)) => *root,
+                                                    _ => return Err("local is not component-typed".to_string()),
+                                                };
+                                                resolve_component_path_mode(
+                                                    &self.prog.components, root,
+                                                    init.and_then(|(_, mode)| mode), path,
+                                                ).map(|r| r.effective_mode).map_err(|e| e.to_string())
+                                            });
+                                        match mode {
+                                            Ok(mode) if !component_mode_includes_activation(mode, method_schema.activation) => {
+                                                self.errs.push(VerifyError::BadProgramRef {
+                                                    what: format!("fn{} b{} ComponentCall active-only method {method} is disabled by local %{} mode {:?}", self.fid.0, self.bid.0, local.0, mode),
+                                                });
+                                            }
+                                            Err(detail) => self.errs.push(VerifyError::BadProgramRef {
+                                                what: format!("fn{} b{} ComponentCall: {detail}", self.fid.0, self.bid.0),
+                                            }),
+                                            _ => {}
+                                        }
                                     }
                                     if let ComponentBase::Local(local) = base {
                                         match self.component_local_initializer(*local) {
@@ -7698,7 +8000,23 @@ impl Checker<'_> {
                         }),
                     }
                 }
-                Stmt::ComponentSubAssign { dst, field, src } => {
+                Stmt::ComponentSubAssign { dst, field, src, is_ref } => {
+                    if *is_ref {
+                        let valid = self.component_value_base_id(dst).ok()
+                            .and_then(|id| self.prog.components.get(id.index()))
+                            .and_then(|c| c.field(field)).filter(|f| f.is_ref)
+                            .is_some_and(|f| match f.kind {
+                                ComponentFieldKind::Sub { component, .. } => self.component_value_base_id(src).ok() == Some(component),
+                                ComponentFieldKind::ScoreboardSub { scoreboard } => match src {
+                                    ComponentBase::Path(path) if path.len() == 1 => self.owner_testbench().is_some_and(|tb| tb.scoreboard_fields.iter().any(|(n, id)| n == &path[0] && *id == scoreboard)),
+                                    ComponentBase::Path(path) => path.last().is_some_and(|leaf| self.check_nested_scoreboard_path(scoreboard, leaf, path).is_ok()),
+                                    _ => false,
+                                },
+                                _ => false,
+                            });
+                        if !valid { self.errs.push(VerifyError::BadProgramRef { what: format!("fn{} b{} invalid component ref binding `{field}`", self.fid.0, self.bid.0) }); }
+                        continue;
+                    }
                     let destination = self.component_subfield_id(dst, field);
                     let source = self.component_value_base_id(src);
                     match (destination, source) {
@@ -7795,6 +8113,7 @@ impl Checker<'_> {
                         );
                     }
                 }
+                Stmt::ErrorIncrement => {}
             }
         }
         match &b.terminator {
@@ -9363,8 +9682,12 @@ impl Checker<'_> {
             // typed value local. Replay path and activation resolution before
             // codegen trusts the base.
             Expr::ComponentValue { base } => {
-                if let crate::ir::ComponentBase::Local(local) = base {
-                    self.check_local(*local);
+                match base {
+                    crate::ir::ComponentBase::Local(local)
+                    | crate::ir::ComponentBase::LocalPath { local, .. } => {
+                        self.check_local(*local)
+                    }
+                    _ => {}
                 }
                 if let Err(detail) = self.component_value_base_id(base) {
                     self.report_bad_component_field(format!(
@@ -10476,7 +10799,7 @@ pub(crate) fn assignment_expr_type_with(
                 _ => None,
             }
         }
-        Expr::Binary(BinOp::Shl | BinOp::Shr, lhs, _) => {
+        Expr::Binary(BinOp::Shl | BinOp::Shr | BinOp::Ashr, lhs, _) => {
             assignment_expr_type_with(prog, func, lhs, local_type, port_type, leaf_type)
         }
         Expr::Binary(
@@ -10628,6 +10951,57 @@ fn queue_elem_fits_dest(elem: &QueueElem, dest: &IrType) -> bool {
     matches!(dest, IrType::Unknown) || assign_compatible(dest, &elem.ir_type())
 }
 
+/// An untyped integer literal, possibly negated or complemented (`-1`).
+/// An untyped literal value (a literal, an untyped constant, a wide
+/// literal, or `-`/`~`/arithmetic over them). Lowering judges each one
+/// against its destination by strict fit, so it carries no width of its
+/// own to verify against a typed slot.
+fn is_untyped_literal_value(e: &Expr) -> bool {
+    match e {
+        Expr::Literal {
+            ty: IrType::Unknown | IrType::UInt(None) | IrType::SInt(None),
+            ..
+        }
+        | Expr::WideLiteral(_) => true,
+        Expr::Unary(
+            crate::ir::UnOp::Neg | crate::ir::UnOp::BitNot | crate::ir::UnOp::BitNotHost,
+            inner,
+        ) => is_untyped_literal_value(inner),
+        Expr::Binary(
+            crate::ir::BinOp::Add
+            | crate::ir::BinOp::Sub
+            | crate::ir::BinOp::Mul
+            | crate::ir::BinOp::Div
+            | crate::ir::BinOp::Mod
+            | crate::ir::BinOp::BitAnd
+            | crate::ir::BinOp::BitOr
+            | crate::ir::BinOp::BitXor
+            | crate::ir::BinOp::Shl
+            | crate::ir::BinOp::Shr,
+            a,
+            b,
+        ) => is_untyped_literal_value(a) && is_untyped_literal_value(b),
+        _ => false,
+    }
+}
+
+/// An untyped literal value whose exact value fits the scalar `expected`
+/// (strict fit, which lowering applied). A literal that does not fit — or a
+/// rewritten IR literal no source could produce — falls through to the
+/// ordinary width checks, so the verifier still backstops storage.
+fn untyped_literal_fits(expected: &IrType, e: &Expr) -> bool {
+    if !is_untyped_literal_value(e) {
+        return false;
+    }
+    let exact = crate::ir::lower::untyped_literal_exact(e);
+    match expected {
+        IrType::UInt(Some(w)) => exact.is_some_and(|v| v.fits(*w, false)),
+        IrType::SInt(Some(w)) => exact.is_some_and(|v| v.fits(*w, true)),
+        IrType::UInt(None) | IrType::SInt(None) => true,
+        _ => false,
+    }
+}
+
 pub(crate) fn assign_compatible(expected: &IrType, actual: &IrType) -> bool {
     let expected_string = matches!(expected, IrType::String);
     let actual_string = matches!(actual, IrType::String);
@@ -10725,6 +11099,30 @@ fn fixed_vec_abi_compatible(expected: &IrType, actual: &IrType) -> bool {
         return false;
     };
     expected_len == actual_len && expected_class == actual_class
+}
+
+/// A `ScalarDefault::Wide` fills its field's carrier exactly (4 words for
+/// `_harc_u128`, `ceil(W / 32)` for `HarcWide`), and its value fits the
+/// declared width: an unsigned value in `W` bits, a signed one as a
+/// `W`-bit two's-complement value sign-extended across the carrier.
+fn wide_default_valid(ty: &IrType, words: &[u32]) -> bool {
+    let (width, signed) = match ty {
+        IrType::UInt(Some(w)) if *w > 64 => (*w, false),
+        IrType::SInt(Some(w)) if *w > 64 => (*w, true),
+        _ => return false,
+    };
+    let carrier = if width <= 128 { 4 } else { width.div_ceil(32) as usize };
+    if words.len() != carrier {
+        return false;
+    }
+    let bit = |i: u32| words[(i / 32) as usize] >> (i % 32) & 1;
+    let total = carrier as u32 * 32;
+    if signed {
+        let sign = bit(width - 1);
+        (width..total).all(|i| bit(i) == sign)
+    } else {
+        (width..total).all(|i| bit(i) == 0)
+    }
 }
 
 fn wide_literal_bits(words: &[u32]) -> u32 {
@@ -10912,6 +11310,7 @@ fn check_def_before_use(
         };
         for s in &b.stmts {
             match s {
+                Stmt::HelperCall { call } => check_e(call, &defined, errs),
                 Stmt::Assign(l, e) => {
                     check_e(e, &defined, errs);
                     bit_set(&mut defined, l.index());
@@ -11165,7 +11564,9 @@ fn check_def_before_use(
                 Stmt::ComponentCall {
                     base, args, dest, ..
                 } => {
-                    if let ComponentBase::Local(local) = base {
+                    if let ComponentBase::Local(local)
+                    | ComponentBase::LocalPath { local, .. } = base
+                    {
                         if local.index() < nlocals && !bit_get(&defined, local.index()) {
                             errs.push(VerifyError::LocalUseBeforeDef {
                                 func: fid,
@@ -11208,7 +11609,9 @@ fn check_def_before_use(
                 }
                 Stmt::ComponentSubAssign { dst, src, .. } | Stmt::ComponentAssign { dst, src } => {
                     for base in [dst, src] {
-                        if let ComponentBase::Local(local) = base {
+                        if let ComponentBase::Local(local)
+                        | ComponentBase::LocalPath { local, .. } = base
+                        {
                             if local.index() < nlocals && !bit_get(&defined, local.index()) {
                                 errs.push(VerifyError::LocalUseBeforeDef {
                                     func: fid,
@@ -11238,6 +11641,7 @@ fn check_def_before_use(
                         }
                     }
                 }
+                Stmt::ErrorIncrement => {}
             }
         }
         match &b.terminator {
@@ -11287,6 +11691,9 @@ fn for_each_local(e: &Expr, f: &mut impl FnMut(LocalId)) {
         | Expr::SeqIndex { seq: local, .. } => f(*local),
         Expr::ComponentValue {
             base: ComponentBase::Local(local),
+        }
+        | Expr::ComponentValue {
+            base: ComponentBase::LocalPath { local, .. },
         }
         | Expr::ComponentIdle {
             base: ComponentBase::Local(local),

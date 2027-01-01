@@ -1,0 +1,52 @@
+// #941: predicates use SV expression sizing, followed by full-width truth conversion.
+testbench SvIntegerControlTb
+    dut : Top
+end testbench SvIntegerControlTb
+
+impl SvIntegerControlTest for SvIntegerControlTb
+    run
+        let one : uint<8> = 1
+        let mask : uint<8> = 15
+        let high : uint<8> = 128
+        let expected_shift : uint<64> = 64'h10000000000
+        let expected_not : uint<64> = 64'hfffffffffffffff0
+        assert (one << 40) == expected_shift else fail("shift context")
+        assert ~mask == expected_not else fail("complement context")
+        assert (one << 40) == 64'h10000000000 else fail("direct literal context")
+        assert high else fail("high bit is true")
+        assume high else fail("high assumption")
+        assume 0 else fail("ASSUME_ONLY")
+        let selected : uint<8> = 0
+        if high
+            selected = 1
+        else
+            selected = 99
+        end if
+        if 0
+            selected = 99
+        elsif (one << 40) == expected_shift
+            selected = selected + 1
+        else
+            selected = 99
+        end if
+        let count : uint<8> = 0
+        let sum : uint<8> = 0
+        while count < 4
+            count = count + 1
+            if count == 2
+                continue
+            end if
+            sum = sum + count
+            if count == 3
+                break
+            end if
+        end while
+        assert selected == 2 else fail("CHECK_SELECTED=${selected}")
+        assert count == 3 && sum == 4 else fail("count=${count} sum=${sum}")
+        let signed_value : sint<8> = -128
+        assert signed_value < 1 else fail("signed comparison")
+        assert high ? one : 0 else fail("ternary truth")
+        log(info, "control selected=${selected} count=${count} sum=${sum}")
+        wait 1 cycle
+    end run
+end impl SvIntegerControlTest

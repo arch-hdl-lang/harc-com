@@ -10,7 +10,8 @@
 //! `Expr::ScoreboardQuery` (size/empty/value-read).
 //!
 //! Out-of-scope shapes are explicit rejections, never silent drops.
-//! `Unsupported` (v1 runs the program):
+//! `NotImplemented { v1: WorksButRetired }` (v1 used to run the program,
+//! but is no longer offered as a fallback):
 //!   - scoreboard `hookable`/`function` methods (need per-instance state
 //!     materialization — rejected at the call site, but the declaration
 //!     itself is also rejected here so an unreferenced method-bearing
@@ -24,9 +25,9 @@
 //!   - `connect` / `on` event wiring, which v1 drops in a transactor
 //!     container. See the measurement at each arm.
 
-use super::{not_implemented, unsupported, LowerError, V1Status};
-use crate::ast::{BuiltinTy, ComponentDecl, ComponentItem, ExprKind, TypeArg, TypeExpr};
-use crate::codegen::cpp_tb::RecordLeafFate;
+use super::{not_implemented, LowerError, V1Status};
+use crate::ast::{BuiltinTy, ComponentDecl, ComponentItem, TypeArg, TypeExpr};
+use crate::codegen::source_transform::RecordLeafFate;
 use crate::ir::{IrType, RecordId, ScoreboardFieldKind, ScoreboardFieldSchema, ScoreboardSchema};
 use std::collections::HashMap;
 
@@ -106,6 +107,10 @@ pub(crate) fn lower_scoreboard(
         match item {
             ComponentItem::Field(f) => {
                 let fname = &f.name.name;
+                if f.is_ref {
+                    diagnostics.record(source_id, f.span);
+                    return Err(LowerError::Invalid(format!("ref field `{sb}.{fname}` is not supported in a data-only scoreboard")));
+                }
                 if let Some(span) = super::helpers::nested_string_type_span(Some(&f.ty)) {
                     diagnostics.record(source_id, span);
                 }
@@ -150,6 +155,7 @@ pub(crate) fn lower_scoreboard(
                     record_ids,
                     declared_records,
                     enum_names,
+                    consts,
                 )?;
                 let kind = match kind {
                     ScoreboardFieldKind::Scalar { ty, .. } => {
@@ -310,11 +316,24 @@ pub(crate) fn lower_scoreboard(
                 ));
             }
             ComponentItem::Lifecycle(..) => {}
-            _ => {
-                return Err(unsupported(
-                    &format!("an unsupported item in scoreboard `{sb}`"),
-                    "only scalar, record, list, and queue fields are lowered",
+            ComponentItem::TargetTlmThread(_) => {
+                return Err(super::not_implemented(
+                    &format!("a target thread in scoreboard `{sb}`"),
+                    "target-serving threads belong on a bus-bound transactor; v1 emits no serving actor for a scoreboard thread",
+                    super::V1Status::SilentlyMisLowers,
                 ));
+            }
+            ComponentItem::Apply(_) => {
+                return Err(super::not_implemented(
+                    &format!("an `apply` item in scoreboard `{sb}`"),
+                    "v1 drops scoreboard-scope aspect activation without resolving its name",
+                    super::V1Status::SilentlyMisLowers,
+                ));
+            }
+            ComponentItem::Watchdog(_) => {
+                return Err(LowerError::Invalid(format!(
+                    "internal: watchdog-bearing scoreboard `{sb}` reached the data-only lowering path"
+                )));
             }
         }
     }
@@ -338,11 +357,13 @@ fn scoreboard_field_kind(
     record_ids: &HashMap<String, RecordId>,
     declared_records: &std::collections::HashSet<String>,
     enum_names: &std::collections::HashSet<String>,
+    consts: &HashMap<String, super::ConstVal>,
 ) -> Result<ScoreboardFieldKind, LowerError> {
     if super::helpers::is_nested_string_type(Some(t)) {
-        return Err(unsupported(
+        return Err(super::not_implemented(
             &format!("scoreboard field `{sb}.{fname}` whose type contains `String`"),
-            "String containers and aggregates are not supported in persistent fields",
+            "String containers and aggregates are not supported in persistent fields; v1 erases nested String leaves to `uint64_t` storage",
+            super::V1Status::SilentlyMisLowers,
         ));
     }
     if let TypeExpr::Named { name, generics, .. } = t {
@@ -374,10 +395,9 @@ fn scoreboard_field_kind(
                         V1Status::SilentlyMisLowers,
                     )
                 } else {
-                    scoreboard_subset_gap(
-                        &what,
-                        "only scalar list elements and one-dimensional `Vec<scalar, N>` elements are lowered",
-                    )
+                    LowerError::Invalid(format!(
+                        "internal: {what} is preserved by the legacy backend but was not decoded by TB-IR"
+                    ))
                 }
             };
             let unsupported_elem = || {
@@ -388,39 +408,26 @@ fn scoreboard_field_kind(
             let (elem, vec_len) = match elem_ty {
                 TypeExpr::Builtin {
                     name: BuiltinTy::Vec,
-                    args,
                     ..
                 } => {
-                    let elem = match args.first() {
-                        Some(TypeArg::Type(ty)) => scoreboard_list_scalar_ir_type(ty),
-                        _ => None,
-                    }
-                    .ok_or_else(&unsupported_elem)?;
-                    let len = match args.get(1) {
-                        Some(TypeArg::Expr(e)) => match &*e.kind {
-                            ExprKind::Int(s) => s.replace('_', "").parse::<usize>().ok(),
-                            _ => None,
-                        },
-                        _ => None,
-                    }
-                    .ok_or_else(|| {
-                        let what = format!(
-                            "scoreboard list field `{sb}.{fname}` with an invalid fixed-vector length"
-                        );
-                        if scoreboard_list_value_type_is_preserved(elem_ty) {
-                            scoreboard_subset_gap(
-                                &what,
-                                "use a decimal compile-time literal for the fixed-vector length",
-                            )
-                        } else {
-                            not_implemented(
-                                &what,
-                                "v1 changes or flattens this list element's C++ storage, so values do not preserve the declared element type",
-                                V1Status::SilentlyMisLowers,
-                            )
+                    let value_ty = match super::records::persistent_fixed_vec_ir_type(
+                        elem_ty,
+                        &HashMap::new(),
+                        consts,
+                    ) {
+                        Ok(Some(ty)) => ty,
+                        Ok(None) => return Err(unsupported_elem()),
+                        Err(_) => {
+                            let what = format!(
+                                "scoreboard list field `{sb}.{fname}` with an invalid fixed-vector length"
+                            );
+                            return Err(classify_list_gap(what));
                         }
-                    })?;
-                    (elem, Some(len))
+                    };
+                    let IrType::FixedVec { elem, len } = value_ty else {
+                        unreachable!("the fixed-vector decoder returned a non-vector")
+                    };
+                    (*elem, Some(len))
                 }
                 other => {
                     let elem =
@@ -451,7 +458,7 @@ fn scoreboard_field_kind(
             });
         }
     }
-    let ty = super::components::scalar_field_ir_type(t).ok_or_else(|| {
+    let ty = super::components::decoded_scalar_ir_type(t).ok_or_else(|| {
         // Same question as the record-field arm, asked with the same
         // predicate rather than a second copy of it: what does v1 do
         // with this leaf? Measured here too, because a scoreboard's
@@ -478,7 +485,7 @@ fn scoreboard_field_kind(
                               scalar element type or a `queue<transaction|struct>` are \
                               lowered";
         let what = format!("scoreboard field `{sb}.{fname}` of an unsupported type");
-        let fate = crate::codegen::cpp_tb::record_leaf_fate(t, &|n| declared_records.contains(n));
+        let fate = crate::codegen::source_transform::record_leaf_fate(t, &|n| declared_records.contains(n));
         if fate == RecordLeafFate::Flattens {
             return not_implemented(
                 &what,
@@ -489,7 +496,12 @@ fn scoreboard_field_kind(
                 V1Status::SilentlyMisLowers,
             );
         }
-        scoreboard_subset_gap(&what, SUBSET)
+        // Every shape that v1 models faithfully is decoded above. Reaching
+        // this arm with a non-flattening leaf is an internal decoder drift,
+        // not a user-visible backend gap.
+        LowerError::Invalid(format!(
+            "internal: {what} is modeled by the legacy backend but has no TB-IR field decoder ({SUBSET})"
+        ))
     })?;
     Ok(ScoreboardFieldKind::Scalar {
         ty,
@@ -515,14 +527,17 @@ fn scoreboard_list_scalar_ir_type(t: &TypeExpr) -> Option<IrType> {
             | BuiltinTy::BoolLower
             | BuiltinTy::Bit
     )
-    // `components::scalar_field_ir_type`, not a local copy: unsigned
-    // to `MAX_WIDTH_METHOD_BITS`, signed capped at 64. That cap is
-    // `main`'s and is right; it lives in one decoder now, and the copy
-    // written here to hold it has been folded back in twice.
-    .then(|| super::components::scalar_field_ir_type(t))
+    // Persistent scoreboard storage uses the same width-aware C++ carrier as
+    // records (`_harc_u128`, then `HarcWide<N>`), so it need not inherit the
+    // expression-method width ceiling.
+    .then(|| super::components::decoded_scalar_ir_type(t))
     .flatten()
 }
 
+/// Exact scalar or recursively fixed-vector value carried by a scoreboard
+/// list element. The outermost fixed-vector length remains in
+/// `ScoreboardFieldKind::List::vec_len` for compatibility; deeper dimensions
+/// use the ordinary recursive `IrType::FixedVec` representation.
 /// Whether v1's declaration-only scoreboard member preserves this value type.
 /// This differs from `record_leaf_fate`, which also accounts for the
 /// transaction randomize body that scoreboards never emit. Nested fixed
@@ -532,15 +547,8 @@ fn scoreboard_list_value_type_is_preserved(t: &TypeExpr) -> bool {
     if scoreboard_list_scalar_ir_type(t).is_some() {
         return true;
     }
-    crate::codegen::cpp_tb::fixed_vec_type_args(t)
+    crate::codegen::source_transform::fixed_vec_type_args(t)
         .is_some_and(|(elem, _)| scoreboard_list_value_type_is_preserved(elem))
-}
-
-/// Keep all scoreboard field-shape migration gaps on the existing shared
-/// Unsupported constructor. Source-shape branches call this classifier rather
-/// than multiplying raw inventory sites.
-fn scoreboard_subset_gap(what: &str, detail: impl Into<String>) -> LowerError {
-    unsupported(what, detail)
 }
 
 /// A scoreboard field's `default` — same rule as the component form
@@ -552,74 +560,19 @@ fn scalar_default(
     sb: &str,
     fname: &str,
     ty: &crate::ast::TypeExpr,
-    ir_ty: &IrType,
+    _ir_ty: &IrType,
     consts: &HashMap<String, super::ConstVal>,
 ) -> Result<crate::ir::ScoreboardScalarDefault, LowerError> {
     let Some(d) = default else {
         return Ok(crate::ir::ScoreboardScalarDefault::Narrow(0));
     };
-    if matches!(ir_ty, IrType::UInt(_)) {
-        if let crate::ast::ExprKind::Int(lit) = &*d.kind {
-            if let Some(words) = scoreboard_wide_hex_words(lit) {
-                let value_bits = super::exprs::wide_literal_bits(&words);
-                let fits = matches!(ir_ty, IrType::UInt(Some(width)) if value_bits <= *width);
-                if !fits {
-                    return Err(LowerError::Invalid(format!(
-                        "the default on scoreboard field `{sb}.{fname}`: unsigned literal needs \
-                     {value_bits} bits but the field is declared {ir_ty:?}"
-                    )));
-                }
-                if value_bits <= 64 {
-                    let lo = words.first().copied().unwrap_or(0) as u64;
-                    let hi = words.get(1).copied().unwrap_or(0) as u64;
-                    return Ok(crate::ir::ScoreboardScalarDefault::Narrow(lo | (hi << 32)));
-                }
-                return Ok(crate::ir::ScoreboardScalarDefault::Wide(words));
-            }
-        }
-    }
-    super::components::fold_field_default(
+    // The shared full-width folder: a field wider than 64 bits takes any
+    // integer literal at its declared width and signedness (this used to be a
+    // scoreboard-only hex path, unsigned only).
+    super::components::fold_field_default_full(
         d,
         Some(ty),
         consts,
         &format!("scoreboard field `{sb}.{fname}`"),
     )
-    .map(crate::ir::ScoreboardScalarDefault::Narrow)
-}
-
-/// Scoreboard defaults are persistent values, so unlike the general sized-
-/// literal expression gap they retain fitting wide hexadecimal initializers.
-/// Accept both `0x...` and `N'h...` and trim leading zero words. Unsized hex
-/// already handled by the shared `u64` folder stays on that path unless its
-/// spelling is wider than 16 digits; sized hex is retained even when its value
-/// fits in `u64`, because the shared folder intentionally does not parse it.
-fn scoreboard_wide_hex_words(lit: &str) -> Option<Vec<u32>> {
-    let normalized = lit.replace('_', "");
-    let sized = normalized.find('\'');
-    let hex = if let Some(tick) = sized {
-        let tail = &normalized[tick + 1..];
-        let (kind, digits) = tail.split_at(tail.chars().next()?.len_utf8());
-        matches!(kind, "h" | "H").then_some(digits)?
-    } else {
-        normalized
-            .strip_prefix("0x")
-            .or_else(|| normalized.strip_prefix("0X"))?
-    };
-    if hex.chars().any(|c| !c.is_ascii_hexdigit()) {
-        return None;
-    }
-    if sized.is_none() && hex.len() <= 16 {
-        return None;
-    }
-    let mut words = Vec::with_capacity(hex.len().div_ceil(8));
-    let mut remaining = hex.len();
-    while remaining > 0 {
-        let start = remaining.saturating_sub(8);
-        words.push(u32::from_str_radix(&hex[start..remaining], 16).ok()?);
-        remaining = start;
-    }
-    while words.len() > 1 && words.last() == Some(&0) {
-        words.pop();
-    }
-    Some(words)
 }

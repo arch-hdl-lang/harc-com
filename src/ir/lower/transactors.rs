@@ -38,11 +38,11 @@
 //! body and never schedules it, so that one is a `NotImplemented`.
 
 use super::{
-    helpers, not_implemented, unsupported, FuncBuilder, LowerCtx, LowerError, SideTables, V1Status,
+    helpers, not_implemented, FuncBuilder, LowerCtx, LowerError, SideTables, V1Status,
 };
 use crate::ast::{
     BusDecl, ComponentField, ComponentItem, HookableMethod, Param, TargetTlmThread, TransactorDecl,
-    TypeArg, TypeExpr,
+    TypeExpr,
 };
 use crate::ir::{
     self, Activation, FunctionId, FunctionKind, IrType, StateFieldKind, StateFieldSchema,
@@ -423,10 +423,9 @@ pub(crate) fn lower_transactor(
     }
 
     let Some((dut_field, dut_type)) = dut else {
-        return Err(unsupported(
-            &format!("transactor `{tname}` without a module-typed (DUT handle) field"),
-            "unbound transactors drive the DUT directly and need exactly one",
-        ));
+        return Err(LowerError::Invalid(format!(
+            "internal error: handle-less transactor `{tname}` escaped component routing"
+        )));
     };
 
     let mut schema = TransactorSchema {
@@ -445,6 +444,7 @@ pub(crate) fn lower_transactor(
     let method_ctx = LowerCtx {
         source_id: record_ctx.source_id,
         diagnostics: record_ctx.diagnostics.clone(),
+        sv_semantics: record_ctx.sv_semantics,
         dut_field: dut_field.clone(),
         tb_field: None,
         cov_fields: HashMap::new(),
@@ -609,6 +609,7 @@ pub(crate) fn lower_transactor(
             ret_ty,
             has_ret: f.ret.is_some(),
             hookable: h.is_hookable,
+            readonly: h.is_readonly,
             active_only,
             cov_hook_subs: Vec::new(),
         });
@@ -733,15 +734,10 @@ fn lower_bound_target_transactor(
             }
             ComponentItem::TargetTlmThread(th) => threads_ast.push((th, activation)),
             ComponentItem::Hookable(h) => {
-                return Err(unsupported(
-                    &format!(
-                        "bound-to transactor `{tname}` `hookable {}` (initiator-side method)",
-                        h.name.name
-                    ),
-                    "the bus-bound BFM (initiator) form — driving handshake channels from \
-                     hookable bodies — is a follow-up slice; only target-side `thread \
-                     bus.<m>(...)` responders are lowered",
-                ));
+                return Err(LowerError::Invalid(format!(
+                    "internal: bound-to transactor `{tname}` hookable `{}` reached the target-responder lowering path",
+                    h.name.name
+                )));
             }
             ComponentItem::OnHandler(h) if !h.periodic => {
                 // The component IR view lowers and schedules non-periodic
@@ -881,15 +877,6 @@ fn lower_bound_target_transactor(
             }
         }
     }
-    if threads_ast.is_empty() {
-        return Err(unsupported(
-            &format!(
-                "bound-to transactor `{tname}` without any `thread bus.<method>(...)` responder"
-            ),
-            "a target-side TLM transactor must serve at least one bus method",
-        ));
-    }
-
     let mut schema = TransactorSchema {
         name: tname.clone(),
         emission_name: None,
@@ -924,12 +911,13 @@ fn lower_bound_target_transactor(
     let body_ctx = LowerCtx {
         source_id: record_ctx.source_id,
         diagnostics: record_ctx.diagnostics.clone(),
+        sv_semantics: record_ctx.sv_semantics,
         dut_field: String::new(),
         tb_field: None,
         cov_fields: HashMap::new(),
         covgroups: Vec::new(),
         clock_names: Vec::new(),
-        allow_scheduler_time_waits: false,
+        allow_scheduler_time_waits: true,
         record_ids: record_ctx.record_ids.clone(),
         records: record_ctx.records.clone(),
         bus_bindings: downstream_binds.clone(),
@@ -1024,16 +1012,31 @@ fn lower_bound_target_transactor(
                          method has no `tags N` count"
                     )));
                 };
-                let Some(n) = super::exprs::parse_int_literal_expr(tags_expr) else {
-                    return Err(unsupported(
-                        &format!(
+                let folded = super::fold_const(tags_expr, &record_ctx.consts, "").map_err(
+                    |error| {
+                        let detail = match error {
+                            super::ConstFoldErr::Unsupported(detail)
+                            | super::ConstFoldErr::Invalid(detail) => detail,
+                        };
+                        LowerError::Invalid(format!(
                             "transactor `{tname}` target thread `bus.{mname}`: \
-                             `out_of_order tags <N>` requires a literal tag count for \
-                             responder-lane lowering"
-                        ),
-                        "use an integer literal (`out_of_order tags 2`)",
-                    ));
-                };
+                             `out_of_order tags <N>` must be a compile-time integer: {detail}"
+                        ))
+                    },
+                )?;
+                if folded.is_boolean_kind() {
+                    return Err(LowerError::Invalid(format!(
+                        "transactor `{tname}` target thread `bus.{mname}`: \
+                         `out_of_order tags <N>` must be a compile-time integer, not a boolean expression"
+                    )));
+                }
+                if folded.is_negative() {
+                    return Err(LowerError::Invalid(format!(
+                        "transactor `{tname}` target thread `bus.{mname}`: supports \
+                         1..64 out_of_order target tags, got a negative value"
+                    )));
+                }
+                let n = folded.bits;
                 if n == 0 || n > 64 {
                     return Err(LowerError::Invalid(format!(
                         "transactor `{tname}` target thread `bus.{mname}`: supports \
@@ -1043,11 +1046,12 @@ fn lower_bound_target_transactor(
                 Some(n)
             }
             other => {
-                return Err(unsupported(
+                return Err(not_implemented(
                     &format!(
                         "transactor `{tname}` target thread `bus.{mname}` serving a `{other}` method"
                     ),
                     "target-side TLM responders support `blocking` and `out_of_order tags N`",
+                    V1Status::Rejects,
                 ));
             }
         };
@@ -1227,6 +1231,7 @@ fn lower_bound_initiator_transactor(
     side_tables: &RefCell<SideTables>,
 ) -> Result<(TransactorSchema, Vec<TbFunction>), LowerError> {
     let tname = &t.name.name;
+    let component_hosted = super::components::bound_transactor_is_component(t);
     let bus_name = match t.bound_to.as_ref() {
         Some(bt) => super::bound_bus_name(bt, &format!("transactor `{tname}`"))?,
         // Both bound paths are reached only from `lower_transactor`'s
@@ -1269,6 +1274,9 @@ fn lower_bound_initiator_transactor(
         match ci {
             ComponentItem::Hookable(h) => methods_ast.push((h, false)),
             ComponentItem::Field(f) => {
+                if component_hosted && super::components::is_event_field(f) {
+                    continue;
+                }
                 // An event/directional field (`req : in event<T>`) on a
                 // bound-to transactor is the event-driven driver form —
                 // it routes to the component path, which does not yet
@@ -1303,7 +1311,7 @@ fn lower_bound_initiator_transactor(
                 state_fields.push(sf);
             }
             ComponentItem::TargetTlmThread(th) => {
-                return Err(unsupported(
+                return Err(not_implemented(
                     &format!(
                         "initiator-side bound-to transactor `{tname}` mixing a `thread {}` \
                          responder with `hookable` initiator methods",
@@ -1315,7 +1323,9 @@ fn lower_bound_initiator_transactor(
                             .join(".")
                     ),
                     "a transactor is either an initiator BFM (hookable methods) or a \
-                     target responder (thread bus.<m> bodies), not both",
+                     target responder (thread bus.<m> bodies), not both; v1 selects the \
+                     initiator shape and silently drops the responder thread",
+                    V1Status::SilentlyMisLowers,
                 ));
             }
             ComponentItem::OnHandler(_) => {
@@ -1387,6 +1397,9 @@ fn lower_bound_initiator_transactor(
         match ci {
             ComponentItem::Hookable(h) => methods_ast.push((h, true)),
             ComponentItem::Field(f) => {
+                if component_hosted && super::components::is_event_field(f) {
+                    continue;
+                }
                 // The directional rule lives in `lower_state_field`,
                 // which every state field already goes through. This
                 // site used to answer first, which made the split there
@@ -1413,7 +1426,7 @@ fn lower_bound_initiator_transactor(
                 state_fields.push(sf);
             }
             ComponentItem::TargetTlmThread(th) => {
-                return Err(unsupported(
+                return Err(not_implemented(
                     &format!(
                         "initiator-side bound-to transactor `{tname}` mixing a `thread {}` \
                          responder with `hookable` initiator methods",
@@ -1425,7 +1438,9 @@ fn lower_bound_initiator_transactor(
                             .join(".")
                     ),
                     "a transactor is either an initiator BFM (hookable methods) or a \
-                     target responder (thread bus.<m> bodies), not both",
+                     target responder (thread bus.<m> bodies), not both; v1 selects the \
+                     initiator shape and silently drops the responder thread",
+                    V1Status::SilentlyMisLowers,
                 ));
             }
             ComponentItem::OnHandler(_) => {
@@ -1494,10 +1509,9 @@ fn lower_bound_initiator_transactor(
         }
     }
     if methods_ast.is_empty() {
-        return Err(unsupported(
-            &format!("initiator-side bound-to transactor `{tname}` without any `hookable` method"),
-            "",
-        ));
+        return Err(LowerError::Invalid(format!(
+            "internal: initiator-side bound-to transactor `{tname}` reached method lowering without a hookable method"
+        )));
     }
 
     let mut schema = TransactorSchema {
@@ -1523,6 +1537,7 @@ fn lower_bound_initiator_transactor(
     let method_ctx = LowerCtx {
         source_id: record_ctx.source_id,
         diagnostics: record_ctx.diagnostics.clone(),
+        sv_semantics: record_ctx.sv_semantics,
         dut_field: "dut".to_string(),
         tb_field: None,
         cov_fields: HashMap::new(),
@@ -1678,6 +1693,7 @@ fn lower_bound_initiator_transactor(
             ret_ty,
             has_ret: f.ret.is_some(),
             hookable: h.is_hookable,
+            readonly: h.is_readonly,
             active_only,
             cov_hook_subs: Vec::new(),
         });
@@ -1748,9 +1764,10 @@ fn lower_state_field(
     let who = owner.label();
     if let Some(span) = helpers::nested_string_type_span(Some(&f.ty)) {
         record_ctx.diagnostics.record(record_ctx.source_id, span);
-        return Err(unsupported(
+        return Err(not_implemented(
             &format!("{who} field `{tname}.{fname}` whose type contains `String`"),
-            "String containers and aggregates are not supported in persistent fields",
+            "String containers and aggregates are not supported in persistent fields; v1 erases nested String leaves to `uint64_t` storage",
+            V1Status::SilentlyMisLowers,
         ));
     }
     if f.direction.is_some() {
@@ -1861,12 +1878,9 @@ fn lower_state_field(
                     V1Status::EmitsUncompilable,
                 ));
             }
-            return Err(unsupported(
-                &format!("{who} `{tname}` directional event field `{fname}`"),
-                "event-driven transactors await the event slice; an `in event<T>` needs an \
-                 `on <ev>` handler and an `out event<T>` needs an `emit` site and a \
-                 subscriber, and neither is lowered yet",
-            ));
+            return Err(LowerError::Invalid(format!(
+                "internal error: {who} `{tname}` directional event field `{fname}` escaped component event routing"
+            )));
         }
         // NOT "scalar": this is everything directional that is not an
         // event — `in Vec<uint<8>, 4>`, `in Beat`, `in Color`, and a
@@ -2078,8 +2092,8 @@ fn lower_state_field(
     // anything else silently degrades to `= 0` — a `default 1 + 1`
     // state field starts at 0, not 2.
     let default = match &f.default {
-        None => 0,
-        Some(d) => super::components::fold_field_default(
+        None => crate::ir::ScalarDefault::Narrow(0),
+        Some(d) => super::components::fold_field_default_full(
             d,
             Some(&f.ty),
             &record_ctx.const_vals(),
@@ -2121,15 +2135,16 @@ fn resolve_tlm_wire_ty(
     }
     let lowered = helpers::ir_type_of(Some(ty));
     match lowered {
-        IrType::Bool => Ok(lowered),
-        IrType::UInt(Some(width)) | IrType::SInt(Some(width)) if width <= 1024 => Ok(lowered),
-        IrType::UInt(Some(width)) | IrType::SInt(Some(width)) => Err(unsupported(
-            &format!("transactor method `{tname}.{mname}` {what} wider than 1024 bits"),
-            &format!("the packed TLM value model supports at most 1024 bits, got {width}"),
-        )),
-        _ => Err(unsupported(
+        // Target responders use the same exact-width scalar ABI as active
+        // methods: <=64 bits are u64-backed, 65..128 bits use `_harc_u128`,
+        // and wider values use `HarcWide<ceil(width / 32)>`. Request capture
+        // and response drive already go through the width-generic typed-wire
+        // helpers, so imposing a separate 1024-bit ceiling here was stale.
+        IrType::Bool | IrType::UInt(Some(_)) | IrType::SInt(Some(_)) => Ok(lowered),
+        _ => Err(not_implemented(
             &format!("transactor method `{tname}.{mname}` {what} with a non-scalar type"),
-            "TLM wires carry bool, fixed-width uint/sint, or finite packed records",
+            "TLM wires carry bool, fixed-width uint/sint, or finite packed records; v1 erases stream and buffer wire types to `uint64_t`",
+            V1Status::SilentlyMisLowers,
         )),
     }
 }
@@ -2148,7 +2163,7 @@ fn check_method_param_ty(
     what: &str,
     ty: Option<&TypeExpr>,
 ) -> Result<(), LowerError> {
-    check_scalar_ty_max(tname, mname, what, ty, u32::MAX)
+    check_scalar_ty(tname, mname, what, ty)
 }
 
 /// Active-method scalar return values use the same exact-width C++ ABI as
@@ -2161,7 +2176,7 @@ fn check_method_return_ty(
     what: &str,
     ty: Option<&TypeExpr>,
 ) -> Result<(), LowerError> {
-    check_scalar_ty_max(tname, mname, what, ty, u32::MAX)
+    check_scalar_ty(tname, mname, what, ty)
 }
 
 /// Resolve a transactor method return through the aggregate-aware parameter
@@ -2210,70 +2225,49 @@ fn check_method_nested_string_types(
         helpers::nested_string_type_span(param.ty.as_ref()).map(|span| (param, span))
     }) {
         ctx.diagnostics.record(ctx.source_id, span);
-        return Err(unsupported(
+        return Err(not_implemented(
             &format!(
                 "transactor `{tname}` method `{}` parameter `{}` whose type contains `String`",
                 method.name.name, param.name.name
             ),
-            "String containers and aggregates are not supported; use exact top-level `String` for a callable parameter",
+            "String containers and aggregates are not supported; v1 erases nested String leaves to `uint64_t` in transactor-method parameters",
+            V1Status::SilentlyMisLowers,
         ));
     }
     if let Some(span) = helpers::nested_string_type_span(method.return_ty.as_ref()) {
         ctx.diagnostics.record(ctx.source_id, span);
-        return Err(unsupported(
+        return Err(not_implemented(
             &format!(
                 "transactor `{tname}` method `{}` return type containing `String`",
                 method.name.name
             ),
-            "String containers and aggregates are not supported; use exact top-level `String` for a callable return",
+            "String containers and aggregates are not supported; v1 erases nested String leaves to `uint64_t` in transactor-method returns",
+            V1Status::SilentlyMisLowers,
         ));
     }
     Ok(())
 }
 
-/// Shared scalar-type gate parameterized by the maximum allowed bit width
-/// (`max_w`). A width arg above `max_w` is rejected; a non-scalar type is
-/// rejected; widthless / classifiable scalars pass.
-fn check_scalar_ty_max(
+/// Shared scalar-type gate for method parameters and returns. Every scalar
+/// width accepted by the parser has an exact-width v1/TB-IR ABI; only
+/// non-scalar spellings remain outside this path.
+fn check_scalar_ty(
     tname: &str,
     mname: &str,
     what: &str,
     ty: Option<&TypeExpr>,
-    max_w: u32,
 ) -> Result<(), LowerError> {
     let site = || format!("transactor method `{tname}.{mname}` {what}");
     match ty {
         None => Ok(()),
-        Some(TypeExpr::Builtin { args, .. }) => {
-            // Width arg, when present, must fit the value model for this site.
-            if let Some(TypeArg::Expr(e)) = args.first() {
-                if let crate::ast::ExprKind::Int(s) = &*e.kind {
-                    if let Ok(w) = s.replace('_', "").parse::<u32>() {
-                        if w > max_w {
-                            let hint = if max_w == 64 {
-                                "the tbir value model is 64-bit".to_string()
-                            } else {
-                                format!(
-                                    "the tbir wide-value method ABI mirrors v1's \
-                                     `_harc_u128` model up to {max_w} bits"
-                                )
-                            };
-                            return Err(unsupported(
-                                &format!("{} wider than {max_w} bits (uint<{w}>)", site()),
-                                &hint,
-                            ));
-                        }
-                    }
-                }
-            }
-            // ir_type_of's IrType covers the scalar builtins; anything
-            // it can't classify still lowers as an untyped u64 local,
-            // matching pure-helper parameter handling.
-            Ok(())
-        }
-        Some(_) => Err(unsupported(
+        // ir_type_of's IrType covers the scalar builtins; anything it can't
+        // classify still lowers as an untyped u64 local, matching pure-helper
+        // parameter handling.
+        Some(TypeExpr::Builtin { .. }) => Ok(()),
+        Some(_) => Err(not_implemented(
             &format!("{} with a non-scalar type", site()),
-            "",
+            "v1 erases unsupported method types to its scalar carrier or names a type it never declares",
+            V1Status::SilentlyMisLowers,
         )),
     }
 }

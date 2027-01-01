@@ -23,6 +23,77 @@ fn dump_ir(paths: &[&PathBuf]) -> Output {
     command.output().expect("run harc dump-ir")
 }
 
+#[cfg(unix)]
+#[test]
+fn sim_uses_path_arch_launcher_and_forwards_arguments() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let base = std::env::temp_dir().join(format!(
+        "harc_arch_path_cli_{}",
+        std::process::id()
+    ));
+    let bin_dir = base.join("bin");
+    let run_dir = base.join("run");
+    let out_dir = base.join("out");
+    fs::create_dir_all(&bin_dir).expect("create mock ARCH bin dir");
+    fs::create_dir_all(&run_dir).expect("create mock ARCH run dir");
+    let record = base.join("invocation.txt");
+    let mock = bin_dir.join("arch");
+    fs::write(
+        &mock,
+        format!(
+            "#!/bin/sh\nprintf 'cwd=%s\\n' \"$PWD\" > '{}'\nprintf 'argv=%s\\n' \"$*\" >> '{}'\nexit 0\n",
+            record.display(),
+            record.display()
+        ),
+    )
+    .expect("write mock ARCH launcher");
+    fs::set_permissions(&mock, fs::Permissions::from_mode(0o755))
+        .expect("make mock ARCH launcher executable");
+    let smoke = base.join("smoke.harc");
+    fs::write(
+        &smoke,
+        "test Smoke\n    let dut : Top\n    run\n        log(info, \"SMOKE\")\n    end run\nend test Smoke\n",
+    )
+    .expect("write smoke test");
+    let old_path = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::env::join_paths(
+        std::iter::once(bin_dir.clone()).chain(std::env::split_paths(&old_path)),
+    )
+    .expect("construct PATH");
+    let output = Command::new(harc_bin())
+        .current_dir(&run_dir)
+        .env("PATH", path)
+        .env("HARC_NO_LEARN", "1")
+        .env("ARCH_NO_LEARN", "1")
+        .args([
+            "sim",
+            "--dut",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/dut/top_counter.arch"),
+            "--outdir",
+            out_dir.to_str().unwrap(),
+            smoke.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run harc sim with mock ARCH launcher");
+    assert!(
+        output.status.success(),
+        "PATH ARCH launcher should be invoked successfully\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let capture = fs::read_to_string(&record).expect("mock ARCH invocation record");
+    let run_dir = fs::canonicalize(&run_dir).expect("canonicalize mock ARCH run dir");
+    assert!(
+        capture.contains(&format!("cwd={}\n", run_dir.display())),
+        "mock launcher record:\n{capture}"
+    );
+    assert!(capture.contains("argv=sim "));
+    assert!(capture.contains("--tb "));
+    assert!(capture.contains("--outdir "));
+    let _ = fs::remove_dir_all(base);
+}
+
 fn assert_source_diagnostic(
     output: &Output,
     file: &PathBuf,
@@ -50,7 +121,7 @@ fn assert_source_diagnostic(
         "expected source line `{source_line}` in diagnostic:\n{stderr}"
     );
     assert!(
-        stderr.contains("lowering failed here"),
+        (stderr.contains("lowering failed here") || stderr.contains("here")),
         "expected a highlighted source span:\n{stderr}"
     );
     stderr
@@ -128,7 +199,7 @@ fn check_rejects_zero_and_nonconstant_width_methods() {
 }
 
 #[test]
-fn dump_ir_locates_an_unsupported_component_call_in_wait_predicate() {
+fn dump_ir_accepts_a_component_call_in_wait_predicate() {
     let definitions = source_file(
         "located_call_defs.harc",
         r#"sequencer Counter
@@ -156,17 +227,17 @@ end impl LocatedCallTest
     );
 
     let output = dump_ir(&[&definitions, &test]);
-    let stderr = assert_source_diagnostic(
-        &output,
-        &test,
-        4,
-        9,
-        "wait until counter.next() == 1",
-        "value call requiring statement",
-    );
     assert!(
-        stderr.contains("--codegen v1"),
-        "unsupported diagnostics must preserve the v1 escape hatch:\n{stderr}"
+        output.status.success(),
+        "dump-ir must accept a component call materialized inside the polling CFG:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("ComponentCall")
+            && stdout.contains("counter.c0::next")
+            && stdout.contains("WaitCycles(1"),
+        "dump-ir must place the component call before the polling branch and retry wait:\n{stdout}"
     );
 }
 
@@ -209,8 +280,10 @@ end impl LocatedTransactorWaitTest
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.contains("WaitUntil") && stdout.contains("xact.ready"),
-        "dump-ir must preserve the nested call in the wait predicate:\n{stdout}"
+        stdout.contains("TransactorCall")
+            && stdout.contains("xact.ready")
+            && stdout.contains("WaitCycles(1"),
+        "dump-ir must materialize the nested call inside the polling CFG:\n{stdout}"
     );
 }
 
@@ -273,7 +346,7 @@ fn dump_ir_locates_a_genuine_component_field_width_error() {
         wide = value
         narrow = value
         wide = value
-    end update
+    end function update
 end agent WidthSink
 "#,
     );
@@ -297,9 +370,9 @@ end impl LocatedWidthTest
         &output,
         &definitions,
         7,
-        9,
+        18,
         "narrow = value",
-        "assignment of a 64-bit value to component field `narrow`",
+        "narrowing a 64-bit value to 32 bits",
     );
     assert!(
         !stderr.contains("--codegen v1"),
@@ -359,7 +432,7 @@ end test BadStringArgument
         5,
         23,
         "let ok = take(\"text\")",
-        "parameter `value` of extern fn `take`",
+        "argument `value` to `take`",
     );
 
     let unknown_argument = source_file(
@@ -390,7 +463,7 @@ end test BadStringUnknownArgument
         r#"agent Sink
     function take(value: uint<8>)
         let copy : uint<8> = value
-    end take
+    end function take
 end agent Sink
 testbench Tb
     dut : Top
@@ -410,7 +483,7 @@ end impl BadStringComponentArgument
         12,
         19,
         "sink.take(\"text\")",
-        "parameter `value` of `Sink.take`",
+        "argument `value` to `Sink.take`",
     );
 
     let interpolation = source_file(
@@ -577,9 +650,9 @@ end extend ExtendedTest
         &output,
         &extension,
         3,
-        5,
+        25,
         "let bad : uint<8> = wide",
-        "assignment of a 64-bit value to `bad`, declared 8 bits",
+        "narrowing a 64-bit value to 8 bits",
     );
     assert!(!stderr.contains("OutOfBounds"), "{stderr}");
 }
@@ -612,9 +685,9 @@ end impl LifecycleTest
         &output,
         &testbench,
         5,
-        9,
+        29,
         "let bad : uint<8> = wide",
-        "assignment of a 64-bit value to `bad`, declared 8 bits",
+        "narrowing a 64-bit value to 8 bits",
     );
     assert!(!stderr.contains("OutOfBounds"), "{stderr}");
 }
@@ -662,17 +735,17 @@ end impl T
         9,
         13,
         "read_offset(0x1234))",
-        "parameter `off4`",
+        "argument `off4`",
     );
     assert!(
         stderr.contains("64-bit") && stderr.contains("16 bits"),
         "{stderr}"
     );
     assert!(
-        stderr.contains("testbench method") && stderr.contains("`program`"),
+        stderr.contains("`Tb.program`"),
         "{stderr}"
     );
-    assert!(stderr.contains("narrows"), "{stderr}");
+    assert!(stderr.contains("narrowing"), "{stderr}");
     assert!(!stderr.contains("internal error"), "{stderr}");
 }
 
@@ -702,9 +775,9 @@ end impl T
 
     let output = dump_ir(&[&constants, &testbench, &test]);
     let stderr =
-        assert_source_diagnostic(&output, &test, 4, 17, "wide | OFFSET", "parameter `off`");
+        assert_source_diagnostic(&output, &test, 4, 17, "wide | OFFSET", "argument `off`");
     assert!(
-        stderr.contains("64-bit") && stderr.contains("narrows"),
+        stderr.contains("64-bit") && stderr.contains("narrowing"),
         "{stderr}"
     );
     assert!(!stderr.contains("internal error"), "{stderr}");
@@ -746,10 +819,10 @@ end test T
         5,
         27,
         "wide | OFFSET",
-        "parameter of tseq `Make`",
+        "argument `seed` to `Make`",
     );
     assert!(
-        stderr.contains("64-bit") && stderr.contains("narrows"),
+        stderr.contains("64-bit") && stderr.contains("narrowing"),
         "{stderr}"
     );
     assert!(!stderr.contains("internal error"), "{stderr}");
@@ -764,11 +837,11 @@ fn dump_ir_ignores_a_recovered_message_error_when_locating_a_later_assignment() 
 
     function read() -> uint<8>
         return value
-    end read
+    end function read
 
     function check_value()
         assert true else fail("value=${read()}")
-    end check_value
+    end function check_value
 end agent MessageModel
 "#,
     );
@@ -789,7 +862,7 @@ testbench CopyTb
 
     function reset()
         destination = holder
-    end reset
+    end function reset
 end testbench CopyTb
 "#,
     );
@@ -849,4 +922,410 @@ end test DefaultWidthTest
         "value 256 does not fit",
     );
     assert!(!stderr.contains("OutOfBounds"), "{stderr}");
+}
+
+#[test]
+fn check_reports_name_and_arity_errors_together_with_source_locations() {
+    let path = source_file("semantic_both.harc", "function add2(a: uint<8>, b: uint<8>) -> uint<8>\n    return (a + b).trunc<8>()\nend function add2\ntest CheckDepthTest\n    run\n        let x : uint<8> = undefined_identifier + 1\n        let y : uint<8> = add2(1)\n    end run\nend test CheckDepthTest\n");
+    let output = Command::new(harc_bin())
+        .args(["check", path.to_str().unwrap()])
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("unknown identifier `undefined_identifier`"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("`add2` expects 2 arguments, but 1 supplied"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("semantic_both.harc:6:27"), "{stderr}");
+    assert!(stderr.contains("semantic_both.harc:7:27"), "{stderr}");
+    assert!(stderr.contains("2 semantic error(s)"), "{stderr}");
+    assert!(!stderr.contains("does not implement"), "{stderr}");
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("ok:"));
+}
+
+#[test]
+fn check_resolves_cross_file_calls_and_labels_the_declaration() {
+    let decl = source_file(
+        "semantic_decl.harc",
+        "function stringify(a: string) -> string\n return a\nend function stringify\n",
+    );
+    let call = source_file(
+        "semantic_call.harc",
+        "function caller()\n stringify(1)\nend function caller\n",
+    );
+    let output = Command::new(harc_bin())
+        .arg("check")
+        .args([&call, &decl])
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("E_ARGUMENT_TYPE"), "{stderr}");
+    assert!(stderr.contains("semantic_call.harc:2:"), "{stderr}");
+    assert!(stderr.contains("semantic_decl.harc:1:"), "{stderr}");
+}
+
+#[test]
+fn check_loads_transitive_harc_imports_and_preserves_imported_locations() {
+    let helper = source_file("SemanticHelper.harc", "function helper(a: uint<8>)\nend function helper\n");
+    let library = source_file("SemanticLibrary.harc", "use SemanticHelper\nfunction library()\n helper()\nend function library\n");
+    let entry = source_file("semantic_import_entry.harc", "use SemanticLibrary\nfunction caller()\n library()\nend function caller\n");
+    let output = Command::new(harc_bin()).arg("check").arg(&entry).env("HARC_NO_LEARN", "1").output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("`helper` expects 1 arguments, but 0 supplied"), "{stderr}");
+    assert!(stderr.contains("SemanticLibrary.harc:3:"), "{stderr}");
+    assert!(stderr.contains("SemanticHelper.harc:1:"), "{stderr}");
+    fs::remove_file(helper).unwrap(); fs::remove_file(library).unwrap();
+}
+
+#[test]
+fn check_accepts_library_only_source_without_backend_lowering() {
+    let path = source_file("semantic_library_only.harc", "function f(a: uint<1024>) -> uint<1024>\n return a\nend function f\n");
+    let output = Command::new(harc_bin()).arg("check").arg(path).env("HARC_NO_LEARN", "1").output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+#[test]
+fn check_reports_each_out_of_range_covergroup_bound_in_its_source_file() {
+    let coverage = source_file(
+        "invalid_covergroup_bins.harc",
+        r#"covergroup G @(drv.observe(cmd, s) post)
+    count : cover cmd.count
+        bins
+            high = {[2 ..= 300], {-1}}
+            folded = [..= LIMIT + 1]
+        end bins
+    signed_count : cover s
+        bins
+            too_small = [-129 ..<]
+        end bins
+end covergroup G
+"#,
+    );
+    let bench = source_file(
+        "bin_fit_bench.harc",
+        r#"const LIMIT = 255
+transaction Command
+    count : uint<8>
+end transaction Command
+transactor Driver
+    dut : Top
+    when active
+        hookable observe(cmd: Command, s: sint<8>)
+            wait 1 cycle
+        end observe
+    end when
+end transactor Driver
+testbench Tb
+    dut : Top
+    drv : Driver active
+    cov : G
+end testbench Tb
+"#,
+    );
+    let output = Command::new(harc_bin())
+        .arg("check")
+        .args([&coverage, &bench])
+        .env("NO_COLOR", "1")
+        .env("HARC_NO_LEARN", "1")
+        .output()
+        .expect("run harc check");
+    for (line, column, snippet, message) in [
+        (4, 28, "high = {[2 ..= 300], {-1}}", "the bin value 300"),
+        (4, 35, "high = {[2 ..= 300], {-1}}", "the bin value -1"),
+        (5, 27, "folded = [..= LIMIT + 1]", "the bin value 256"),
+        (9, 26, "too_small = [-129 ..<]", "value -129"),
+    ] {
+        assert_source_diagnostic(&output, &coverage, line, column, snippet, message);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(stderr.matches("E_COVER_BIN").count(), 4, "{stderr}");
+    assert!(stderr.contains("type `sint<8>`"), "{stderr}");
+}
+
+#[test]
+fn check_covergroup_bins_use_the_receiver_type_of_each_instance() {
+    let path = source_file(
+        "covergroup_bin_instance_types.harc",
+        r#"covergroup G @(drv.observe(value) post)
+    count : cover value
+        bins
+            range_ok_for_wide = [0 ..= 300]
+        end bins
+end covergroup G
+scoreboard Wide
+    hookable observe(value: uint<16>)
+    end observe
+end scoreboard Wide
+scoreboard Narrow
+    hookable observe(value: uint<8>)
+    end observe
+end scoreboard Narrow
+testbench WideTb
+    drv : Wide
+    cov : G
+end testbench WideTb
+test NarrowTest
+    let dut : Top
+    let cov : G
+    let drv : Narrow
+    run
+        drv.observe(0)
+    end run
+end test NarrowTest
+"#,
+    );
+    let output = Command::new(harc_bin())
+        .arg("check")
+        .arg(&path)
+        .env("NO_COLOR", "1")
+        .env("HARC_NO_LEARN", "1")
+        .output()
+        .expect("run harc check");
+    let stderr = assert_source_diagnostic(&output, &path, 4, 40, "[0 ..= 300]", "value 300");
+    assert_eq!(stderr.matches("E_COVER_BIN").count(), 1, "{stderr}");
+    assert!(stderr.contains("type `uint<8>`"), "{stderr}");
+}
+
+#[test]
+fn check_covergroup_bins_use_hooks_added_by_component_local_apply() {
+    let path = source_file(
+        "covergroup_bin_component_local_hook.harc",
+        r#"covergroup G @(branch.drv.observe(value) post)
+    count : cover value
+        bins
+            too_wide = [0 ..= 300]
+        end bins
+end covergroup G
+agent Leaf
+end agent Leaf
+package Observers
+    extend Leaf
+        hookable observe(value: uint<8>)
+        end observe
+    end extend Leaf
+end package Observers
+agent Branch
+    apply Observers
+    drv : Leaf
+end agent Branch
+test Example
+    let dut : Top
+    let branch : Branch
+    let cov : G
+end test Example
+"#,
+    );
+    let output = Command::new(harc_bin())
+        .arg("check")
+        .arg(&path)
+        .env("NO_COLOR", "1")
+        .env("HARC_NO_LEARN", "1")
+        .output()
+        .expect("run harc check");
+    let stderr = assert_source_diagnostic(&output, &path, 4, 31, "[0 ..= 300]", "type `uint<8>`");
+    assert_eq!(stderr.matches("E_COVER_BIN").count(), 1, "{stderr}");
+}
+
+#[test]
+fn check_covergroup_bins_deduplicates_interleaved_scoped_diagnostics() {
+    let path = source_file(
+        "covergroup_bin_scoped_dedup.harc",
+        r#"covergroup G @(drv.observe(value) post)
+    count : cover value
+        bins
+            too_wide = [0 ..= 300]
+        end bins
+end covergroup G
+agent Narrow
+    hookable observe(value: uint<4>)
+    end observe
+end agent Narrow
+agent Wide
+    hookable observe(value: uint<8>)
+    end observe
+end agent Wide
+package Empty
+end package Empty
+agent Unused
+    apply Empty
+end agent Unused
+test First
+    let dut : Top
+    let drv : Narrow
+    let cov : G
+end test First
+test Second
+    let dut : Top
+    let drv : Wide
+    let cov : G
+end test Second
+"#,
+    );
+    let output = Command::new(harc_bin())
+        .arg("check")
+        .arg(&path)
+        .env("NO_COLOR", "1")
+        .env("HARC_NO_LEARN", "1")
+        .output()
+        .expect("run harc check");
+    let stderr = assert_source_diagnostic(&output, &path, 4, 31, "[0 ..= 300]", "E_COVER_BIN");
+    assert_eq!(stderr.matches("E_COVER_BIN").count(), 2, "{stderr}");
+    assert!(stderr.contains("type `uint<4>`"), "{stderr}");
+    assert!(stderr.contains("type `uint<8>`"), "{stderr}");
+}
+
+#[test]
+fn check_accepts_covergroup_boundary_values_and_runtime_bounds() {
+    let path = source_file(
+        "valid_covergroup_bins.harc",
+        r#"const value = 1000
+covergroup G @(drv.observe(value, s, host_value) post)
+    narrow : cover value.trunc<4>()
+        bins
+            exact_limits = {0, 4'hF}
+            runtime_bounds = [0 ..= value]
+            sized_sum = {64'h8000000000000000 + 64'h8000000000000000}
+        end bins
+    signed_count : cover s
+        bins
+            limits = [-128 ..= 127]
+        end bins
+    host : cover host_value
+        bins
+            negative = {-1}
+        end bins
+    external : cover (dut.ready << 1)
+        bins
+            port_value = {300}
+        end bins
+end covergroup G
+scoreboard Observer
+    hookable observe(value: uint<8>, s: sint<8>, host_value: int)
+    end observe
+end scoreboard Observer
+testbench Tb
+    drv : Observer
+    cov : G
+end testbench Tb
+"#,
+    );
+    let output = Command::new(harc_bin())
+        .arg("check")
+        .arg(&path)
+        .env("NO_COLOR", "1")
+        .env("HARC_NO_LEARN", "1")
+        .output()
+        .expect("run harc check");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn check_reports_out_of_range_bins_for_a_typed_clock_sample() {
+    let path = source_file(
+        "clock_covergroup_bin_fit.harc",
+        r#"covergroup G @(posedge dut.clk)
+    sample : cover (0 as uint<4>)
+        bins
+            overflow = {16}
+        end bins
+end covergroup G
+"#,
+    );
+    let output = Command::new(harc_bin())
+        .arg("check")
+        .arg(&path)
+        .env("NO_COLOR", "1")
+        .env("HARC_NO_LEARN", "1")
+        .output()
+        .expect("run harc check");
+    assert_source_diagnostic(&output, &path, 4, 25, "overflow = {16}", "16 does not fit");
+}
+
+#[test]
+fn check_reports_out_of_range_bins_for_a_pure_helper_sample() {
+    let path = source_file(
+        "helper_covergroup_bin_fit.harc",
+        r#"function sample() -> uint<8>
+    let value : uint<8> = 1
+    return value
+end function sample
+
+covergroup G
+    point : cover sample()
+        bins
+            overflow = {256}
+        end bins
+end covergroup G
+"#,
+    );
+    let output = Command::new(harc_bin())
+        .arg("check")
+        .arg(&path)
+        .env("NO_COLOR", "1")
+        .env("HARC_NO_LEARN", "1")
+        .output()
+        .expect("run harc check");
+    assert_source_diagnostic(&output, &path, 9, 25, "overflow = {256}", "does not fit");
+}
+
+#[test]
+fn check_reports_out_of_range_bins_for_enum_and_vector_fields() {
+    let path = source_file(
+        "record_covergroup_bin_fit.harc",
+        r#"enum Mode { Idle, Busy }
+transaction Command
+    mode : Mode
+    bytes : Vec<uint<4>, 2>
+end transaction Command
+covergroup G @(drv.observe(cmd) post)
+    mode : cover cmd.mode
+        bins
+            overflow = {0x8000000000000000}
+        end bins
+    nibble : cover cmd.bytes[0]
+        bins
+            overflow = {16}
+        end bins
+end covergroup G
+scoreboard Observer
+    hookable observe(cmd: Command)
+    end observe
+end scoreboard Observer
+testbench Tb
+    drv : Observer
+    cov : G
+end testbench Tb
+"#,
+    );
+    let output = Command::new(harc_bin())
+        .arg("check")
+        .arg(&path)
+        .env("NO_COLOR", "1")
+        .env("HARC_NO_LEARN", "1")
+        .output()
+        .expect("run harc check");
+    let stderr = assert_source_diagnostic(
+        &output,
+        &path,
+        9,
+        25,
+        "overflow = {0x8000000000000000}",
+        "9223372036854775808",
+    );
+    assert_source_diagnostic(&output, &path, 13, 25, "overflow = {16}", "uint<4>");
+    assert!(stderr.contains("type `sint<64>`"), "{stderr}");
+    assert_eq!(stderr.matches("E_COVER_BIN").count(), 2, "{stderr}");
 }

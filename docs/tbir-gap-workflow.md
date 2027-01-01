@@ -12,11 +12,13 @@ such sites in `src/codegen/tbir`. That raw count is an inventory, not a work
 queue: some sites cover several source shapes, and some diagnostics were
 incorrectly classified as gaps even though v1 rejects the same source.
 
-The refreshed 2026-09-30 inventory is recorded in
-[`tbir-migration-manifest.md`](tbir-migration-manifest.md). Current main has
-89 executable constructors (90 textual matches including the helper
-definition); the manifest separates positive runtime controls from diagnostic
-and deliberately deferred shapes.
+The completed 2026-10-20 inventory is recorded in
+[`tbir-migration-manifest.md`](tbir-migration-manifest.md). Production lowering
+now contains zero `unsupported(...)` constructors and zero
+`WorksButRetired`/`Unreliable` gates. CI enforces both invariants across the
+entire lowering source tree, including in-source tests. Remaining
+phase-6 work is deletion of the temporarily retained v1 CLI route, parity
+infrastructure, and implementation—not TB-IR gap repair.
 
 ## Source of truth and ordering
 
@@ -47,6 +49,10 @@ family of rejections over a one-site exception. Current implementation order:
 - [x] Bound-transactor `thread` items routed through the component path.
 - [x] Direct coverpoint value gaps with working v1 behavior (sized literals,
   runtime slice/lane selectors, and directly sampled or narrowed wide values).
+- [x] Uninstantiated covergroup declarations with malformed hook targets or
+  impure point/bin helpers. Inert schemas no longer block TB-IR; instantiated
+  forms split between v1 rejection, `wait` runtime failure, invalid `after`
+  emission, and the working v1 path for non-suspending helpers.
 - [x] Composed wide cover expressions and width-preserving wrapping arithmetic
   (wide unary/binary/ternary operands are coerced through the 1024-bit scalar
   model; known-width `+%`/`-%`/`*%` cover expressions retain their 1–64-bit
@@ -162,6 +168,12 @@ family of rejections over a one-site exception. Current implementation order:
 - [x] Zero-length fixed vectors as typed empty value aggregates across record
   fields, component/transactor state, queues, events, helper and component
   method ABIs, with exact `std::array<T, 0>` storage and verifier metadata.
+- [x] Function-local component runtime graphs whose lifetime is self-owned:
+  event subscriptions and internal `connect` bridges install at
+  `ComponentInit`, including nested sub-components. Repeated initialization
+  resets heartbeat and hook state and replaces old subscribers;
+  component-value locals install a destination graph before copying source
+  state.
 
 This list intentionally excludes v1 failures such as a blocking bus call
 nested in an expression. Those may still be useful TB-IR enhancements, but
@@ -169,7 +181,7 @@ they are not retirement blockers and come after the proven migration gaps.
 
 ## Faster burn-down
 
-Treat the 89 remaining constructor call sites (90 textual matches including
+Treat the 83 remaining constructor call sites (84 textual matches including
 the `unsupported` helper definition) as an inventory, not 116 separate tasks.
 Maintain a generated migration manifest with one row per executable
 source shape: owning lowering function, diagnostic class, v1 evidence,
@@ -192,9 +204,15 @@ shared IR primitive, and equivalence fixture. Then:
 
 Composed wide cover expressions are complete: scalar widths now flow through
 unary, binary, and ternary cover expressions, and the sampler coerces mixed
-operands to `_harc_u128` or `HarcWide<N>` before applying the operator. A direct
-coverpoint sample intentionally observes the low 64 bits, matching v1's sample
-storage, while wide intermediates retain their width until that boundary.
+operands to `_harc_u128` or `HarcWide<N>` before applying the operator. A
+coverpoint sample is held at its full width: `uint64_t`/`int64_t` up to 64
+bits, `_harc_u128` for 65..128 bits, and above 128 bits a `HarcWide<N>` (`N` is
+the count of 32-bit words, `ceil(width / 32)`) holding the canonical width-bit
+pattern masked with `harc_wide_mask_bits`, whose bins compare with `==`,
+unsigned `<=`/`>=` or `harc_wide_slt` at the common width of the sample and the
+bound. (v1 stored
+every sample in a 64-bit scalar, so a direct v1 sample observed only the low 64
+bits; TB-IR no longer does.)
 Known-width wrapping cover arithmetic lowers through the same explicit
 `WidthCast::Trunc` representation as general expressions. The self-checking
 fixture runs under both emitters and trace-diffs wide add, bit-not, ternary, and
@@ -350,15 +368,14 @@ not applicable before requesting review:
    precise `Invalid`/`NotImplemented` diagnostics for malformed neighbors.
 4. Emit from TB-IR without replaying AST lowering in the backend.
 5. Convert the former rejection test into a lowering + verifier test.
-6. Add a self-checking fixture to `tests/tbir_equiv_fixtures.txt`; runtime
+6. Add a self-checking fixture to `tests/tbir_regression_fixtures.txt`; runtime
    effects must be observable in assertions or semantic traces.
 7. Run, in increasing cost order:
 
    - targeted Rust tests;
-   - `harc check` and both emitters' `sim --emit-only` paths;
-   - both simulations plus `harc trace-diff` for changed fixtures;
-   - `tests/run_emit_parity.sh`;
-   - `tests/run_tbir_equiv.sh`;
+   - `harc check` and TB-IR's `sim --emit-only` path;
+   - the changed fixture under TB-IR with its expected verdict;
+   - `tests/run_tbir_regression.sh`;
    - the complete Rust test suite.
 
 8. Recount `unsupported(...)` sites and record which family disappeared.
@@ -616,7 +633,58 @@ not applicable before requesting review:
    unmerged `extend` a pipeline-invalid diagnostic. Four constructor sites are
    removed across those five semantic paths, leaving 86 textual matches (85
    executable constructors plus the helper definition).
-9. Before a PR, obtain the independent findings-first review required by
+   Unsupported uninstantiated covergroups no longer block program lowering,
+   matching v1's deferred validation and sampling behavior for inert
+   declarations, while valid inert schemas remain in the common structural
+   catalog. Used malformed hook triggers and suspending samplers report
+   no-fallback diagnostics, while non-suspending impure helpers retain the
+   measured v1 path. An unresolved bare statement call records v1's undeclared
+   C++ function.
+   The two dedicated hook-trigger constructors are removed. The impure-helper
+   constructor remains for non-suspending helpers that v1 can run, leaving 84
+   textual matches (83 executable constructors plus the helper definition).
+   Ten nested-`String` declaration gates then stop advertising v1 where its
+   aggregate renderers erase the String leaf to `uint64_t`: helper, tseq, and
+   extern parameter/return ABIs; component fields and method ABIs; and
+   persistent transactor state. The focused regression pins v1's emitted ABI
+   at all ten landings. This leaves 74 textual matches (73 executable
+   constructors plus the helper definition).
+   The next ten constructors finish the remaining nested-`String` declaration
+   gates, the target-TLM wire case where v1 erases a stream payload, and a
+   stale method-width rejection made unreachable by the exact-width
+   `HarcWide` method ABI. Direct emission probes pin the reachable erasure
+   outcomes, leaving 64 textual matches (63 executable constructors plus the
+   helper definition).
+   Target responders now use that same exact-width scalar ABI for request and
+   response wires, including blocking and tagged 2048-bit paths. This removes
+   the stale target-TLM 1024-bit ceiling and leaves 63 textual matches (62
+   executable constructors plus the helper definition).
+   The following twenty-site batch implements constant-folded target-responder
+   tag counts, responderless bound target components, and data-scoreboard
+   watchdog routing. It also replaces stale fallback claims at declaration,
+   binding, probe, TSeq, and component-state boundaries with measured v1
+   rejection, uncompilable-emission, or silent-type-erasure diagnostics, and
+   turns unreachable pipeline states into `Invalid` invariants. The raw
+   inventory is now 43 textual matches (42 executable constructors plus the
+   helper definition).
+8. The next twenty-site batch registers testbench-declaration event
+   subscriptions in run flow, routes handle-less state transactors through
+   component IR, and accepts composed runtime initializers for untyped promoted
+   host state. Test-scope covergroup declarations also enter the coverage field
+   table instead of being masked by generic local-type handling. Constant
+   ternaries and scheduler-backed wall-clock waits in transaction sequences or
+   target responders lower natively as well. Stale
+   post-routing guards become invariants, while measured v1
+   failures and type erasures receive `NotImplemented` grades. The source
+   inventory is now 23 textual matches (22 executable constructors plus the
+   helper definition).
+9. Function-local components now install self-owned event subscriptions and
+   internal `connect` bridges at `ComponentInit`. Malformed `connect`
+   declarations no longer advertise a placement-dependent v1 escape hatch,
+   and incomplete queue/event payloads report v1's scalar type erasure. The
+   source inventory is now 14 textual matches (13 executable constructors
+   plus the helper definition).
+10. Before a PR, obtain the independent findings-first review required by
    `AGENTS.md`, address its findings, mark the reviewed HEAD, and run
    `scripts/pre_pr_review.sh check`.
 

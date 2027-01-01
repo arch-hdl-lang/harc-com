@@ -1,9 +1,10 @@
 use harc::ast::ExprKind;
-use harc::codegen::cpp_tb;
+use harc::codegen::{cpp_tb, tbir};
 use harc::constraints::{
     elaborate_constraints, ConstraintBinaryOp, ConstraintExpr, FieldAttrArgSchema, FieldTypeClass,
     RelationBodySchema, Signedness,
 };
+use harc::ir::{lower, verify};
 use harc::parser::parse_source;
 
 #[test]
@@ -304,12 +305,22 @@ end test SolverPathTest"#,
     .unwrap();
 
     let _schemas = elaborate_constraints(&parsed);
-    let cpp = cpp_tb::emit(&parsed).expect("existing codegen should still emit");
+    let program = lower::lower_program(&parsed).expect("TB-IR lowers solver paths");
+    verify::verify_program(&program).expect("solver paths verify");
+    let cpp = tbir::emit(&program, &parsed, &cpp_tb::EmitOpts::default())
+        .expect("TB-IR emits solver paths");
 
-    assert!(
-        cpp.contains("z3::context _ctx;") && cpp.contains("z3::solver _s(_ctx);"),
-        "keep-backed and with-backed randomize calls should still use the existing Z3 path:\n{cpp}"
-    );
+    for statement in [
+        "HarcZ3ContextLease _harc_ctx_lease(",
+        "auto& _ctx = _harc_ctx_lease.context();",
+        "auto& _s = _harc_ctx_lease.solver();",
+    ] {
+        assert_eq!(
+            cpp.matches(statement).count(),
+            3,
+            "keep, with-body, and relation calls must each lease a context and lease a persistent solver ({statement}):\n{cpp}"
+        );
+    }
     assert!(
         cpp.contains("z3::uge(_z_len") && cpp.contains("z3::ule(_z_len"),
         "transaction keeps should still reach codegen solver constraints:\n{cpp}"
@@ -569,5 +580,107 @@ end transaction T"#,
             .iter()
             .any(|msg| msg.contains("unknown relation `MissingRelation`")),
         "{messages:?}"
+    );
+}
+
+#[test]
+fn rejects_self_recursive_record_types_with_a_structured_error() {
+    let parsed = parse_source(
+        r#"transaction Cycle
+    self : Cycle
+end transaction Cycle"#,
+    )
+    .unwrap();
+
+    let elaborated = elaborate_constraints(&parsed);
+    assert_eq!(elaborated.errors.len(), 1);
+    assert!(elaborated.errors[0]
+        .message
+        .contains("recursive record type"));
+    assert!(elaborated.errors[0].message.contains("self"));
+    assert!(elaborated.errors[0].span.start > 0);
+}
+
+#[test]
+fn rejects_mutually_recursive_record_types_with_a_structured_error() {
+    let parsed = parse_source(
+        r#"struct A
+    b : B
+end struct A
+
+struct B
+    a : A
+end struct B"#,
+    )
+    .unwrap();
+
+    let elaborated = elaborate_constraints(&parsed);
+    assert!(!elaborated.errors.is_empty());
+    assert!(elaborated
+        .errors
+        .iter()
+        .all(|error| error.message.contains("recursive record type")));
+}
+
+#[test]
+fn allows_reusing_a_finite_record_child() {
+    let parsed = parse_source(
+        r#"struct Child
+    value : uint<8>
+end struct Child
+
+transaction Parent
+    left : Child
+    right : Child
+end transaction Parent"#,
+    )
+    .unwrap();
+
+    let elaborated = elaborate_constraints(&parsed);
+    assert!(elaborated.errors.is_empty(), "{:?}", elaborated.errors);
+    let parent = elaborated.transaction("Parent").expect("Parent schema");
+    assert_eq!(
+        parent
+            .fields
+            .iter()
+            .map(|field| field.name.as_str())
+            .collect::<Vec<_>>(),
+        ["left.value", "right.value"]
+    );
+}
+
+#[test]
+fn typed_solver_keeps_the_full_value_of_named_wide_constants() {
+    use harc::solver::problem_table::{build_typed_solver_problem_table, TypedSolverProblemBuild};
+
+    let parsed = parse_source(
+        r#"const HIGH : uint<96> = 0x100000000000000000003
+const LOW : sint<96> = -0x100000000000000000005
+
+transaction Packet
+    u : uint<96>
+    s : sint<96>
+    keep u == HIGH
+    keep s == LOW
+end transaction Packet"#,
+    )
+    .unwrap();
+
+    let table = build_typed_solver_problem_table(&parsed);
+    let [entry] = table.entries.as_slice() else {
+        panic!("expected exactly one transaction template: {table:#?}");
+    };
+    let TypedSolverProblemBuild::Z3 { z3, .. } = &entry.build else {
+        panic!("named 96-bit constants must lower to typed solver values: {entry:#?}");
+    };
+    assert!(
+        z3.smt.contains("(_ bv1208925819614629174706179 96)"),
+        "{}",
+        z3.smt
+    );
+    assert!(
+        z3.smt.contains("(bvneg (_ bv1208925819614629174706181 96))"),
+        "{}",
+        z3.smt
     );
 }

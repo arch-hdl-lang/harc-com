@@ -25,7 +25,7 @@ scoreboard Collector
         s.got = g
         s.exp = e
         samples.push(s)
-    end push_sample
+    end function push_sample
 end scoreboard Collector
 
 // Consumer-side checker: counts mismatches between sampled DUT outputs.
@@ -36,9 +36,9 @@ scoreboard Auditor
     function audit(g : uint<64>, e : uint<64>)
         last_got = g
         if g != e
-            mismatches = mismatches + 1
+            mismatches = (mismatches + 1).trunc<32>()
         end if
-    end audit
+    end function audit
 end scoreboard Auditor
 
 testbench TbReactive

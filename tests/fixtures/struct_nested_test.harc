@@ -17,9 +17,8 @@
 //   5. Passing the parent struct through a hookable transactor method
 //      by value (`drv.run_for(sc)` reads `sc.expected.count` inside).
 //
-// Uses only the v1-supported surface (native nested structs are valid
-// HARC), so the same file passes under `--codegen v1` and
-// `--codegen tbir`; the equivalence harness trace-diffs the two.
+// The TB-IR regression sweep runs the fixture and pins nested-record
+// behavior with the assertions below.
 
 domain SysDomain
   freq_mhz: 100
@@ -83,7 +82,7 @@ impl StructNestedTest for StructNestedTb
         // Three scenarios of increasing length (1, 2, 3 ticks). Each
         // builds a nested descriptor expectation, verifies the nested
         // reads/writes/copies, then runs it through the hookable method.
-        let total = 0
+        let total : uint<64> = 0
         for i in 0 .. 2
             let sc : Scenario
             // Nested defaults re-run on every construction.
@@ -123,7 +122,7 @@ impl StructNestedTest for StructNestedTb
             assert sc2.trigger_mask == 5
                 else fail("sc[${i}]: copy lost top-level field")
 
-            total = total + sc.expected.count
+            total = (total + sc.expected.count).trunc<64>()
             // Mirror the nested count into a top-level field (nested read
             // in test scope), then pass the parent struct (nested
             // descriptor and all) by value through the hookable method,

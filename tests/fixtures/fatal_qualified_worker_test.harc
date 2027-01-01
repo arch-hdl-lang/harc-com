@@ -1,0 +1,55 @@
+domain SysDomain
+  freq_mhz: 100
+end domain SysDomain
+
+// #945: two actor schedulers must complete shutdown after one raises fatal.
+bus TlmMemBus
+    tlm_method read(addr: uint<8>) -> uint<32>: blocking;
+end bus TlmMemBus
+
+transactor CountingTarget bound to TlmMemBus
+    calls : uint<32> default 0
+
+    thread bus.read(addr: uint<8>)
+        if addr == 5
+            log(fatal, "fatal raised from worker")
+        end if
+        calls = 1
+        return 0
+    end thread
+end transactor CountingTarget
+
+testbench MultiTargetTb
+    dut : TlmDualReadInitiator
+end testbench MultiTargetTb
+
+impl MultiTargetTest for MultiTargetTb
+    clock clk = SysDomain
+    let left_bus  : TlmMemBus = bind dut with {
+        read.req_valid: "left_read_req_valid",
+        read.req_ready: "left_read_req_ready",
+        read.addr:      "left_read_addr",
+        read.rsp_valid: "left_read_rsp_valid",
+        read.rsp_ready: "left_read_rsp_ready",
+        read.rsp_data:  "left_read_rsp_data"
+    }
+    let right_bus : TlmMemBus = bind dut with {
+        read.req_valid: "right_read_req_valid",
+        read.req_ready: "right_read_req_ready",
+        read.addr:      "right_read_addr",
+        read.rsp_valid: "right_read_rsp_valid",
+        read.rsp_ready: "right_read_rsp_ready",
+        read.rsp_data:  "right_read_rsp_data"
+    }
+    let left  : CountingTarget passive = bind left_bus
+    let right : CountingTarget passive = bind right_bus
+
+    run
+        dut.rst = 1
+        wait 2 cycles
+        dut.rst = 0
+
+        wait 40 cycles on clk
+        log(info, "UNREACHABLE run")
+    end run
+end impl MultiTargetTest

@@ -408,12 +408,12 @@ testbench RuntimeCellTb
     service_hits : uint<16> default 0
 
     on 1 cycles phase post_eval
-        service_hits = service_hits + 1
+        service_hits = (service_hits + 1).resize<16>()
         log(info, "TB_PERIODIC")
     end on
 
     on dut.q != 0
-        service_hits = service_hits + 10
+        service_hits = (service_hits + 10).resize<16>()
         log(info, "TB_EDGE")
     end on
 end testbench RuntimeCellTb
@@ -506,19 +506,19 @@ agent LifecycleCell
     end function arm
 
     on 1 cycles phase post_eval
-        periodic_hits = periodic_hits + 1
+        periodic_hits = (periodic_hits + 1).resize<16>()
         log(info, "CELL_PERIODIC=${marker}:${periodic_hits}")
     end on
 
     on armed != 0
-        edge_hits = edge_hits + 1
+        edge_hits = (edge_hits + 1).resize<16>()
         log(info, "CELL_EDGE=${marker}:${edge_hits}")
     end on
 
     watchdog
         period 1 cycles
         max_idle 100 cycles
-        watchdog_hits = watchdog_hits + 1
+        watchdog_hits = (watchdog_hits + 1).resize<16>()
         log(info, "CELL_WATCHDOG=${marker}:${watchdog_hits}")
     end watchdog
 end agent LifecycleCell
@@ -564,11 +564,11 @@ agent HookCell
     _harc_hook_bump_post : uint<16> default 43
 
     hookable bump(delta: uint<16>)
-        value = value + delta
+        value = (value + delta).resize<16>()
     end bump
 
     hookable touch()
-        value = value + 1
+        value = (value + 1).resize<16>()
     end touch
 
     function arm()
@@ -576,7 +576,7 @@ agent HookCell
     end function arm
 
     on armed != 0
-        edge_hits = edge_hits + 1
+        edge_hits = (edge_hits + 1).resize<16>()
     end on
 end agent HookCell
 
@@ -592,15 +592,15 @@ impl HookIsolation for HookIsolationTb
     run
         let offset : uint<16> = 3
         on left.bump pre
-            observed = observed + delta + offset
+            observed = (observed + delta + offset).resize<16>()
             log(info, "LEFT_PRE=${observed}")
         end on
         on left.bump post
-            observed = observed + 10
+            observed = (observed + 10).resize<16>()
             log(info, "LEFT_POST=${observed}")
         end on
         on left.touch pre
-            observed = observed + 100
+            observed = (observed + 100).resize<16>()
             log(info, "LEFT_TOUCH=${observed}")
         end on
         right.bump(4)
@@ -654,7 +654,7 @@ impl ZHookFatal for HookIsolationTb
     run
         let offset : uint<16> = 77
         on left.bump pre
-            observed = observed + delta + offset
+            observed = (observed + delta + offset).resize<16>()
             log(error, "UNREACHABLE_FATAL_HOOK=${observed}")
         end on
         log(fatal, "EXPECTED_HOOK_FATAL")
@@ -677,7 +677,7 @@ scoreboard EventSinkCell
     total : uint<16> default 0
 
     hookable accept(value: uint<16>)
-        total = total + value
+        total = (total + value).resize<16>()
         log(info, "EVENT_ACCEPT=${value}:${total}")
     end accept
 end scoreboard EventSinkCell
@@ -687,7 +687,7 @@ agent EventRelayCell
     total : uint<16> default 0
 
     on incoming(value)
-        total = total + value
+        total = (total + value).resize<16>()
         log(info, "EVENT_RELAY=${value}:${total}")
     end on
 end agent EventRelayCell
@@ -737,7 +737,7 @@ agent DurableCell
     total : uint<16> default 0
 
     function add(value: uint<16>)
-        total = total + value
+        total = (total + value).resize<16>()
     end function add
 
     hookable sample()
@@ -751,7 +751,7 @@ testbench PersistentCaptureTb
     hits : uint<16> default 0
 
     function bump()
-        hits = hits + 1
+        hits = (hits + 1).resize<16>()
     end function bump
 end testbench PersistentCaptureTb
 
@@ -780,7 +780,7 @@ impl PersistentCapture for PersistentCaptureTb
         on 1 cycles
             let values = DurableValues(3)
             for value in values
-                cell.add(dut.q.zext<16>() + value)
+                cell.add((dut.q.zext<16>() + value).trunc<16>())
             end for
             bump()
             log(info, "PERSISTENT_TICK=${dut.q}:${hits}")
@@ -805,11 +805,11 @@ agent HookBindingsCell
     total : uint<16> default 0
 
     hookable fire(delta: uint<8>)
-        total = total + delta
+        total = (total + delta).resize<16>()
     end fire
 
     function add(delta: uint<16>)
-        total = total + delta
+        total = (total + delta).resize<16>()
     end function add
 end agent HookBindingsCell
 
@@ -819,7 +819,7 @@ testbench HookBindingsTb
     total : uint<16> default 0
 
     function bump(delta: uint<16>)
-        total = total + delta
+        total = (total + delta).resize<16>()
     end function bump
 
     on 1 cycles phase post_eval
@@ -876,7 +876,7 @@ testbench RuntimeCellNameTb
     ticks : uint<8> default 0
 
     on 1 cycles
-        ticks = ticks + 1
+        ticks = (ticks + 1).resize<8>()
     end on
 end testbench RuntimeCellNameTb
 
@@ -887,8 +887,8 @@ impl RuntimeCellNames for RuntimeCellNameTb
         let _harc_opaque_state : uint<8> = 5
         _harc_runtime_cells.value = runtime_cells
         _harc_run_state.value = _harc_opaque_state
-        _last_in_cycle = _last_in_cycle + 1
-        _last_out_cycle = _last_out_cycle + 1
+        _last_in_cycle = (_last_in_cycle + 1).resize<8>()
+        _last_out_cycle = (_last_out_cycle + 1).resize<8>()
         wait 2 cycles
         assert _harc_runtime_cells.value == 4 else fail("runtime-cell member collision")
         assert _harc_run_state.value == 5 else fail("run-state member collision")
@@ -904,7 +904,7 @@ const COMMON_COMPONENT_METHODS_TESTBENCH: &str = r#"
 agent Counter
     value : uint<16> default 1
     hookable bump(delta: uint<16>) -> uint<16>
-        value = value + delta
+        value = (value + delta).resize<16>()
         return value
     end bump
 end agent Counter
@@ -919,7 +919,7 @@ env CounterPair
         assert left.value == left_before else fail("component parameter aliased receiver")
         let left_value = left.bump(left_delta)
         let right_value = right.bump(right_delta)
-        return left_value + right_value
+        return (left_value + right_value).resize<16>()
     end function sum_after
     function bump_copy(model: Counter, delta: uint<16>) -> uint<16>
         return model.bump(delta)
@@ -958,7 +958,7 @@ transaction Beat
 end transaction Beat
 
 function combine(first: uint<16>, second: uint<16>) -> uint<32>
-    return first * 1000 + second
+    return (first * 1000 + second).resize<32>()
 end function combine
 
 testbench MethodTb
@@ -971,7 +971,7 @@ testbench MethodTb
     end function ordered
 
     hookable later(delta: uint<16>) -> uint<16>
-        count = count + delta
+        count = (count + delta).resize<16>()
         return count
     end later
 
@@ -981,7 +981,7 @@ testbench MethodTb
 
     function save(beat: Beat) -> uint<16>
         saved = beat
-        saved.value = saved.value + 1
+        saved.value = (saved.value + 1).resize<16>()
         return saved.value
     end function save
 
@@ -1050,7 +1050,7 @@ tseq PureValues(seed: uint<8>) -> TSeq<uint<16>>
 end tseq PureValues
 
 tseq TimedValues(ctx: uint<8>) -> TSeq<uint<16>>
-    wait 1 cycle
+    wait 1ps
     yield ctx.zext<16>()
 end tseq TimedValues
 
@@ -1059,7 +1059,7 @@ agent TimingAgent
 
     function wall(delta: uint<16>) -> uint<16>
         wait 1ps
-        total = total + delta
+        total = (total + delta).resize<16>()
         return total
     end function wall
 
@@ -1069,13 +1069,13 @@ agent TimingAgent
 
     function from_tseqs(seed: uint<8>) -> uint<16>
         let pure = PureValues(seed)
-        let timed = TimedValues(seed + 1)
+        let timed = TimedValues((seed + 1).trunc<8>())
         let result : uint<16> = 0
         for value in pure
-            result = result + value
+            result = (result + value).resize<16>()
         end for
         for value in timed
-            result = result + value
+            result = (result + value).resize<16>()
         end for
         return result
     end function from_tseqs
@@ -1088,7 +1088,7 @@ testbench TimingTb
 
     function wall(delta: uint<16>) -> uint<16>
         wait 1ps
-        total = total + delta
+        total = (total + delta).resize<16>()
         return total
     end function wall
 
@@ -1098,13 +1098,13 @@ testbench TimingTb
 
     function from_tseqs(seed: uint<8>) -> uint<16>
         let pure = PureValues(seed)
-        let timed = TimedValues(seed + 1)
+        let timed = TimedValues((seed + 1).trunc<8>())
         let result : uint<16> = 0
         for value in pure
-            result = result + value
+            result = (result + value).resize<16>()
         end for
         for value in timed
-            result = result + value
+            result = (result + value).resize<16>()
         end for
         return result
     end function from_tseqs
@@ -1126,7 +1126,7 @@ impl CommonMethodTiming for TimingTb
         assert tb_helper == 11 else fail("testbench helper wait")
         assert component_tseq == 27 else fail("component tseq")
         assert tb_tseq == 35 else fail("testbench tseq")
-        assert cycle_count == before + 4 else fail("method timing cycle count")
+        assert cycle_count == before + 2 else fail("method timing cycle count")
         log(info, "METHOD_TIMING_RESULT=${cycle_count}")
     end run
 end impl CommonMethodTiming
@@ -1140,7 +1140,7 @@ end transaction HookBeat
 agent HookCounter
     value : uint<16> default 0
     hookable bump(delta: uint<16>)
-        value = value + delta
+        value = (value + delta).resize<16>()
     end bump
 end agent HookCounter
 
@@ -1152,11 +1152,11 @@ end testbench HookStateTb
 
 impl HookRecordState for HookStateTb
     on counter.bump pre
-        saved.value = saved.value + delta
+        saved.value = (saved.value + delta).resize<16>()
     end on
 
     on counter.bump post
-        saved.value = saved.value + 10
+        saved.value = (saved.value + 10).resize<16>()
     end on
 
     clock clk = 10ns
@@ -1185,14 +1185,14 @@ agent ReceiverCell
     board : ReceiverBoard
 
     function bump(ctx: uint<16>) -> uint<16>
-        value = value + ctx
-        board.count = board.count + 1
+        value = (value + ctx).resize<16>()
+        board.count = (board.count + 1).resize<16>()
         let beat : ReceiverBeat
         beat.value = value
         board.pending.push(beat)
         let observed = board.pending.pop()
         assert observed.value == value else fail("component scoreboard queue")
-        return value + board.count
+        return (value + board.count).resize<16>()
     end function bump
 end agent ReceiverCell
 
@@ -1215,9 +1215,9 @@ testbench ReceiverTb
     board : ReceiverBoard
 
     function invoke(_harc_tb_component_receiver: uint<16>) -> uint<16>
-        board.count = board.count + 1
+        board.count = (board.count + 1).resize<16>()
         let result = receiver.copied_bump(_harc_tb_component_receiver)
-        return result + board.count
+        return (result + board.count).resize<16>()
     end function invoke
 
     function local_collision(delta: uint<16>) -> uint<16>
@@ -1271,9 +1271,9 @@ testbench LogicalOrderTb
 
     function read_pair(addr: uint<8>) -> uint<32>
         let first = fork mem.read_ooo(addr)
-        let second = fork mem.read_ooo(addr + 1)
+        let second = fork mem.read_ooo((addr + 1).trunc<8>())
         join_all
-        return first + second
+        return (first + second).resize<32>()
     end function read_pair
 end testbench LogicalOrderTb
 
@@ -1369,7 +1369,7 @@ covergroup StateCov @(posedge dut.clk)
 end covergroup StateCov
 
 function plus_one(x: uint<8>) -> uint<8>
-    return x + 1
+    return (x + 1).resize<8>()
 end function plus_one
 
 function widen_plus_one(x: uint<8>) -> uint<130>
@@ -1394,7 +1394,7 @@ tseq ForwardTimed(seed: uint<8>) -> TSeq<uint<16>>
     end for
 end tseq ForwardTimed
 
-tseq CopyScalarValues(values: TSeq<uint<32>>) -> TSeq<uint<32>>
+tseq CopyScalarValues(values: TSeq<uint<16>>) -> TSeq<uint<16>>
     for value in values
         yield value
     end for
@@ -1442,7 +1442,7 @@ impl SharedTypesA for SharedTypesTb
         item.lanes[0] = 9
         item.lanes[1] = 11
         sb.pending.push(item)
-        sb.writes = sb.writes + 1
+        sb.writes = (sb.writes + 1).resize<16>()
         _tb.last = sb.pending.pop()
         let raw_record_values = RecordValues(5)
         let record_values = CopyRecordValues(raw_record_values)
@@ -1453,18 +1453,18 @@ impl SharedTypesA for SharedTypesTb
         for echoed_value in echoed_values
             assert echoed_value.wide == 5 else fail("record parameter value")
         end for
-        count = count + 1
+        count = (count + 1).resize<16>()
         pending_values.push(13)
         let queued = pending_values.pop()
         let raw_values = ForwardPure(5)
         let copied_values = CopyScalarValues(raw_values)
         let before = cycle_count
         let ys = ForwardTimed(6)
-        let pure_value = 0
+        let pure_value : uint<64> = 0
         for value in copied_values
             pure_value = value
         end for
-        let timed_value = 0
+        let timed_value : uint<64> = 0
         for value in ys
             timed_value = value
         end for
@@ -1487,7 +1487,7 @@ impl SharedTypesB for SharedTypesTb
     clock clk = CommonDomain
     run
         let values = PureValues(9)
-        let observed = 0
+        let observed : uint<64> = 0
         for value in values
             observed = value
         end for
@@ -1504,6 +1504,7 @@ const SEQUENTIAL_REGISTRY: &str = r#"#include "sequence__suite_api.hpp"
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <sys/stat.h>
 #ifdef HARC_TEST_VALIDATE_FST
 #include "gtkwave/fstapi.h"
 #endif
@@ -1637,13 +1638,28 @@ static int invoke_body(
 }
 
 static bool artifact_is_closed(const std::filesystem::path& expected) {
+    struct stat expected_stat;
+    if (::stat(expected.c_str(), &expected_stat) != 0) return false;
+    std::filesystem::path fd_root = "/proc/self/fd";
+    if (!std::filesystem::exists(fd_root)) fd_root = "/dev/fd";
     std::error_code error;
-    for (const auto& entry : std::filesystem::directory_iterator("/proc/self/fd", error)) {
-        auto target = std::filesystem::read_symlink(entry.path(), error);
-        if (!error && target == expected) return false;
-        error.clear();
+    std::filesystem::directory_iterator entry(fd_root, error);
+    std::filesystem::directory_iterator end;
+    if (error) return false;
+    while (entry != end) {
+        std::string name = entry->path().filename().string();
+        char* tail = nullptr;
+        long descriptor = std::strtol(name.c_str(), &tail, 10);
+        if (tail != name.c_str() && *tail == '\0' && descriptor >= 0) {
+            struct stat descriptor_stat;
+            if (::fstat(static_cast<int>(descriptor), &descriptor_stat) == 0
+                && descriptor_stat.st_dev == expected_stat.st_dev
+                && descriptor_stat.st_ino == expected_stat.st_ino) return false;
+        }
+        entry.increment(error);
+        if (error) return false;
     }
-    return !error;
+    return true;
 }
 
 static bool finalized_artifacts(
@@ -1672,6 +1688,16 @@ static bool finalized_artifacts(
 int main(int argc, char** argv) {
     if (argc != 2) return 90;
     std::string directory = argv[1];
+
+    auto open_path = std::filesystem::path(directory) / "open_artifact_control.tmp";
+    std::ofstream open_artifact(open_path);
+    if (!open_artifact) return 24;
+    open_artifact << "open";
+    open_artifact.flush();
+    if (artifact_is_closed(open_path)) return 25;
+    open_artifact.close();
+    if (!artifact_is_closed(open_path)) return 26;
+    std::filesystem::remove(open_path);
 
     if (invoke(harc_test_Common17, directory, "same_a") != 0) return 1;
     if (invoke(harc_test_Common17, directory, "same_b") != 0) return 2;
@@ -1973,6 +1999,28 @@ fn write_fixture(dir: &Path) -> (PathBuf, PathBuf) {
     (sv, tb)
 }
 
+/// The test these build helpers' own run executes. Without `--test` /
+/// `HARC_TEST` a multi-test suite now runs every test (spec §10.1); these
+/// helpers only need the build plus the run of the suite's first test in
+/// name order (the dispatcher's former default), and several fixtures carry
+/// deliberately failing tests that their callers run explicitly later.
+fn first_test_name(tb: &Path) -> String {
+    let source = std::fs::read_to_string(tb).expect("read HARC fixture");
+    let mut names: Vec<String> = source
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            match (words.next(), words.next(), words.next()) {
+                (Some("test"), Some(name), None) => Some(name.to_string()),
+                (Some("impl"), Some(name), Some("for")) => Some(name.to_string()),
+                _ => None,
+            }
+        })
+        .collect();
+    names.sort();
+    names.into_iter().next().expect("fixture declares a test")
+}
+
 fn build_common_suite(sv: &Path, tb: &Path, top: &str, outdir: &Path) -> String {
     build_common_suite_with_args(sv, tb, top, outdir, &[])
 }
@@ -1996,6 +2044,7 @@ fn build_common_suite_with_args(
         .arg("--outdir")
         .arg(outdir)
         .env("HARC_SEED", "1")
+        .env("HARC_TEST", first_test_name(tb))
         .output()
         .expect("run TB-IR common build");
     let log = format!(
@@ -2019,6 +2068,7 @@ fn build_common_suite_mt(sv: &Path, tb: &Path, top: &str, outdir: &Path) -> Stri
         .arg("--outdir")
         .arg(outdir)
         .env("HARC_SEED", "1")
+        .env("HARC_TEST", first_test_name(tb))
         .output()
         .expect("run MT TB-IR common build");
     let log = format!(
@@ -2040,6 +2090,7 @@ fn build_self_contained(sv: &Path, tb: &Path, top: &str, outdir: &Path) -> Strin
         .arg("--outdir")
         .arg(outdir)
         .env("HARC_SEED", "1")
+        .env("HARC_TEST", first_test_name(tb))
         .output()
         .expect("run TB-IR self-contained build");
     let log = format!(
@@ -2064,6 +2115,7 @@ fn build_self_contained_mt(sv: &Path, tb: &Path, top: &str, outdir: &Path) -> St
         .arg("--outdir")
         .arg(outdir)
         .env("HARC_SEED", "1")
+        .env("HARC_TEST", first_test_name(tb))
         .output()
         .expect("run MT TB-IR self-contained build");
     let log = format!(
@@ -2094,6 +2146,7 @@ fn build_self_contained_with_param(
         .arg("--outdir")
         .arg(outdir)
         .env("HARC_SEED", "1")
+        .env("HARC_TEST", first_test_name(tb))
         .output()
         .expect("run parameterized TB-IR self-contained build");
     let log = format!(
@@ -2126,6 +2179,7 @@ fn build_common_with_param(
         .arg("--outdir")
         .arg(outdir)
         .env("HARC_SEED", "1")
+        .env("HARC_TEST", first_test_name(tb))
         .output()
         .expect("run parameterized TB-IR common build");
     let log = format!(
@@ -2137,71 +2191,6 @@ fn build_common_with_param(
         output.status.success(),
         "parameterized common build failed:\n{log}"
     );
-    log
-}
-
-fn build_v1(sv: &Path, tb: &Path, top: &str, outdir: &Path) -> String {
-    let output = Command::new(harc_bin())
-        .arg("sim")
-        .arg("--sv")
-        .arg(sv)
-        .arg(tb)
-        .args(["--top", top, "--codegen", "v1"])
-        .arg("--outdir")
-        .arg(outdir)
-        .env("HARC_SEED", "1")
-        .output()
-        .expect("run v1 build");
-    let log = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(output.status.success(), "v1 build failed:\n{log}");
-    log
-}
-
-fn build_v1_common(sv: &Path, tb: &Path, top: &str, outdir: &Path) -> String {
-    let output = Command::new(harc_bin())
-        .arg("sim")
-        .arg("--sv")
-        .arg(sv)
-        .arg(tb)
-        .args(["--top", top, "--codegen", "v1"])
-        .args(["--cpp-split", "tests", "--cpp-split-layout", "common"])
-        .args(["--emit-jobs", "2", "--jobs", "2"])
-        .arg("--outdir")
-        .arg(outdir)
-        .env("HARC_SEED", "1")
-        .output()
-        .expect("run v1 common build");
-    let log = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(output.status.success(), "v1 common build failed:\n{log}");
-    log
-}
-
-fn build_v1_mt(sv: &Path, tb: &Path, top: &str, outdir: &Path) -> String {
-    let output = Command::new(harc_bin())
-        .arg("sim")
-        .arg("--sv")
-        .arg(sv)
-        .arg(tb)
-        .args(["--top", top, "--codegen", "v1", "--mt"])
-        .arg("--outdir")
-        .arg(outdir)
-        .env("HARC_SEED", "1")
-        .output()
-        .expect("run MT v1 build");
-    let log = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(output.status.success(), "MT v1 build failed:\n{log}");
     log
 }
 
@@ -2451,6 +2440,84 @@ fn tbir_common_cli_emits_vcd_fst_and_semantic_trace() {
 }
 
 #[test]
+fn named_clock_wait_preserves_semantic_time_above_u64_in_every_layout() {
+    if !verilator_present() {
+        eprintln!(
+            "SKIP named_clock_wait_preserves_semantic_time_above_u64_in_every_layout: \
+             `verilator` not found"
+        );
+        return;
+    }
+
+    let inputs = fresh_dir("wide_clock_time_inputs");
+    let sv = inputs.join("WideClockTimeTop.sv");
+    let tb = inputs.join("wide_clock_time.harc");
+    std::fs::write(
+        &sv,
+        "module WideClockTimeTop(input logic clk);\nendmodule\n",
+    )
+    .expect("write wide-clock DUT");
+    std::fs::write(
+        &tb,
+        r#"test WideClockTime
+    let dut : WideClockTimeTop
+    clock clk = 9223372036854775806ps
+    run
+        wait 3 cycles on clk
+        log(info, "WIDE_CLOCK_TIME")
+    end run
+end test WideClockTime
+"#,
+    )
+    .expect("write wide-clock test");
+
+    for layout in ["self", "common"] {
+        let outdir = fresh_dir(&format!("wide_clock_time_{layout}"));
+        let trace = outdir.join("semantic.jsonl");
+        let mut command = Command::new(harc_bin());
+        command.arg("sim").arg("--sv").arg(&sv).arg(&tb).args([
+            "--top",
+            "WideClockTimeTop",
+            "--codegen",
+            "tbir",
+        ]);
+        if layout == "common" {
+            command.args(["--cpp-split", "tests", "--cpp-split-layout", "common"]);
+        }
+        let output = command
+            .args(["--record-trace", trace.to_str().expect("UTF-8 trace path")])
+            .arg("--outdir")
+            .arg(&outdir)
+            .env("HARC_SEED", "1")
+            .output()
+            .expect("run wide-clock simulation");
+        assert!(
+            output.status.success(),
+            "{layout} wide-clock simulation failed:\n{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let semantic = std::fs::read_to_string(&trace).expect("read wide-clock trace");
+        let log_line = semantic
+            .lines()
+            .find(|line| line.contains("WIDE_CLOCK_TIME"))
+            .expect("wide-clock log event");
+        let time = log_line
+            .split("\"vcd_time\":")
+            .nth(1)
+            .and_then(|tail| tail.split(',').next())
+            .and_then(|value| value.parse::<u128>().ok())
+            .expect("u128 semantic timestamp");
+        assert!(
+            time > u64::MAX as u128,
+            "{layout} trace wrapped: {log_line}"
+        );
+        let _ = std::fs::remove_dir_all(outdir);
+    }
+    let _ = std::fs::remove_dir_all(inputs);
+}
+
+#[test]
 fn randomize_target_names_compile_and_run_in_every_layout() {
     if !verilator_present() {
         eprintln!(
@@ -2507,13 +2574,9 @@ end test RandomizeNames
     )
     .expect("write randomize-name HARC fixture");
 
-    let v1_out = fresh_dir("randomize_names_v1");
-    let v1_common_out = fresh_dir("randomize_names_v1_common");
     let self_out = fresh_dir("randomize_names_self");
     let common_out = fresh_dir("randomize_names_common");
     for log in [
-        build_v1(&sv, &tb, "RandomizeNamesTop", &v1_out),
-        build_v1_common(&sv, &tb, "RandomizeNamesTop", &v1_common_out),
         build_self_contained(&sv, &tb, "RandomizeNamesTop", &self_out),
         build_common_suite(&sv, &tb, "RandomizeNamesTop", &common_out),
     ] {
@@ -2527,7 +2590,7 @@ end test RandomizeNames
         );
     }
 
-    for path in [inputs, v1_out, v1_common_out, self_out, common_out] {
+    for path in [inputs, self_out, common_out] {
         let _ = std::fs::remove_dir_all(path);
     }
 }
@@ -2557,7 +2620,7 @@ const rng : uint<8> = 4
 const _cells : uint<8> = 5
 
 function ctx(value : uint<8>) -> uint<8>
-    return value + errors + rng + _cells
+    return (value + errors + rng + _cells).resize<8>()
 end function ctx
 
 tseq harc_rng_next() -> TSeq<uint<8>>
@@ -2571,7 +2634,7 @@ test GlobalNameCollision
         let values = harc_rng_next()
         let observed : uint<8> = 0
         for value in values
-            observed = observed + value
+            observed = (observed + value).resize<8>()
         end for
         assert observed == 27
         log(info, "GLOBAL_NAME_COLLISION_OK")
@@ -2581,9 +2644,7 @@ end test GlobalNameCollision
     )
     .expect("write global-name collision HARC fixture");
 
-    let builders: [(&str, fn(&Path, &Path, &str, &Path) -> String); 4] = [
-        ("v1", build_v1),
-        ("v1_common", build_v1_common),
+    let builders: [(&str, fn(&Path, &Path, &str, &Path) -> String); 2] = [
         ("tbir_self", build_self_contained),
         ("tbir_common", build_common_suite),
     ];
@@ -2622,7 +2683,7 @@ fn generated_runtime_binders_do_not_capture_enum_variants_in_every_layout() {
 test EnumNameCollision
     let dut : EnumNameCollisionTop
     run
-        let observed : uint<8> = ctx + errors + rng + _cells
+        let observed : uint<8> = (ctx + errors + rng + _cells).resize<8>()
         assert observed == 6
         log(info, "ENUM_NAME_COLLISION_OK")
     end run
@@ -2631,9 +2692,7 @@ end test EnumNameCollision
     )
     .expect("write enum-name collision HARC fixture");
 
-    let builders: [(&str, fn(&Path, &Path, &str, &Path) -> String); 4] = [
-        ("v1", build_v1),
-        ("v1_common", build_v1_common),
+    let builders: [(&str, fn(&Path, &Path, &str, &Path) -> String); 2] = [
         ("tbir_self", build_self_contained),
         ("tbir_common", build_common_suite),
     ];
@@ -2801,9 +2860,7 @@ end test Stable
             .unwrap_or_else(|| panic!("missing stable-target line:\n{log}"))
             .to_string()
     };
-    let builders: [(&str, fn(&Path, &Path, &str, &Path) -> String); 4] = [
-        ("v1", build_v1),
-        ("v1_common", build_v1_common),
+    let builders: [(&str, fn(&Path, &Path, &str, &Path) -> String); 2] = [
         ("tbir_self", build_self_contained),
         ("tbir_common", build_common_suite),
     ];
@@ -2870,9 +2927,7 @@ end test UniqueAcrossSites
     )
     .expect("write unique-scope HARC fixture");
 
-    let builders: [(&str, fn(&Path, &Path, &str, &Path) -> String); 4] = [
-        ("v1", build_v1),
-        ("v1_common", build_v1_common),
+    let builders: [(&str, fn(&Path, &Path, &str, &Path) -> String); 2] = [
         ("tbir_self", build_self_contained),
         ("tbir_common", build_common_suite),
     ];
@@ -3000,9 +3055,7 @@ end test SequencerUniqueCollision
     )
     .expect("write sequencer unique collision HARC fixture");
 
-    let builders: [(&str, fn(&Path, &Path, &str, &Path) -> String); 4] = [
-        ("v1", build_v1),
-        ("v1_common", build_v1_common),
+    let builders: [(&str, fn(&Path, &Path, &str, &Path) -> String); 2] = [
         ("tbir_self", build_self_contained),
         ("tbir_common", build_common_suite),
     ];
@@ -3113,10 +3166,10 @@ end test AutoCovIds
     .expect("write auto-coverage test fixture");
 
     let mut reference_ids = None;
-    for (layout, common) in [("v1", false), ("self", false), ("common", true)] {
+    for (layout, common) in [("self", false), ("common", true)] {
         let outdir = fresh_dir(&format!("source_qualified_auto_cov_{layout}"));
         let coverage = outdir.join("coverage.jsonl");
-        let codegen = if layout == "v1" { "v1" } else { "tbir" };
+        let codegen = "tbir";
         let mut command = Command::new(harc_bin());
         command
             .arg("sim")
@@ -3179,14 +3232,12 @@ fn tbir_common_solver_state_is_fresh_across_same_seed_same_process_runs() {
 
     let inputs = fresh_dir("solver_state_inputs");
     let self_out = fresh_dir("solver_state_self");
-    let v1_out = fresh_dir("solver_state_v1");
     let outdir = fresh_dir("solver_state_output");
     let sv = inputs.join("TbirCommonReg.sv");
     let tb = inputs.join("solver_state.harc");
     std::fs::write(&sv, DUT).expect("write DUT fixture");
     std::fs::write(&tb, SOLVER_STATE_TESTBENCH).expect("write solver-state fixture");
     build_self_contained(&sv, &tb, "TbirCommonReg", &self_out);
-    build_v1(&sv, &tb, "TbirCommonReg", &v1_out);
     build_common_suite(&sv, &tb, "TbirCommonReg", &outdir);
 
     let registry = outdir.join("solver_state__registry.cpp");
@@ -3308,7 +3359,7 @@ fn tbir_common_solver_state_is_fresh_across_same_seed_same_process_runs() {
         }),
         "wide solver value escaped its 130-bit representation: {first_draws:?}"
     );
-    for (layout, layout_out) in [("self", &self_out), ("v1", &v1_out)] {
+    for (layout, layout_out) in [("self", &self_out)] {
         let trace = layout_out.join(format!("{layout}.jsonl"));
         let run = Command::new(layout_out.join("obj_dir/VTbirCommonReg"))
             .args(["--test", "SolverState"])
@@ -3364,7 +3415,6 @@ fn tbir_common_solver_state_is_fresh_across_same_seed_same_process_runs() {
 
     let _ = std::fs::remove_dir_all(inputs);
     let _ = std::fs::remove_dir_all(self_out);
-    let _ = std::fs::remove_dir_all(v1_out);
     let _ = std::fs::remove_dir_all(outdir);
 }
 
@@ -3379,14 +3429,12 @@ fn tbir_common_coverage_json_is_owned_and_closed_per_run() {
 
     let inputs = fresh_dir("coverage_state_inputs");
     let self_out = fresh_dir("coverage_state_self");
-    let v1_out = fresh_dir("coverage_state_v1");
     let outdir = fresh_dir("coverage_state_output");
     let sv = inputs.join("TbirCommonReg.sv");
     let tb = inputs.join("coverage_state.harc");
     std::fs::write(&sv, DUT).expect("write DUT fixture");
     std::fs::write(&tb, COVERAGE_STATE_TESTBENCH).expect("write coverage-state fixture");
     build_self_contained(&sv, &tb, "TbirCommonReg", &self_out);
-    build_v1(&sv, &tb, "TbirCommonReg", &v1_out);
     build_common_suite(&sv, &tb, "TbirCommonReg", &outdir);
 
     let registry = outdir.join("coverage_state__registry.cpp");
@@ -3421,7 +3469,7 @@ fn tbir_common_coverage_json_is_owned_and_closed_per_run() {
         "coverage-state run failed:\n{run_log}"
     );
 
-    for (layout, layout_out) in [("self", &self_out), ("v1", &v1_out)] {
+    for (layout, layout_out) in [("self", &self_out)] {
         let coverage = layout_out.join(format!("{layout}.coverage.jsonl"));
         let run = Command::new(layout_out.join("obj_dir/VTbirCommonReg"))
             .args(["--test", "CoverageState"])
@@ -3459,15 +3507,8 @@ fn tbir_common_coverage_json_is_owned_and_closed_per_run() {
             .expect("read self-contained coverage report"),
         "self-contained coverage JSON differs from common"
     );
-    assert_eq!(
-        first,
-        std::fs::read_to_string(v1_out.join("v1.coverage.jsonl")).expect("read v1 coverage report"),
-        "v1 coverage JSON differs from common"
-    );
-
     let _ = std::fs::remove_dir_all(inputs);
     let _ = std::fs::remove_dir_all(self_out);
-    let _ = std::fs::remove_dir_all(v1_out);
     let _ = std::fs::remove_dir_all(outdir);
 }
 
@@ -3483,20 +3524,14 @@ fn tbir_common_hook_triggered_coverage_json_matches_all_layouts() {
 
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let self_out = fresh_dir("hook_coverage_self");
-    let v1_out = fresh_dir("hook_coverage_v1");
     let common_out = fresh_dir("hook_coverage_common");
     let sv = root.join("tests/dut/top_counter.sv");
     let tb = root.join("tests/fixtures/component_early_return_post_cover_test.harc");
     build_self_contained(&sv, &tb, "Top", &self_out);
-    build_v1(&sv, &tb, "Top", &v1_out);
     build_common_suite(&sv, &tb, "Top", &common_out);
 
     let mut reports = Vec::new();
-    for (layout, outdir) in [
-        ("self", &self_out),
-        ("v1", &v1_out),
-        ("common", &common_out),
-    ] {
+    for (layout, outdir) in [("self", &self_out), ("common", &common_out)] {
         let coverage = outdir.join(format!("{layout}.coverage.jsonl"));
         let run = Command::new(outdir.join("obj_dir/VTop"))
             .args(["--test", "EarlyReturnTest"])
@@ -3517,15 +3552,16 @@ fn tbir_common_hook_triggered_coverage_json_matches_all_layouts() {
         );
         reports.push(std::fs::read_to_string(coverage).expect("read hook coverage report"));
     }
-    assert_eq!(reports[0], reports[1], "v1 hook coverage JSON differs");
-    assert_eq!(reports[0], reports[2], "common hook coverage JSON differs");
+    assert_eq!(
+        reports[0], reports[1],
+        "common hook coverage JSON differs from self-contained TBIR"
+    );
     assert_eq!(reports[0].matches("\"type\":\"covergroup\"").count(), 1);
     assert_eq!(reports[0].matches("\"type\":\"coverpoint_bin\"").count(), 2);
     assert!(!reports[0].contains("\"type\":\"cross\""));
     assert!(!reports[0].contains("\"type\":\"cross_bin\""));
 
     let _ = std::fs::remove_dir_all(self_out);
-    let _ = std::fs::remove_dir_all(v1_out);
     let _ = std::fs::remove_dir_all(common_out);
 }
 
@@ -3678,7 +3714,7 @@ fn common_extern_signature_change_rejects_optimized_stale_capsule_in_both_backen
     let sv = root.join("tests/dut/top_counter.sv");
     let tb = inputs.join("extern_sig.harc");
     let reference = inputs.join("extern_impl.cpp");
-    for codegen in ["tbir", "v1"] {
+    for codegen in ["tbir"] {
         let outdir = fresh_dir(&format!("extern_signature_output_{codegen}"));
         let build = |two_args: bool, common: bool, build_out: &Path| {
             let declaration = if two_args {
@@ -5360,8 +5396,8 @@ fn tbir_common_testbench_methods_compile_once_and_match_self_contained() {
         "uint64_t MethodTb_ordered(",
         "Beat MethodTb_mirror(",
         "uint64_t MethodTb_save(",
-        "uint64_t MethodTb_lazy_take(",
-        "uint64_t MethodTb_lazy_skip_or(",
+        "bool MethodTb_lazy_take(",
+        "bool MethodTb_lazy_skip_or(",
         "uint64_t MethodTb_lazy_choose(",
     ] {
         assert_eq!(
@@ -5463,7 +5499,7 @@ fn tbir_common_method_timing_and_tseq_calls_match_self_contained() {
             String::from_utf8_lossy(&result.stderr)
         );
         assert!(result.status.success(), "{layout} run failed:\n{log}");
-        assert!(log.contains("METHOD_TIMING_RESULT=4"), "{layout}:\n{log}");
+        assert!(log.contains("METHOD_TIMING_RESULT=2"), "{layout}:\n{log}");
         assert!(log.contains("ALL TESTS PASSED"), "{layout}:\n{log}");
     }
     assert_eq!(
@@ -5656,10 +5692,10 @@ fn tbir_common_declared_component_scoreboard_and_copy_state_match_self_contained
 }
 
 #[test]
-fn canonical_testbench_tlm_binding_order_matches_v1_and_common() {
+fn canonical_testbench_tlm_binding_order_matches_common_layout() {
     if !verilator_present() {
         eprintln!(
-            "SKIP canonical_testbench_tlm_binding_order_matches_v1_and_common: \
+            "SKIP canonical_testbench_tlm_binding_order_matches_common_layout: \
              `verilator` not found"
         );
         return;
@@ -5667,7 +5703,6 @@ fn canonical_testbench_tlm_binding_order_matches_v1_and_common() {
 
     let inputs = fresh_dir("tlm_binding_order_inputs");
     let tbir_out = fresh_dir("tlm_binding_order_tbir");
-    let v1_out = fresh_dir("tlm_binding_order_v1");
     let common_out = fresh_dir("tlm_binding_order_common");
     let sv = inputs.join("TlmMemory.sv");
     let tb = inputs.join("tlm_binding_order.harc");
@@ -5679,7 +5714,6 @@ fn canonical_testbench_tlm_binding_order_matches_v1_and_common() {
     std::fs::write(&tb, TESTBENCH_TLM_BINDING_ORDER_TESTBENCH).expect("write logical TLM fixture");
 
     build_self_contained(&sv, &tb, "TlmMemory", &tbir_out);
-    build_v1(&sv, &tb, "TlmMemory", &v1_out);
     build_common_suite(&sv, &tb, "TlmMemory", &common_out);
 
     for test in ["LogicalOrderA", "LogicalOrderB"] {
@@ -5694,13 +5728,8 @@ fn canonical_testbench_tlm_binding_order_matches_v1_and_common() {
                 .unwrap_or_else(|error| panic!("run {test} in {tag}: {error}"))
         };
         let tbir_run = run(&tbir_out, &format!("tbir_{test}"));
-        let v1_run = run(&v1_out, &format!("v1_{test}"));
         let common_run = run(&common_out, &format!("common_{test}"));
-        for (layout, result) in [
-            ("TB-IR", &tbir_run),
-            ("v1", &v1_run),
-            ("common", &common_run),
-        ] {
+        for (layout, result) in [("TB-IR", &tbir_run), ("common", &common_run)] {
             let log = format!(
                 "{}{}",
                 String::from_utf8_lossy(&result.stdout),
@@ -5711,11 +5740,6 @@ fn canonical_testbench_tlm_binding_order_matches_v1_and_common() {
         }
         assert_eq!(
             std::fs::read(tbir_out.join(format!("tbir_{test}.jsonl"))).unwrap(),
-            std::fs::read(v1_out.join(format!("v1_{test}.jsonl"))).unwrap(),
-            "v1/TB-IR trace mismatch for {test}"
-        );
-        assert_eq!(
-            std::fs::read(tbir_out.join(format!("tbir_{test}.jsonl"))).unwrap(),
             std::fs::read(common_out.join(format!("common_{test}.jsonl"))).unwrap(),
             "common/TB-IR trace mismatch for {test}"
         );
@@ -5723,7 +5747,6 @@ fn canonical_testbench_tlm_binding_order_matches_v1_and_common() {
 
     let _ = std::fs::remove_dir_all(inputs);
     let _ = std::fs::remove_dir_all(tbir_out);
-    let _ = std::fs::remove_dir_all(v1_out);
     let _ = std::fs::remove_dir_all(common_out);
 }
 
@@ -5739,7 +5762,6 @@ fn divergent_testbench_tlm_adapters_preserve_blocking_and_reverse_ooo_results() 
 
     let inputs = fresh_dir("divergent_tlm_inputs");
     let self_out = fresh_dir("divergent_tlm_self");
-    let v1_out = fresh_dir("divergent_tlm_v1");
     let common_out = fresh_dir("divergent_tlm_common");
     let sv = inputs.join("DualTlmMemory.sv");
     let tb = inputs.join("divergent_tlm.harc");
@@ -5879,15 +5901,15 @@ testbench DivergentTlmTb
 
     function read_pair(addr: uint<8>) -> uint<32>
         let first = fork mem.read_ooo(addr)
-        let second = fork mem.read_ooo(addr + 1)
+        let second = fork mem.read_ooo((addr + 1).trunc<8>())
         join_all
-        return first + second
+        return (first + second).resize<32>()
     end function read_pair
 
     function read_all(addr: uint<8>) -> uint<32>
         let direct = read_once(addr)
-        let pair = read_pair(addr + 1)
-        return direct + pair
+        let pair = read_pair((addr + 1).trunc<8>())
+        return (direct + pair).resize<32>()
     end function read_all
 end testbench DivergentTlmTb
 
@@ -5943,7 +5965,6 @@ end impl DivergentTlmB
     .expect("write divergent TLM HARC fixture");
 
     build_self_contained(&sv, &tb, "DualTlmMemory", &self_out);
-    build_v1(&sv, &tb, "DualTlmMemory", &v1_out);
     build_common_suite(&sv, &tb, "DualTlmMemory", &common_out);
     let runtime = std::fs::read_to_string(common_out.join("divergent_tlm__runtime.cpp"))
         .expect("read divergent TLM runtime");
@@ -5967,13 +5988,8 @@ end impl DivergentTlmB
                 .unwrap_or_else(|error| panic!("run {test} in {tag}: {error}"))
         };
         let self_run = run(&self_out, &format!("self_{test}"));
-        let v1_run = run(&v1_out, &format!("v1_{test}"));
         let common_run = run(&common_out, &format!("common_{test}"));
-        for (layout, result) in [
-            ("self-contained", &self_run),
-            ("v1", &v1_run),
-            ("common", &common_run),
-        ] {
+        for (layout, result) in [("self-contained", &self_run), ("common", &common_run)] {
             let log = format!(
                 "{}{}",
                 String::from_utf8_lossy(&result.stdout),
@@ -5983,15 +5999,12 @@ end impl DivergentTlmB
             assert!(log.contains("DIVERGENT_TLM="), "{layout} {test}:\n{log}");
         }
         let self_trace = std::fs::read(self_out.join(format!("self_{test}.jsonl"))).unwrap();
-        let v1_trace = std::fs::read(v1_out.join(format!("v1_{test}.jsonl"))).unwrap();
         let common_trace = std::fs::read(common_out.join(format!("common_{test}.jsonl"))).unwrap();
-        assert_eq!(self_trace, v1_trace, "v1 trace mismatch for {test}");
         assert_eq!(self_trace, common_trace, "common trace mismatch for {test}");
     }
 
     let _ = std::fs::remove_dir_all(inputs);
     let _ = std::fs::remove_dir_all(self_out);
-    let _ = std::fs::remove_dir_all(v1_out);
     let _ = std::fs::remove_dir_all(common_out);
 }
 
@@ -6136,10 +6149,8 @@ fn qualified_clock_wait_services_passive_target_in_all_layouts() {
     let inputs = fresh_dir("qualified_wait_target_inputs");
     let sv = inputs.join("QualifiedWaitTargetTop.sv");
     let tb = inputs.join("qualified_wait_target.harc");
-    let v1_out = fresh_dir("qualified_wait_target_v1");
     let self_out = fresh_dir("qualified_wait_target_self");
     let common_out = fresh_dir("qualified_wait_target_common");
-    let v1_mt_out = fresh_dir("qualified_wait_target_v1_mt");
     let self_mt_out = fresh_dir("qualified_wait_target_self_mt");
     let common_mt_out = fresh_dir("qualified_wait_target_common_mt");
     std::fs::write(
@@ -6213,7 +6224,7 @@ end bus WaitBus
 transactor WaitTarget bound to WaitBus
     thread bus.read(addr: uint<8>)
         wait 1 cycle
-        return 0x100 + addr
+        return (0x100 + addr).resize<32>()
     end thread
 end transactor WaitTarget
 
@@ -6256,17 +6267,13 @@ end impl QualifiedWaitTargetTest
     )
     .expect("write qualified-wait target test");
 
-    build_v1(&sv, &tb, "QualifiedWaitTargetTop", &v1_out);
     build_self_contained(&sv, &tb, "QualifiedWaitTargetTop", &self_out);
     build_common_suite(&sv, &tb, "QualifiedWaitTargetTop", &common_out);
-    build_v1_mt(&sv, &tb, "QualifiedWaitTargetTop", &v1_mt_out);
     build_self_contained_mt(&sv, &tb, "QualifiedWaitTargetTop", &self_mt_out);
     build_common_suite_mt(&sv, &tb, "QualifiedWaitTargetTop", &common_mt_out);
     for (layout, outdir, tag) in [
-        ("v1", &v1_out, "v1"),
         ("self-contained", &self_out, "self"),
         ("common", &common_out, "common"),
-        ("v1-mt", &v1_mt_out, "v1_mt"),
         ("self-contained-mt", &self_mt_out, "self_mt"),
         ("common-mt", &common_mt_out, "common_mt"),
     ] {
@@ -6295,18 +6302,8 @@ end impl QualifiedWaitTargetTest
     let self_trace = std::fs::read(self_out.join("self.jsonl")).unwrap();
     assert_eq!(
         self_trace,
-        std::fs::read(v1_out.join("v1.jsonl")).unwrap(),
-        "v1 qualified-wait target trace mismatch"
-    );
-    assert_eq!(
-        self_trace,
         std::fs::read(common_out.join("common.jsonl")).unwrap(),
         "common qualified-wait target trace mismatch"
-    );
-    assert_eq!(
-        self_trace,
-        std::fs::read(v1_mt_out.join("v1_mt.jsonl")).unwrap(),
-        "MT v1 qualified-wait target trace mismatch"
     );
     assert_eq!(
         self_trace,
@@ -6320,10 +6317,8 @@ end impl QualifiedWaitTargetTest
     );
 
     let _ = std::fs::remove_dir_all(inputs);
-    let _ = std::fs::remove_dir_all(v1_out);
     let _ = std::fs::remove_dir_all(self_out);
     let _ = std::fs::remove_dir_all(common_out);
-    let _ = std::fs::remove_dir_all(v1_mt_out);
     let _ = std::fs::remove_dir_all(self_mt_out);
     let _ = std::fs::remove_dir_all(common_mt_out);
 }
@@ -6642,12 +6637,39 @@ fn tbir_common_mt_target_workers_are_selected_run_owned_and_torn_down() {
     );
     let runtime = std::fs::read_to_string(common_out.join("tlm_target_thread_test__runtime.cpp"))
         .expect("read MT common runtime");
+    let interface =
+        std::fs::read_to_string(common_out.join("tlm_target_thread_test__suite_api.hpp"))
+            .expect("read MT common interface");
     let capsule = std::fs::read_to_string(
         common_out.join("tlm_target_thread_test__test_TlmTargetThreadTest.cpp"),
     )
     .expect("read MT target capsule");
     assert!(runtime.contains("worker_shutdown"), "{runtime}");
-    assert!(runtime.contains("worker.join()"), "{runtime}");
+    assert!(runtime.contains("actor_worker.join()"), "{runtime}");
+    assert!(!runtime.contains("worker_turn"), "{runtime}");
+    assert_eq!(
+        runtime.matches("std::thread actor_worker").count(),
+        1,
+        "{runtime}"
+    );
+    assert!(
+        runtime.contains("uint64_t remaining = (uint64_t)cycles;"),
+        "{runtime}"
+    );
+    assert!(
+        interface.contains("uint64_t cycle_count = 0;"),
+        "{interface}"
+    );
+    assert!(interface.contains("uint64_t rising_count;"), "{interface}");
+    assert!(
+        interface.contains("unsigned __int128 now_ps = 0;"),
+        "{interface}"
+    );
+    assert!(
+        interface.contains("unsigned __int128 next_edge_ps;"),
+        "{interface}"
+    );
+    assert!(!runtime.contains("rising_count + cycles"), "{runtime}");
     assert!(
         capsule.contains("ctx.actor_schedulers.emplace_back"),
         "{capsule}"
@@ -6771,7 +6793,7 @@ end bus TlmMemBus
 
 transactor TlmMemTarget bound to TlmMemBus
     thread bus.read(addr: uint<8>)
-        return 256 + addr
+        return (256 + addr).resize<32>()
     end thread
 end transactor TlmMemTarget
 
@@ -7269,11 +7291,9 @@ fn signed_blocking_and_record_ooo_targets_match_all_layouts() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let sv = root.join("tests/dut/TlmSignedRecordOooInitiator.sv");
     let tb = root.join("tests/fixtures/tlm_target_signed_record_ooo_test.harc");
-    let v1_out = fresh_dir("target_signed_record_v1");
     let self_out = fresh_dir("target_signed_record_self");
     let common_out = fresh_dir("target_signed_record_common");
 
-    build_v1(&sv, &tb, "TlmSignedRecordOooInitiator", &v1_out);
     build_self_contained(&sv, &tb, "TlmSignedRecordOooInitiator", &self_out);
     build_common_suite(&sv, &tb, "TlmSignedRecordOooInitiator", &common_out);
 
@@ -7297,11 +7317,7 @@ fn signed_blocking_and_record_ooo_targets_match_all_layouts() {
         "blocking and record-field signed widening must retain the sign bit:\n{capsule}"
     );
 
-    for (layout, outdir) in [
-        ("v1", &v1_out),
-        ("self-contained", &self_out),
-        ("common", &common_out),
-    ] {
+    for (layout, outdir) in [("self-contained", &self_out), ("common", &common_out)] {
         let run = Command::new(outdir.join("obj_dir/VTlmSignedRecordOooInitiator"))
             .args(["--test", "SignedRecordTargetTest"])
             .current_dir(outdir)
@@ -7323,7 +7339,6 @@ fn signed_blocking_and_record_ooo_targets_match_all_layouts() {
         );
     }
 
-    let _ = std::fs::remove_dir_all(v1_out);
     let _ = std::fs::remove_dir_all(self_out);
     let _ = std::fs::remove_dir_all(common_out);
 }
@@ -7388,15 +7403,12 @@ fn tbir_untagged_fork_join_matches_all_layouts() {
     let sv = root.join("tests/dut/TlmMemory.sv");
     let tb = root.join("tests/fixtures/tlm_method_blocking_fork_bus_test.harc");
     let self_out = fresh_dir("untagged_fork_self");
-    let v1_out = fresh_dir("untagged_fork_v1");
     let common_out = fresh_dir("untagged_fork_common");
 
     build_self_contained(&sv, &tb, "TlmMemory", &self_out);
-    build_v1(&sv, &tb, "TlmMemory", &v1_out);
     build_common_suite(&sv, &tb, "TlmMemory", &common_out);
     for (layout, outdir, tag) in [
         ("self-contained", &self_out, "self"),
-        ("v1", &v1_out, "v1"),
         ("common", &common_out, "common"),
     ] {
         let run = Command::new(outdir.join("obj_dir/VTlmMemory"))
@@ -7422,14 +7434,12 @@ fn tbir_untagged_fork_join_matches_all_layouts() {
         );
     }
     let self_trace = std::fs::read(self_out.join("self.jsonl")).unwrap();
-    assert_eq!(self_trace, std::fs::read(v1_out.join("v1.jsonl")).unwrap());
     assert_eq!(
         self_trace,
         std::fs::read(common_out.join("common.jsonl")).unwrap()
     );
 
     let _ = std::fs::remove_dir_all(self_out);
-    let _ = std::fs::remove_dir_all(v1_out);
     let _ = std::fs::remove_dir_all(common_out);
 }
 
@@ -7704,7 +7714,6 @@ fn tbir_common_bus_send_recv_backpressure_matches_all_layouts() {
     let sv = inputs.join("HandshakeLoop.sv");
     let tb = inputs.join("bus_send_recv.harc");
     let self_out = fresh_dir("bus_send_recv_self");
-    let v1_out = fresh_dir("bus_send_recv_v1");
     let common_out = fresh_dir("bus_send_recv_common");
     std::fs::write(
         &sv,
@@ -7780,11 +7789,9 @@ end impl PingTest
     .expect("write send/recv HARC fixture");
 
     build_self_contained(&sv, &tb, "HandshakeLoop", &self_out);
-    build_v1(&sv, &tb, "HandshakeLoop", &v1_out);
     build_common_suite(&sv, &tb, "HandshakeLoop", &common_out);
     for (layout, outdir, tag) in [
         ("self-contained", &self_out, "self"),
-        ("v1", &v1_out, "v1"),
         ("common", &common_out, "common"),
     ] {
         let run = Command::new(outdir.join("obj_dir/VHandshakeLoop"))
@@ -7817,7 +7824,6 @@ end impl PingTest
 
     let _ = std::fs::remove_dir_all(inputs);
     let _ = std::fs::remove_dir_all(self_out);
-    let _ = std::fs::remove_dir_all(v1_out);
     let _ = std::fs::remove_dir_all(common_out);
 }
 
@@ -7835,7 +7841,6 @@ fn tbir_common_blocking_tlm_timeout_is_bounded_and_diagnostic() {
     let sv = root.join("tests/dut/TlmStallMemory.sv");
     let tb = inputs.join("blocking_tlm_timeout.harc");
     let self_out = fresh_dir("blocking_tlm_timeout_self");
-    let v1_out = fresh_dir("blocking_tlm_timeout_v1");
     let common_out = fresh_dir("blocking_tlm_timeout_common");
     std::fs::write(
         &tb,
@@ -7873,13 +7878,8 @@ end impl TlmStallTimeoutTest
     .expect("write blocking timeout fixture");
 
     build_self_contained(&sv, &tb, "TlmStallMemory", &self_out);
-    build_v1(&sv, &tb, "TlmStallMemory", &v1_out);
     build_common_suite(&sv, &tb, "TlmStallMemory", &common_out);
-    for (layout, outdir) in [
-        ("self-contained", &self_out),
-        ("v1", &v1_out),
-        ("common", &common_out),
-    ] {
+    for (layout, outdir) in [("self-contained", &self_out), ("common", &common_out)] {
         let run = Command::new(outdir.join("obj_dir/VTlmStallMemory"))
             .args(["--test", "TlmStallTimeoutTest"])
             .current_dir(outdir)
@@ -7901,7 +7901,6 @@ end impl TlmStallTimeoutTest
 
     let _ = std::fs::remove_dir_all(inputs);
     let _ = std::fs::remove_dir_all(self_out);
-    let _ = std::fs::remove_dir_all(v1_out);
     let _ = std::fs::remove_dir_all(common_out);
 }
 
@@ -8023,12 +8022,12 @@ transactor TinyDriver bound to TinyBus
     calls : uint<8> default 0
     when active
         function drive_raw(value: uint<8>)
-            calls = calls + 1
+            calls = (calls + 1).resize<8>()
             bus.req.data = value
             bus.req.valid = 1
             wait 1 cycle
             bus.req.valid = 0
-        end drive_raw
+        end function drive_raw
 
         hookable drive(value: uint<8>)
             drive_raw(value)
@@ -8037,7 +8036,7 @@ transactor TinyDriver bound to TinyBus
         function read_back(addr: uint<8>) -> uint<8>
             let result = bus.read(addr)
             return result
-        end read_back
+        end function read_back
     end when
 end transactor TinyDriver
 
@@ -8050,7 +8049,7 @@ transactor TinyEventDriver bound to TinyBus
             bus.req.valid = 1
             wait 1 cycle
             bus.req.valid = 0
-        end drive_event
+        end function drive_event
 
         on request(value)
             drive_event(value)
@@ -8073,7 +8072,7 @@ impl BoundBusA for BusTbA
     let event_driver_a : TinyEventDriver active = bind first
     clock clk = 10ns
     on driver_a.drive post
-        hook_count = hook_count + 1
+        hook_count = (hook_count + 1).resize<8>()
         let hook_read = driver_a.read_back(value)
         assert hook_read == value + 1 else fail("first hook TLM remap ${hook_read}")
         log(info, "BOUND_BUS_HOOK=A:${value}")
@@ -8108,7 +8107,7 @@ impl BoundBusB for BusTbB
     let event_driver_b : TinyEventDriver active = bind second
     clock clk = 10ns
     on driver_b.drive post
-        hook_count = hook_count + 1
+        hook_count = (hook_count + 1).resize<8>()
         let hook_read = driver_b.read_back(value)
         assert hook_read == value + 1 else fail("second hook TLM remap ${hook_read}")
         log(info, "BOUND_BUS_HOOK=B:${value}")
@@ -8456,7 +8455,6 @@ fn tbir_common_regblock_frontdoor_uses_per_capsule_bus_adapters_and_callbacks() 
     }
     let inputs = fresh_dir("regblock_remap_inputs");
     let self_out = fresh_dir("regblock_remap_self");
-    let v1_out = fresh_dir("regblock_remap_v1");
     let common_out = fresh_dir("regblock_remap_common");
     let sv = inputs.join("RalRemapTop.sv");
     let tb = inputs.join("regblock_remap.harc");
@@ -8545,9 +8543,9 @@ impl RalRemapFirst for RalRemapTb
     end on
     run
         let high : uint<64> = 1.zext<64>() << 63
-        let callback_value : uint<64> = high + 4660
-        let write_value : uint<64> = high + 1
-        let poison : uint<64> = high + 43690
+        let callback_value : uint<64> = (high + 4660).resize<64>()
+        let write_value : uint<64> = (high + 1).resize<64>()
+        let poison : uint<64> = (high + 43690).resize<64>()
         dut.rst = 0
         dut.second_data = poison
         regs.record_write(5, callback_value)
@@ -8576,9 +8574,9 @@ impl RalRemapSecond for RalRemapTb
     end on
     run
         let high : uint<64> = 1.zext<64>() << 63
-        let callback_value : uint<64> = high + 22136
-        let write_value : uint<64> = high + 2
-        let poison : uint<64> = high + 21845
+        let callback_value : uint<64> = (high + 22136).resize<64>()
+        let write_value : uint<64> = (high + 2).resize<64>()
+        let poison : uint<64> = (high + 21845).resize<64>()
         dut.rst = 0
         dut.first_data = poison
         regs.record_write(5, callback_value)
@@ -8596,7 +8594,6 @@ end impl RalRemapSecond
     .expect("write divergent RAL fixture");
 
     build_self_contained(&sv, &tb, "RalRemapTop", &self_out);
-    build_v1(&sv, &tb, "RalRemapTop", &v1_out);
     build_common_suite(&sv, &tb, "RalRemapTop", &common_out);
     let runtime = std::fs::read_to_string(common_out.join("regblock_remap__runtime.cpp"))
         .expect("read common RAL runtime");
@@ -8627,11 +8624,7 @@ end impl RalRemapSecond
 
     for test in ["RalRemapFirst", "RalRemapSecond"] {
         let mut traces = Vec::new();
-        for (layout, outdir) in [
-            ("self", &self_out),
-            ("v1", &v1_out),
-            ("common", &common_out),
-        ] {
+        for (layout, outdir) in [("self", &self_out), ("common", &common_out)] {
             let trace = outdir.join(format!("{layout}_{test}.jsonl"));
             let run = Command::new(outdir.join("obj_dir/VRalRemapTop"))
                 .args(["--test", test])
@@ -8650,13 +8643,14 @@ end impl RalRemapSecond
             assert!(log.contains("RAL_REMAP="), "{layout} {test}:\n{log}");
             traces.push(std::fs::read(trace).expect("read RAL trace"));
         }
-        assert_eq!(traces[0], traces[1], "v1 trace mismatch for {test}");
-        assert_eq!(traces[0], traces[2], "common trace mismatch for {test}");
+        assert_eq!(
+            traces[0], traces[1],
+            "common trace differs from self-contained TBIR for {test}"
+        );
     }
 
     let _ = std::fs::remove_dir_all(inputs);
     let _ = std::fs::remove_dir_all(self_out);
-    let _ = std::fs::remove_dir_all(v1_out);
     let _ = std::fs::remove_dir_all(common_out);
 }
 
@@ -8706,7 +8700,7 @@ end test WrongArity
     );
     assert!(!output.status.success(), "wrong-arity suite passed");
     assert!(
-        log.contains("tseq `Pair` takes 2 argument(s), call passes 1"),
+        log.contains("E_ARITY") && log.contains("`Pair` expects 2 arguments, but 1 supplied"),
         "wrong diagnostic:\n{log}"
     );
     assert!(
@@ -8955,4 +8949,47 @@ fn tbir_common_abi_anchor_survives_optimized_objects_and_rejects_stale_links() {
 
     let _ = std::fs::remove_dir_all(inputs);
     let _ = std::fs::remove_dir_all(outdir);
+}
+
+#[test]
+fn solver_context_cache_runs_in_mt_layouts() {
+    if !verilator_present() {
+        return;
+    }
+    let sv = Path::new("tests/dut/top_counter.sv");
+    let tb = Path::new("benchmarks/solver_context_reuse/benchmark.harc");
+    let self_out = fresh_dir("context_cache_mt_self");
+    let common_out = fresh_dir("context_cache_mt_common");
+    let self_log = build_self_contained_mt(sv, tb, "Top", &self_out);
+    let common_log = build_common_suite_mt(sv, tb, "Top", &common_out);
+    let checksums = |log: &str| {
+        log.lines()
+            .filter(|line| line.contains("CHECKSUM "))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    assert!(!checksums(&self_log).is_empty());
+    assert_eq!(checksums(&self_log), checksums(&common_log));
+    std::fs::remove_dir_all(self_out).unwrap();
+    std::fs::remove_dir_all(common_out).unwrap();
+}
+
+#[test]
+fn cloned_lifecycle_solver_contexts_compile_in_all_layouts() {
+    if !verilator_present() {
+        return;
+    }
+    let sv = Path::new("tests/dut/top_counter.sv");
+    let tb = Path::new("tests/fixtures/tb_lifecycle_rand_suspend_test.harc");
+    for (label, build) in [
+        ("self", build_self_contained as fn(&Path, &Path, &str, &Path) -> String),
+        ("common", build_common_suite),
+        ("self_mt", build_self_contained_mt),
+        ("common_mt", build_common_suite_mt),
+    ] {
+        let out = fresh_dir(&format!("cloned_lifecycle_context_{label}"));
+        let log = build(sv, tb, "Top", &out);
+        assert!(log.contains("ALL TESTS PASSED"), "{label}: {log}");
+        std::fs::remove_dir_all(out).unwrap();
+    }
 }

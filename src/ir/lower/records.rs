@@ -15,7 +15,7 @@
 //! `Vec<T, N>` field lowers when `T` is a supported scalar or a
 //! supported record (`IrType::Record` element + `vec_len`, v1's
 //! `std::array<T, N>` member). Out-of-scope shapes are explicit
-//! `Unsupported` rejections, never silent drops: `when` subtype blocks,
+//! `NotImplemented` diagnostics, never silent drops: guarded structs and nested guarded transactions,
 //! `Vec` of any other element (enums and `Vec`-of-`Vec`),
 //! string/object/dynamic leaves,
 //! widths above 64 bits, and non-literal field defaults. Recursive /
@@ -26,7 +26,7 @@
 //! Enum-typed fields lower as scalar variant indices (v1's `int64_t`
 //! member shape).
 
-use super::{not_implemented, unsupported, LowerError, V1Status};
+use super::{not_implemented, LowerError, V1Status};
 use crate::ast::{
     BuiltinTy, ExprKind, Field, StructDecl, TransactionDecl, TxnBodyItem, TypeArg, TypeExpr,
 };
@@ -51,7 +51,7 @@ use std::collections::HashMap;
 ///
 /// Every row is decided by the member type `txn_field_c_type` picks and
 /// the draw `emit_field_random` writes, so this asks THOSE —
-/// `cpp_tb::record_leaf_fate` sits next to both and recurses through
+/// `source_transform::record_leaf_fate` is shared by both and recurses through
 /// the same `list_elem_type` / `fixed_vec_type_args` helpers. Three
 /// versions of this arm got it wrong by restating the rules instead:
 /// one `queue` probe generalised to everything denied `list` its
@@ -120,7 +120,7 @@ fn non_scalar_record_leaf(
     ty: &TypeExpr,
     record_ids: &HashMap<String, RecordId>,
 ) -> LowerError {
-    use crate::codegen::cpp_tb::RecordLeafFate;
+    use crate::codegen::source_transform::RecordLeafFate;
     const SUBSET: &str = "only nonzero-width uint/sint/bits/bool/bit scalar fields, fixed \
                           `Vec<T, N>` arrays of such scalars or of supported \
                           struct/transaction records, and nested struct/transaction fields \
@@ -140,8 +140,14 @@ fn non_scalar_record_leaf(
             V1Status::SilentlyMisLowers,
         );
     }
-    match crate::codegen::cpp_tb::record_leaf_fate(ty, &|n| record_ids.contains_key(n)) {
-        RecordLeafFate::Models => unsupported(&what, SUBSET),
+    match crate::codegen::source_transform::record_leaf_fate(ty, &|n| record_ids.contains_key(n)) {
+        RecordLeafFate::Models => not_implemented(
+            &what,
+            format!(
+                "{SUBSET}; v1 maps this unsupported zero-width/container spelling to a full-width host carrier, so the emitted value semantics do not match the source type"
+            ),
+            V1Status::SilentlyMisLowers,
+        ),
         RecordLeafFate::Flattens => not_implemented(
             &what,
             format!(
@@ -230,68 +236,47 @@ pub(crate) fn lower_transaction(
             V1Status::SilentlyMisLowers,
         ));
     }
-    let mut fields: Vec<RecordFieldSchema> = Vec::new();
-    let mut keeps: Vec<String> = Vec::new();
-    for item in &t.body {
-        match item {
-            TxnBodyItem::Field(f) => {
-                if let Some(span) = super::helpers::nested_string_type_span(Some(&f.ty)) {
-                    diagnostics.record(source_id, span);
-                }
-                lower_record_field(
-                    "transaction",
-                    txn,
-                    f,
-                    enum_names,
-                    record_ids,
-                    &mut fields,
-                    consts,
-                )?;
-            }
-            TxnBodyItem::Keep(k) => {
-                keeps.push(crate::codegen::cpp_tb::expr_source_str(&k.expr));
-            }
-            TxnBodyItem::When(_) => {
-                // This arm has now been measured three times and the
-                // first two both looked at one shape each.
-                //
-                // Round one probed a program with `wait 1 cycle` for a
-                // run body. With no `randomize` there is no solve site
-                // for a guard to appear in, so it concluded v1 drops the
-                // guard — right label, no evidence.
-                //
-                // Round two added `randomize(q)` and found v1 emitting
-                // `if (q.op == 1) { … q.addr = _val_addr; }` — the guard
-                // honoured — and flipped the arm to a real escape hatch.
-                // That is true of the DIRECT shape only.
-                //
-                // Round three is the shape round two's own comment named
-                // and did not run. Put the subtype inside another record
-                // (`transaction Outer { tag : uint<8>; inner : Req }`)
-                // and randomize the OUTER one, and v1 reaches `Req`
-                // through `static void randomize_Req(Req*)`:
-                //
-                //     t->op   = harc_rng_uint(harc_rng_next, 8);
-                //     t->addr = harc_rng_uint(harc_rng_next, 16);
-                //
-                // No guard — `op == 1` appears zero times in the whole
-                // file — and the solver's problem table lists `tag` and
-                // `inner.op` but not `inner.addr`, so the conditional
-                // field is not in the solve at all. It compiles and
-                // runs.
-                //
-                // An arm's status is the worst thing v1 does anywhere
-                // under it, and that is this.
-                return Err(not_implemented(
-                    &format!("`when` subtype blocks in transaction `{txn}`"),
-                    "v1 honours the guard when the transaction is randomized directly, but \
-                     reaches a NESTED one through an unconditional `randomize_<T>` that \
-                     drops the guard and leaves the conditional field out of the solve",
-                    V1Status::SilentlyMisLowers,
-                ));
-            }
+    let mut fields = Vec::new();
+    let direct_fields: std::collections::HashSet<_> = t
+        .body
+        .iter()
+        .filter_map(|item| match item {
+            TxnBodyItem::Field(f) => Some(f.name.name.as_str()),
+            _ => None,
+        })
+        .collect();
+    for f in crate::codegen::source_transform::txn_all_fields(&t.body) {
+        if let Some(span) = super::helpers::nested_string_type_span(Some(&f.ty)) {
+            diagnostics.record(source_id, span);
+        }
+        lower_record_field(
+            "transaction", txn, &f, enum_names, record_ids, &mut fields, consts,
+        )?;
+        if direct_fields.contains(f.name.name.as_str()) {
+            continue;
+        }
+        let field = fields.last().expect("lowered field");
+        if field.vec_len.is_some() || matches!(field.ty, IrType::Record(_) | IrType::FixedVec { .. }) {
+            return Err(not_implemented(
+                &format!("aggregate field `{}` inside a `when` subtype in transaction `{txn}`", field.name),
+                "the solver supports scalar and bounded scalar-list payloads in guarded branches",
+                V1Status::SilentlyMisLowers,
+            ));
+        }
+        if let Some(attr) = f.attrs.iter().find(|attr| {
+            attr.name.name != "range" || matches!(field.ty, IrType::Seq(_))
+        }) {
+            return Err(not_implemented(
+                &format!("attribute `[{}]` on guarded field `{txn}.{}`", attr.name.name, field.name),
+                "use scalar range attributes or branch-local keep constraints for guarded payloads",
+                V1Status::SilentlyMisLowers,
+            ));
         }
     }
+    let keeps = crate::codegen::source_transform::collect_txn_keeps(&t.body)
+        .iter()
+        .map(crate::codegen::source_transform::expr_source_str)
+        .collect();
     Ok(RecordSchema {
         name: txn.clone(),
         fields,
@@ -348,7 +333,7 @@ pub(crate) fn lower_struct(
         match item {
             TxnBodyItem::Field(_) => {}
             TxnBodyItem::Keep(k) => {
-                keeps.push(crate::codegen::cpp_tb::expr_source_str(&k.expr));
+                keeps.push(crate::codegen::source_transform::expr_source_str(&k.expr));
             }
             TxnBodyItem::When(_) => {
                 // Measured: v1's `struct Rec` is BYTE-IDENTICAL to the
@@ -389,9 +374,10 @@ fn lower_record_field(
 ) -> Result<(), LowerError> {
     let fname = &f.name.name;
     if super::helpers::is_nested_string_type(Some(&f.ty)) {
-        return Err(unsupported(
+        return Err(not_implemented(
             &format!("{kind} `{owner}` field `{fname}` whose type contains `String`"),
-            "String containers and aggregates are not supported in persistent fields",
+            "String containers and aggregates are not supported in persistent fields; v1 erases nested String leaves to `uint64_t` storage",
+            V1Status::SilentlyMisLowers,
         ));
     }
     if fields.iter().any(|x| x.name == *fname) {
@@ -513,7 +499,7 @@ fn lower_record_field(
     // state; everything else (bit layout, C++
     // storage, access) is driven off those two. An unsupported element
     // type or a non-literal/zero length is still rejected.
-    let (ty, vec_len) = match fixed_vec_field(&f.ty, enum_names, record_ids) {
+    let (ty, vec_len) = match fixed_vec_field(&f.ty, enum_names, record_ids, consts)? {
         Some((elem_ty, len)) => (elem_ty, Some(len)),
         None => {
             let scalar = field_ir_type(&f.ty, enum_names)
@@ -545,16 +531,30 @@ fn lower_record_field(
     let default = match &f.default {
         None => None,
         Some(d) => Some(match &*d.kind {
-            ExprKind::Int(s) => super::exprs::parse_int_literal(s)
-                .or_else(|| super::exprs::parse_sized_int_literal(s))
-                .ok_or_else(|| record_default_literal(kind, owner, fname, s))?,
-            ExprKind::Bool(b) => *b as u64,
-            _ => super::components::fold_field_default(
+            // A field wider than 64 bits carries its full-width default
+            // (`sint<65> default -1`, `uint<200> default 0x1_0000_..._0000`)
+            // through the shared full-width folder.
+            _ if matches!(ty, IrType::UInt(Some(w)) | IrType::SInt(Some(w)) if w > 64) => {
+                super::components::fold_field_default_full(
+                    d,
+                    Some(&f.ty),
+                    consts,
+                    &format!("{kind} field `{owner}.{fname}`"),
+                )?
+            }
+            // A sized literal declares its value's width; a plain one is
+            // judged by strict fit through the shared folder below.
+            ExprKind::Int(s) if s.contains('\'') => crate::ir::ScalarDefault::Narrow(
+                super::exprs::parse_sized_int_literal(s)
+                    .ok_or_else(|| record_default_literal(kind, owner, fname, s))?,
+            ),
+            ExprKind::Bool(b) => crate::ir::ScalarDefault::Narrow(*b as u64),
+            _ => crate::ir::ScalarDefault::Narrow(super::components::fold_field_default(
                 d,
                 Some(&f.ty),
                 consts,
                 &format!("{kind} field `{owner}.{fname}`"),
-            )?,
+            )?),
         }),
     };
     let mut attr_src = Vec::with_capacity(f.attrs.len());
@@ -622,15 +622,87 @@ pub(super) fn record_list_elem_ir_type(
             | BuiltinTy::BoolLower
             | BuiltinTy::Bit
     )
-    .then(|| super::components::scalar_field_ir_type(elem))
+    .then(|| super::components::decoded_scalar_ir_type(elem))
     .flatten()?;
     matches!(
         ty,
         IrType::Bool
-            | IrType::UInt(Some(1..=crate::MAX_WIDTH_METHOD_BITS))
-            | IrType::SInt(Some(1..=64))
+            | IrType::UInt(Some(1..))
+            | IrType::SInt(Some(1..))
     )
     .then_some(ty)
+}
+
+/// Decode a persistent fixed-vector value without applying the 1024-bit
+/// expression-method ceiling. Record and scoreboard storage render arbitrary
+/// nonzero scalar widths with `HarcWide<N>`, matching the legacy value shape.
+pub(super) fn persistent_fixed_vec_ir_type(
+    t: &TypeExpr,
+    record_ids: &HashMap<String, RecordId>,
+    consts: &HashMap<String, super::ConstVal>,
+) -> Result<Option<IrType>, LowerError> {
+    let TypeExpr::Builtin {
+        name: BuiltinTy::Vec,
+        args,
+        ..
+    } = t
+    else {
+        if let Some(record) = named_record_id(t, record_ids) {
+            return Ok(Some(IrType::Record(record)));
+        }
+        return Ok(super::components::decoded_scalar_ir_type(t).filter(|ty| {
+            matches!(ty, IrType::Bool)
+                || matches!(ty, IrType::UInt(Some(1..)) | IrType::SInt(Some(1..)))
+        }));
+    };
+    let Some(first) = args.first() else {
+        return Ok(None);
+    };
+    let elem = match first {
+        TypeArg::Type(elem) => {
+            let Some(elem) = persistent_fixed_vec_ir_type(elem, record_ids, consts)? else {
+                return Ok(None);
+            };
+            elem
+        }
+        TypeArg::Expr(expr) => {
+            let ExprKind::Ident(id) = &*expr.kind else {
+                return Ok(None);
+            };
+            let Some(record) = record_ids.get(&id.name) else {
+                return Ok(None);
+            };
+            IrType::Record(*record)
+        }
+        TypeArg::Named { .. } => return Ok(None),
+    };
+    let Some(TypeArg::Expr(len_expr)) = args.get(1) else {
+        return Ok(None);
+    };
+    let folded = super::fold_const(len_expr, consts, "").map_err(|error| match error {
+        super::ConstFoldErr::Unsupported(detail) => not_implemented(
+            "a persistent fixed-vector length outside the constant-expression subset",
+            detail,
+            V1Status::EmitsUncompilable,
+        ),
+        super::ConstFoldErr::Invalid(detail) => {
+            LowerError::Invalid(format!("persistent fixed-vector length is invalid: {detail}"))
+        }
+    })?;
+    if folded.is_negative() {
+        return Err(LowerError::Invalid(
+            "persistent fixed-vector length is negative".to_string(),
+        ));
+    }
+    let len = usize::try_from(folded.bits).map_err(|_| {
+        LowerError::Invalid(
+            "persistent fixed-vector length does not fit the host index size".to_string(),
+        )
+    })?;
+    Ok(Some(IrType::FixedVec {
+        elem: Box::new(elem),
+        len,
+    }))
 }
 
 /// Recognize a `Vec<T, N>` field whose element `T` this slice can
@@ -653,22 +725,34 @@ fn fixed_vec_field(
     t: &TypeExpr,
     enum_names: &std::collections::HashSet<String>,
     record_ids: &HashMap<String, RecordId>,
-) -> Option<(IrType, usize)> {
+    consts: &HashMap<String, super::ConstVal>,
+) -> Result<Option<(IrType, usize)>, LowerError> {
     let TypeExpr::Builtin {
         name: BuiltinTy::Vec,
         args,
         ..
     } = t
     else {
-        return None;
+        return Ok(None);
     };
-    let len = match args.get(1)? {
-        TypeArg::Expr(e) => match &*e.kind {
-            ExprKind::Int(s) => s.replace('_', "").parse::<usize>().ok()?,
-            _ => return None,
-        },
-        _ => return None,
+    let Some(TypeArg::Expr(len_expr)) = args.get(1) else {
+        return Ok(None);
     };
+    let folded = match super::fold_const(len_expr, consts, "") {
+        Ok(value) => value,
+        // Preserve the existing legacy-fate diagnostic for lengths that
+        // neither backend can resolve. Declared constants and genuine
+        // constant expressions take the new supported path above it.
+        Err(_) => return Ok(None),
+    };
+    if folded.is_negative() {
+        return Err(LowerError::Invalid(
+            "record fixed-vector length is negative".to_string(),
+        ));
+    }
+    let len = usize::try_from(folded.bits).map_err(|_| {
+        LowerError::Invalid("record fixed-vector length does not fit the host index size".into())
+    })?;
     // `Vec<Record, N>`: a fixed array of a nested transaction/struct.
     // The element record's own lowering already validated every leaf
     // (an unsupported leaf failed THERE, naming its `Inner.field` path),
@@ -677,22 +761,25 @@ fn fixed_vec_field(
     // type-arg heuristic: a bare named element (`Vec<Entry, 4>`) parses
     // as `TypeArg::Expr(Ident)` (only builtin heads parse as
     // `TypeArg::Type`), so a record element is matched in BOTH shapes.
-    let elem = match args.first()? {
+    let Some(first) = args.first() else {
+        return Ok(None);
+    };
+    let elem = match first {
         TypeArg::Type(ty) => {
             if let Some(rid) = named_record_id(ty, record_ids) {
-                return Some((IrType::Record(rid), len));
+                return Ok(Some((IrType::Record(rid), len)));
             }
             ty
         }
         TypeArg::Expr(e) => {
             if let ExprKind::Ident(id) = &*e.kind {
                 if let Some(&rid) = record_ids.get(id.name.as_str()) {
-                    return Some((IrType::Record(rid), len));
+                    return Ok(Some((IrType::Record(rid), len)));
                 }
             }
-            return None;
+            return Ok(None);
         }
-        _ => return None,
+        _ => return Ok(None),
     };
     let elem_ty = if matches!(
         elem,
@@ -701,15 +788,21 @@ fn fixed_vec_field(
             ..
         }
     ) {
-        super::components::fixed_vec_elem_ir_type(elem)?
+        let Some(ty) = persistent_fixed_vec_ir_type(elem, record_ids, consts)? else {
+            return Ok(None);
+        };
+        ty
     } else {
-        field_ir_type(elem, enum_names)?
+        let Some(ty) = field_ir_type(elem, enum_names) else {
+            return Ok(None);
+        };
+        ty
     };
     match elem_ty {
         IrType::UInt(_) | IrType::SInt(_) | IrType::Bool | IrType::FixedVec { .. } => {
-            Some((elem_ty, len))
+            Ok(Some((elem_ty, len)))
         }
-        _ => None,
+        _ => Ok(None),
     }
 }
 

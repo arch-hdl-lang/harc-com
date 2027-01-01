@@ -8,7 +8,7 @@ struct SemanticEvent {
     typ: String,
     seq: u64,
     cycle: u64,
-    vcd_time: u64,
+    vcd_time: u128,
     clock: String,
     clock_cycle: u64,
     component: String,
@@ -119,7 +119,7 @@ fn parse_trace_events(trace_text: &str) -> Result<Vec<SemanticEvent>> {
         if typ.is_empty() || typ == "meta" {
             continue;
         }
-        let Some(vcd_time) = u64_field(&fields, "vcd_time") else {
+        let Some(vcd_time) = u128_field(&fields, "vcd_time") else {
             continue;
         };
         let cycle = u64_field(&fields, "cycle").unwrap_or(0);
@@ -178,7 +178,7 @@ fn merge_trace_into_vcd(
     };
     let existing_ids = collect_vcd_ids(&lines[..=enddefs_idx]);
     let mut id_gen = VcdIdGen::new(existing_ids);
-    let mut by_time: BTreeMap<u64, Vec<SemanticEvent>> = BTreeMap::new();
+    let mut by_time: BTreeMap<u128, Vec<SemanticEvent>> = BTreeMap::new();
     for event in events {
         by_time
             .entry(event.vcd_time)
@@ -219,7 +219,7 @@ fn merge_trace_into_vcd(
     out.push('\n');
 
     let mut active = false;
-    let pending_times: Vec<u64> = by_time.keys().copied().collect();
+    let pending_times: Vec<u128> = by_time.keys().copied().collect();
     let mut pending_idx = 0;
     for line in &lines[enddefs_idx + 1..] {
         if let Some(time) = parse_vcd_time_line(line.trim()) {
@@ -296,7 +296,7 @@ fn emit_semantic_header(out: &mut String, signal_ids: &[SignalIds], maps: &Strin
             ids.seq
         ));
         out.push_str(&format!(
-            "$var integer 32 {} event{lane}_cycle $end\n",
+            "$var integer 64 {} event{lane}_cycle $end\n",
             ids.cycle
         ));
         out.push_str(&format!(
@@ -360,7 +360,7 @@ fn emit_events_at_time(
             32,
         );
         emit_int(out, &ids.seq, event.seq, 64);
-        emit_int(out, &ids.cycle, event.cycle, 32);
+        emit_int(out, &ids.cycle, event.cycle, 64);
         emit_int(out, &ids.clock_id, maps.clock.id(&event.clock) as u64, 32);
         emit_int(out, &ids.clock_cycle, event.clock_cycle, 64);
         emit_int(
@@ -502,7 +502,7 @@ impl VcdIdGen {
     }
 }
 
-fn parse_vcd_time_line(line: &str) -> Option<u64> {
+fn parse_vcd_time_line(line: &str) -> Option<u128> {
     let rest = line.strip_prefix('#')?;
     rest.parse().ok()
 }
@@ -552,21 +552,29 @@ fn event_label(
 #[derive(Debug, Clone)]
 enum JsonValue {
     String(String),
-    Number(i128),
+    Number(String),
     Raw,
 }
 
 fn string_field(fields: &HashMap<String, JsonValue>, key: &str) -> Option<String> {
     match fields.get(key)? {
         JsonValue::String(s) => Some(s.clone()),
-        JsonValue::Number(n) => Some(n.to_string()),
+        JsonValue::Number(n) => Some(n.clone()),
         JsonValue::Raw => None,
     }
 }
 
 fn u64_field(fields: &HashMap<String, JsonValue>, key: &str) -> Option<u64> {
     match fields.get(key)? {
-        JsonValue::Number(n) => (*n).try_into().ok(),
+        JsonValue::Number(n) => n.parse().ok(),
+        JsonValue::String(s) => s.parse().ok(),
+        JsonValue::Raw => None,
+    }
+}
+
+fn u128_field(fields: &HashMap<String, JsonValue>, key: &str) -> Option<u128> {
+    match fields.get(key)? {
+        JsonValue::Number(n) => n.parse().ok(),
         JsonValue::String(s) => s.parse().ok(),
         JsonValue::Raw => None,
     }
@@ -635,8 +643,10 @@ fn parse_json_number(
         return Ok((JsonValue::Raw, i));
     }
     let s = std::str::from_utf8(&bytes[start..i]).map_err(|e| e.to_string())?;
-    let n = s.parse::<i128>().map_err(|e| e.to_string())?;
-    Ok((JsonValue::Number(n), i))
+    if s == "-" {
+        return Err("expected digits after `-`".into());
+    }
+    Ok((JsonValue::Number(s.to_string()), i))
 }
 
 fn parse_json_string(bytes: &[u8], mut i: usize) -> std::result::Result<(String, usize), String> {
@@ -663,24 +673,75 @@ fn parse_json_string(bytes: &[u8], mut i: usize) -> std::result::Result<(String,
                     b'r' => out.push('\r'),
                     b't' => out.push('\t'),
                     b'u' => {
-                        let hex = bytes
-                            .get(i + 1..i + 5)
-                            .ok_or_else(|| "short JSON unicode escape".to_string())?;
-                        let s = std::str::from_utf8(hex).map_err(|e| e.to_string())?;
-                        let cp = u16::from_str_radix(s, 16).map_err(|e| e.to_string())?;
-                        if let Some(ch) = char::from_u32(cp as u32) {
-                            out.push(ch);
+                        let (unit, next) = parse_json_unicode_escape(bytes, i)?;
+                        match unit {
+                            0xD800..=0xDBFF => {
+                                if bytes.get(next..next + 2) != Some(b"\\u") {
+                                    return Err(
+                                        "JSON high surrogate is not followed by a low surrogate"
+                                            .into(),
+                                    );
+                                }
+                                let (low, end) = parse_json_unicode_escape(bytes, next + 1)?;
+                                if !(0xDC00..=0xDFFF).contains(&low) {
+                                    return Err(
+                                        "JSON high surrogate is not followed by a low surrogate"
+                                            .into(),
+                                    );
+                                }
+                                let cp = 0x10000
+                                    + (((unit as u32) - 0xD800) << 10)
+                                    + ((low as u32) - 0xDC00);
+                                out.push(char::from_u32(cp).expect("valid surrogate pair"));
+                                i = end - 1;
+                            }
+                            0xDC00..=0xDFFF => {
+                                return Err("JSON low surrogate has no high surrogate".into());
+                            }
+                            unit => {
+                                out.push(
+                                    char::from_u32(unit as u32).expect("valid JSON code unit"),
+                                );
+                                i = next - 1;
+                            }
                         }
-                        i += 4;
                     }
                     _ => return Err("unsupported JSON escape".into()),
                 }
             }
-            _ => out.push(b as char),
+            _ if b < 0x20 => return Err("unescaped JSON control character".into()),
+            _ if b.is_ascii() => out.push(b as char),
+            _ => {
+                let width = match b {
+                    0xC2..=0xDF => 2,
+                    0xE0..=0xEF => 3,
+                    0xF0..=0xF4 => 4,
+                    _ => return Err("invalid UTF-8 in JSON string".into()),
+                };
+                let scalar = bytes
+                    .get(i..i + width)
+                    .ok_or_else(|| "invalid UTF-8 in JSON string".to_string())?;
+                let ch = std::str::from_utf8(scalar)
+                    .map_err(|e| e.to_string())?
+                    .chars()
+                    .next()
+                    .ok_or_else(|| "invalid UTF-8 in JSON string".to_string())?;
+                out.push(ch);
+                i += width - 1;
+            }
         }
         i += 1;
     }
     Err("unterminated JSON string".into())
+}
+
+fn parse_json_unicode_escape(bytes: &[u8], i: usize) -> std::result::Result<(u16, usize), String> {
+    let hex = bytes
+        .get(i + 1..i + 5)
+        .ok_or_else(|| "short JSON unicode escape".to_string())?;
+    let s = std::str::from_utf8(hex).map_err(|e| e.to_string())?;
+    let unit = u16::from_str_radix(s, 16).map_err(|e| e.to_string())?;
+    Ok((unit, i + 5))
 }
 
 fn skip_json_container(bytes: &[u8], mut i: usize) -> std::result::Result<usize, String> {
@@ -751,6 +812,87 @@ mod tests {
         assert_eq!(events[0].typ, "tlm_call");
         assert_eq!(events[0].tag, Some(1));
         assert_eq!(events[1].typ, "randomize");
+    }
+
+    #[test]
+    fn merged_cycle_lane_preserves_values_above_u32() {
+        let vcd = "$enddefinitions $end\n#0\n";
+        let events = parse_trace_events(
+            r#"{"type":"log","cycle":4294967296,"seq":1,"vcd_time":0,"severity":"INFO","message":"wide"}"#,
+        )
+        .unwrap();
+        let (merged, _) = merge_trace_into_vcd(vcd, &events).unwrap();
+        assert!(merged.contains("$var integer 64 HARC3 event0_cycle $end"));
+        assert!(
+            merged.contains(
+                "b0000000000000000000000000000000100000000000000000000000000000000 HARC3"
+            ),
+            "{merged}"
+        );
+    }
+
+    #[test]
+    fn merged_timestamps_preserve_values_above_u64() {
+        let vcd = "$enddefinitions $end\n#18446744073709551615\n";
+        let events = parse_trace_events(
+            r#"{"type":"log","cycle":1,"seq":1,"vcd_time":18446744073709551616,"severity":"INFO","message":"wide time"}"#,
+        )
+        .unwrap();
+        assert_eq!(events[0].vcd_time, u64::MAX as u128 + 1);
+        let (merged, _) = merge_trace_into_vcd(vcd, &events).unwrap();
+        assert!(
+            merged.contains("#18446744073709551616\n"),
+            "{merged}"
+        );
+        assert!(
+            merged.contains("#18446744073709551617\n"),
+            "{merged}"
+        );
+    }
+
+
+    #[test]
+    fn trace_parser_accepts_the_full_unsigned_timestamp_range() {
+        let events = parse_trace_events(
+            r#"{"type":"log","cycle":1,"seq":1,"vcd_time":340282366920938463463374607431768211455,"severity":"INFO","message":"max time"}"#,
+        )
+        .unwrap();
+        assert_eq!(events[0].vcd_time, u128::MAX);
+    }
+
+    #[test]
+    fn preserves_raw_and_escaped_unicode_trace_labels() {
+        let raw = r#"{"type":"log","vcd_time":1,"message":"café 😀"}"#;
+        let escaped = r#"{"type":"log","vcd_time":1,"message":"caf\u00e9 \ud83d\ude00"}"#;
+        let raw_events = parse_trace_events(raw).unwrap();
+        let escaped_events = parse_trace_events(escaped).unwrap();
+        assert_eq!(raw_events[0].label, "log: café 😀");
+        assert_eq!(escaped_events[0].label, raw_events[0].label);
+    }
+
+    #[test]
+    fn preserves_ascii_and_control_escapes_and_rejects_lone_surrogates() {
+        let fields =
+            parse_json_object_top(r#"{"message":"ascii \"quote\" \\ slash\nline\t\b"}"#).unwrap();
+        assert_eq!(
+            string_field(&fields, "message").unwrap(),
+            "ascii \"quote\" \\ slash\nline\t\u{0008}"
+        );
+
+        for input in [r#""\ud83d""#, r#""\ude00""#, r#""\ud83d\u0041""#] {
+            assert!(
+                parse_json_string(input.as_bytes(), 0).is_err(),
+                "accepted malformed {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn preserves_long_mixed_raw_utf8_strings() {
+        let message = format!("{} café 😀 {}", "ascii ".repeat(4096), "tail ".repeat(4096));
+        let trace = format!(r#"{{"type":"log","vcd_time":1,"message":"{message}"}}"#);
+        let events = parse_trace_events(&trace).unwrap();
+        assert_eq!(events[0].label, format!("log: {message}"));
     }
 
     #[test]

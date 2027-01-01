@@ -64,7 +64,7 @@ inline constexpr harc_rt::random::HarcRuntimeProblemTable _harc_runtime_random_p
 struct TinyTxn {
     uint64_t tag = 0;
 };
-inline bool operator==(const TinyTxn& a, const TinyTxn& b) { return a.tag == b.tag; }
+inline bool operator==(const TinyTxn& a, const TinyTxn& b) { return harc_rt::harc_eq_width(a.tag, b.tag, 8); }
 inline bool operator!=(const TinyTxn& a, const TinyTxn& b) { return !(a == b); }
 
 static harc_rt::HarcWide<1> harc_pack_TinyTxn(const TinyTxn& value) {
@@ -95,7 +95,7 @@ template<typename Sig> static void harc_drive_TinyTxn(Sig& sig, const TinyTxn& v
 struct Producer {
     std::vector<std::function<void(TinyTxn)>> in_ev;
     uint64_t seen = 0;
-    int64_t _harc_component_watchdog_last = 0;
+    uint64_t _harc_component_watchdog_last = 0;
     uint64_t _last_in_cycle = 0;
     uint64_t _last_out_cycle = 0;
     void _harc_copy_user_state_from(const Producer& source) {
@@ -124,10 +124,10 @@ struct HarcTestContext {
     HarcTraceC* tfp = nullptr;
     std::string _wave_path;
 #endif
-    uint64_t _trace_time = 0;
+    unsigned __int128 _trace_time = 0;
     int errors = 0;
-    bool _fatal = false;
-    int cycle_count = 0;
+    harc_rt::FatalFlag _fatal = false;
+    uint64_t cycle_count = 0;
     harc_rt::trace::HarcTraceWriter trace;
     harc_rt::log::HarcLogContext log_ctx;
     harc_rt::random::HarcRng rng;
@@ -148,6 +148,7 @@ int run_WatchdogQuiesceTest(int argc, char** argv) {
     auto& _trace_time = ctx._trace_time;
     auto& errors = ctx.errors;
     auto& _fatal = ctx._fatal;
+    harc_rt::FatalScope _fatal_scope(_fatal);
     auto& cycle_count = ctx.cycle_count;
     auto& trace = ctx.trace;
     auto& log_ctx = ctx.log_ctx;
@@ -165,27 +166,30 @@ int run_WatchdogQuiesceTest(int argc, char** argv) {
     harc_rng.seed_from_env();
     harc_rt::trace::harc_start_trace(trace, harc_rng.state, "Top", "WatchdogQuiesceTest", cycle_count);
     auto _harc_trace_dump_next = [&](const char* clock, uint64_t clock_cycle) {
-        uint64_t t = _trace_time++;
+        unsigned __int128 t = _trace_time++;
         trace.set_timing(t, clock, clock_cycle);
-        HARC_RT_DUMP_WAVE_TRACE(tfp, t);
+        HARC_RT_DUMP_WAVE_TRACE(tfp, harc_rt::trace::harc_wave_time(t));
     };
-    auto _harc_trace_dump_at = [&](uint64_t t, const char* clock, uint64_t clock_cycle) {
+    auto _harc_trace_dump_at = [&](unsigned __int128 t, const char* clock, uint64_t clock_cycle) {
         trace.set_timing(t, clock, clock_cycle);
-        HARC_RT_DUMP_WAVE_TRACE(tfp, t);
+        HARC_RT_DUMP_WAVE_TRACE(tfp, harc_rt::trace::harc_wave_time(t));
     };
 
     HARC_RT_LOG_WAVE_FILE(log_ctx.sim_log, _wave_path);
 
 
-    long long now_ps = 0;
-    struct ClockState { const char* name; long long half_period_ps; long long next_edge_ps; int level; long long rising_count; };
+    unsigned __int128 now_ps = 0;
+    struct ClockState { const char* name; unsigned __int128 half_period_ps; unsigned __int128 next_edge_ps; int level; uint64_t rising_count; };
     std::vector<ClockState> clocks_;
     clocks_.push_back(ClockState{"clk", 5000, 5000, 0, 0});
     dut->clk = 0;
 
-    auto eval_clocks_until = [&](long long t_ps) {
-        while (now_ps < t_ps) {
-            long long next = t_ps;
+    auto eval_clocks_until = [&](unsigned __int128 t_ps) {
+        _fatal.check();
+        // Complete the current edge (including post-eval services), then
+        // stop before any later edge once a service raises fatal.
+        while (now_ps < t_ps && !_fatal) {
+            unsigned __int128 next = t_ps;
             for (auto& c : clocks_) if (c.next_edge_ps < next) next = c.next_edge_ps;
             now_ps = next;
             bool _primary_rising = false;
@@ -210,16 +214,17 @@ int run_WatchdogQuiesceTest(int argc, char** argv) {
             // services (and the follow-up eval) have settled DUT-visible
             // state. VCD cannot represent two dumps at the same physical
             // timestamp, so we dump exactly once per `now_ps` (issue #477).
-            trace.set_timing((uint64_t)now_ps, _last_edge_clock, _last_edge_cycle);
-            if (_primary_rising) { for (auto& _svc : _post_eval_services) _svc(); if (!_post_eval_services.empty()) dut->eval(); }
-            _harc_trace_dump_at((uint64_t)now_ps, _last_edge_clock, _last_edge_cycle);
+            trace.set_timing(now_ps, _last_edge_clock, _last_edge_cycle);
+            if (_primary_rising) { for (auto& _svc : _post_eval_services) { _svc(); harc_rt::cancellation_point(); } if (!_post_eval_services.empty()) dut->eval(); }
+            _harc_trace_dump_at(now_ps, _last_edge_clock, _last_edge_cycle);
         }
     };
 
     auto tick = [&]() {
-        long long target = now_ps + clocks_[0].half_period_ps * 2;
+        _fatal.check();
+        unsigned __int128 target = now_ps + clocks_[0].half_period_ps * 2;
         eval_clocks_until(target);
-        for (auto& _c : _checkers) _c();
+        for (auto& _c : _checkers) { _c(); harc_rt::cancellation_point(); }
     };
 
     auto sim_logf_line = [&](FILE* f, const char* sev, const char* fmt, ...) {
@@ -241,8 +246,20 @@ int run_WatchdogQuiesceTest(int argc, char** argv) {
         ctx.errors++;
         _fatal = true;
     });
+    // Runtime arithmetic faults (division/modulo by zero, signed MIN / -1)
+    // fail through the same FATAL path. The test stops at its next yield;
+    // until then later faults (a loop dividing by the same zero) are not
+    // re-reported once the run is already fatal.
+    harc_rt::HarcArithFatalScope _arith_fatal_scope([&](const char* message) {
+        if (_fatal) return;
+        harc_rt::log::harc_log_line(log_ctx.sim_log, &trace, cycle_count, "FATAL", message);
+        ctx.errors++;
+        _fatal = true;
+    });
 
-    sim_log_line("INFO", "seed=%llu", (long long)harc_rng.state);
+    // The seed line is logged at verbosity LOW so it prints at every
+    // `--verbosity` (the --seed help promises it on every run).
+    { harc_rt::log::HarcLogAttrScope _harc_seed_always(harc_rt::log::HARC_V_LOW, nullptr); sim_log_line("INFO", "seed=%llu", (long long)harc_rng.state); }
 
     harc_rt::ThreadScheduler sched;
     WatchdogQuiesceTb _tb;
@@ -252,7 +269,7 @@ int run_WatchdogQuiesceTest(int argc, char** argv) {
         while (true) {
             switch (__bb) {
             case 0: {
-                self.seen = (self.seen + 1);
+                self.seen = ((uint64_t)(((uint64_t)((self.seen + 1)) & 0xFFFFFFFFULL)));
                 return;
                 break;
             }
@@ -265,7 +282,9 @@ int run_WatchdogQuiesceTest(int argc, char** argv) {
         while (true) {
             switch (__bb) {
             case 0: {
-                sim_log_line("INFO", "[wdog %lld] producer seen=%lld", harc_rt::harc_printf_ll((uint64_t)cycle_count), harc_rt::harc_printf_ll(self.seen));
+                if (harc_rt::log::harc_log_enabled("INFO")) {
+                    sim_log_line("INFO", "[wdog %llu] producer seen=%lld", harc_rt::harc_printf_ull((uint64_t)cycle_count), harc_rt::harc_printf_ll(self.seen));
+                }
                 return;
                 break;
             }
@@ -276,11 +295,11 @@ int run_WatchdogQuiesceTest(int argc, char** argv) {
     prod.in_ev.push_back([&](auto _t) { prod._last_in_cycle = (uint64_t)cycle_count; Producer_on_h0(prod, _t); });
     _checkers.push_back([&]() {
         int64_t _wdog_prod_1_period = (int64_t)(500);
-        if (_wdog_prod_1_period > 0 && (int64_t)cycle_count - prod._harc_component_watchdog_last >= _wdog_prod_1_period) {
-            prod._harc_component_watchdog_last = (int64_t)cycle_count;
+        if (_wdog_prod_1_period > 0 && cycle_count - prod._harc_component_watchdog_last >= (uint64_t)_wdog_prod_1_period) {
+            prod._harc_component_watchdog_last = cycle_count;
             Producer_watchdog1(prod);
             int64_t _wdog_prod_1_max_idle = (int64_t)(1000);
-            if (_wdog_prod_1_max_idle > 0 && (int64_t)((uint64_t)cycle_count - prod._last_in_cycle) >= _wdog_prod_1_max_idle && (int64_t)((uint64_t)cycle_count - prod._last_out_cycle) >= _wdog_prod_1_max_idle) {
+            if (_wdog_prod_1_max_idle > 0 && cycle_count - prod._last_in_cycle >= (uint64_t)_wdog_prod_1_max_idle && cycle_count - prod._last_out_cycle >= (uint64_t)_wdog_prod_1_max_idle) {
                 sim_log_line("FAIL", "watchdog: Producer has been idle for >= %lld cycles", (long long)_wdog_prod_1_max_idle);
                 ctx.errors++;
             }
@@ -330,15 +349,14 @@ int run_WatchdogQuiesceTest(int argc, char** argv) {
                     break;
                 }
                 case 5: {
-                    i = (i + 1);
-                    __bb = 3;
+                    if ((i == 19)) { __bb = 6; } else { __bb = 8; }
                     break;
                 }
                 case 6: {
                     __t0 = 200;
-                    int64_t _wu_budget = (int64_t)(__t0);
+                    int64_t _wu_budget = (int64_t)(harc_rt::harc_u64_shift_count((uint64_t)(__t0), 4294967295ULL));
                     bool _wu_satisfied = co_await harc_rt::wait_until_timeout(_slot, [&]{ return (prod.seen == 20); }, (uint32_t)_wu_budget);
-                    if (_wu_satisfied) { __bb = 8; } else { ctx.errors++; __bb = 9; }
+                    if (_wu_satisfied) { __bb = 9; } else { ctx.errors++; __bb = 10; }
                     break;
                 }
                 case 7: {
@@ -346,16 +364,23 @@ int run_WatchdogQuiesceTest(int argc, char** argv) {
                     break;
                 }
                 case 8: {
-                    sim_log_line("INFO", "PASS: watchdog watched %lld emits without tripping", harc_rt::harc_printf_ll(prod.seen));
-                    __done = true;
+                    i = (i + 1);
+                    __bb = 3;
                     break;
                 }
                 case 9: {
+                    if (harc_rt::log::harc_log_enabled("INFO")) {
+                        sim_log_line("INFO", "PASS: watchdog watched %lld emits without tripping", harc_rt::harc_printf_ll(prod.seen));
+                    }
+                    __done = true;
+                    break;
+                }
+                case 10: {
                     sim_log_line("FAIL", "agent did not finish all 20 emits");
                     if (!((prod.seen == 20))) {
                         sim_log_line("FAIL", "  not yet true: _tb.prod.seen == 20");
                     }
-                    __bb = 8;
+                    __bb = 9;
                     break;
                 }
                 default: __done = true; break;
@@ -370,6 +395,7 @@ int run_WatchdogQuiesceTest(int argc, char** argv) {
     // before the first clock edge. Single-threaded — workers
     // haven't been spawned yet.
     sched.bootstrap();
+    try {
 
     // Drive the clock until the run coroutine completes.
     //
@@ -389,13 +415,14 @@ int run_WatchdogQuiesceTest(int argc, char** argv) {
     // settle in Verilog. Each `wait 1 cycle` then maps to exactly
     // one posedge that observes the just-set values.
     dut->eval();
-    _harc_trace_dump_at((uint64_t)now_ps, "", 0);
+    _harc_trace_dump_at(now_ps, "", 0);
     while (_run_slot.kind != harc_rt::WaitKind::Done && !_fatal) {
-        long long _target = now_ps + clocks_[0].half_period_ps * 2;
+        unsigned __int128 _target = now_ps + clocks_[0].half_period_ps * 2;
         eval_clocks_until(_target);
-        sched.tick();
-        for (auto& _c : _checkers) _c();
+        sched.tick(); harc_rt::cancellation_point();
+        for (auto& _c : _checkers) { _c(); harc_rt::cancellation_point(); }
     }
+    } catch (const harc_rt::HarcFatalAbort&) {}
 
 
     for (auto& _r : _auto_cov_reports) _r();

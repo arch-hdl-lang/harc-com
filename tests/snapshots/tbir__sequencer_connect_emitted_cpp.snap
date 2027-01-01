@@ -121,10 +121,10 @@ struct HarcTestContext {
     HarcTraceC* tfp = nullptr;
     std::string _wave_path;
 #endif
-    uint64_t _trace_time = 0;
+    unsigned __int128 _trace_time = 0;
     int errors = 0;
-    bool _fatal = false;
-    int cycle_count = 0;
+    harc_rt::FatalFlag _fatal = false;
+    uint64_t cycle_count = 0;
     harc_rt::trace::HarcTraceWriter trace;
     harc_rt::log::HarcLogContext log_ctx;
     harc_rt::random::HarcRng rng;
@@ -145,6 +145,7 @@ int run_SequencerConnectTest(int argc, char** argv) {
     auto& _trace_time = ctx._trace_time;
     auto& errors = ctx.errors;
     auto& _fatal = ctx._fatal;
+    harc_rt::FatalScope _fatal_scope(_fatal);
     auto& cycle_count = ctx.cycle_count;
     auto& trace = ctx.trace;
     auto& log_ctx = ctx.log_ctx;
@@ -162,39 +163,43 @@ int run_SequencerConnectTest(int argc, char** argv) {
     harc_rng.seed_from_env();
     harc_rt::trace::harc_start_trace(trace, harc_rng.state, "Top", "SequencerConnectTest", cycle_count);
     auto _harc_trace_dump_next = [&](const char* clock, uint64_t clock_cycle) {
-        uint64_t t = _trace_time++;
+        unsigned __int128 t = _trace_time++;
         trace.set_timing(t, clock, clock_cycle);
-        HARC_RT_DUMP_WAVE_TRACE(tfp, t);
+        HARC_RT_DUMP_WAVE_TRACE(tfp, harc_rt::trace::harc_wave_time(t));
     };
-    auto _harc_trace_dump_at = [&](uint64_t t, const char* clock, uint64_t clock_cycle) {
+    auto _harc_trace_dump_at = [&](unsigned __int128 t, const char* clock, uint64_t clock_cycle) {
         trace.set_timing(t, clock, clock_cycle);
-        HARC_RT_DUMP_WAVE_TRACE(tfp, t);
+        HARC_RT_DUMP_WAVE_TRACE(tfp, harc_rt::trace::harc_wave_time(t));
     };
 
     HARC_RT_LOG_WAVE_FILE(log_ctx.sim_log, _wave_path);
 
 
-    long long now_ps = 0;
-    auto eval_clocks_until = [&](long long t_ps) {
-        if (t_ps <= now_ps) return;
+    unsigned __int128 now_ps = 0;
+    auto eval_clocks_until = [&](unsigned __int128 t_ps) {
+        _fatal.check();
+        // Like the clocked scheduler, time does not advance once a fatal
+        // has been raised (spec §7.7).
+        if (t_ps <= now_ps || _fatal) return;
         now_ps = t_ps;
         dut->eval();
-        _harc_trace_dump_at((uint64_t)now_ps, "", (uint64_t)cycle_count);
-        if (_trace_time <= (uint64_t)now_ps) _trace_time = (uint64_t)now_ps + 1;
+        _harc_trace_dump_at(now_ps, "", (uint64_t)cycle_count);
+        if (_trace_time <= now_ps) _trace_time = now_ps + 1;
     };
 
     auto tick = [&]() {
+        _fatal.check();
         _harc_eval_negedge(dut);
         _harc_trace_dump_next("clk", (uint64_t)cycle_count);
-        now_ps = (long long)_trace_time;
+        now_ps = (unsigned __int128)_trace_time;
         _harc_eval_posedge(dut);
         _harc_trace_dump_next("clk", (uint64_t)(cycle_count + 1));
-        now_ps = (long long)_trace_time;
+        now_ps = (unsigned __int128)_trace_time;
         cycle_count++;
-        for (auto& _svc : _post_eval_services) _svc();
+        for (auto& _svc : _post_eval_services) { _svc(); harc_rt::cancellation_point(); }
         if (!_post_eval_services.empty()) dut->eval();
-        if (!_post_eval_services.empty()) { _harc_trace_dump_next("clk", (uint64_t)cycle_count); now_ps = (long long)_trace_time; }
-        for (auto& _c : _checkers) _c();
+        if (!_post_eval_services.empty()) { _harc_trace_dump_next("clk", (uint64_t)cycle_count); now_ps = (unsigned __int128)_trace_time; }
+        for (auto& _c : _checkers) { _c(); harc_rt::cancellation_point(); }
     };
 
     auto sim_logf_line = [&](FILE* f, const char* sev, const char* fmt, ...) {
@@ -216,8 +221,20 @@ int run_SequencerConnectTest(int argc, char** argv) {
         ctx.errors++;
         _fatal = true;
     });
+    // Runtime arithmetic faults (division/modulo by zero, signed MIN / -1)
+    // fail through the same FATAL path. The test stops at its next yield;
+    // until then later faults (a loop dividing by the same zero) are not
+    // re-reported once the run is already fatal.
+    harc_rt::HarcArithFatalScope _arith_fatal_scope([&](const char* message) {
+        if (_fatal) return;
+        harc_rt::log::harc_log_line(log_ctx.sim_log, &trace, cycle_count, "FATAL", message);
+        ctx.errors++;
+        _fatal = true;
+    });
 
-    sim_log_line("INFO", "seed=%llu", (long long)harc_rng.state);
+    // The seed line is logged at verbosity LOW so it prints at every
+    // `--verbosity` (the --seed help promises it on every run).
+    { harc_rt::log::HarcLogAttrScope _harc_seed_always(harc_rt::log::HARC_V_LOW, nullptr); sim_log_line("INFO", "seed=%llu", (long long)harc_rng.state); }
 
     harc_rt::ThreadScheduler sched;
     SeqEnv env;
@@ -229,7 +246,7 @@ int run_SequencerConnectTest(int argc, char** argv) {
             switch (__bb) {
             case 0: {
                 i = 0;
-                __t0 = (n - 1);
+                __t0 = ((uint64_t)(((uint64_t)((n) - (1))) & 0x1FFULL));
                 __bb = 1;
                 break;
             }
@@ -244,12 +261,16 @@ int run_SequencerConnectTest(int argc, char** argv) {
                 break;
             }
             case 3: {
-                i = (i + 1);
-                __bb = 1;
+                if ((i == __t0)) { __bb = 4; } else { __bb = 5; }
                 break;
             }
             case 4: {
                 return;
+                break;
+            }
+            case 5: {
+                i = (i + 1);
+                __bb = 1;
                 break;
             }
             default: return;
@@ -261,8 +282,8 @@ int run_SequencerConnectTest(int argc, char** argv) {
         while (true) {
             switch (__bb) {
             case 0: {
-                self.count = (self.count + 1);
-                self.sum = (self.sum + v);
+                self.count = ((uint64_t)(((uint64_t)((self.count + 1)) & 0xFFFFFFFFULL)));
+                self.sum = ((uint64_t)(((uint64_t)((self.sum + v)) & 0xFFFFFFFFULL)));
                 return;
                 break;
             }
@@ -289,7 +310,9 @@ int run_SequencerConnectTest(int argc, char** argv) {
                         sim_log_line("FAIL", "sequencer item sum=%lld, expected 10", harc_rt::harc_printf_ll(env.sb.sum));
                         ctx.errors++;
                     }
-                    sim_log_line("INFO", "PASS: sequencer dispatch stream connected to scoreboard sink");
+                    if (harc_rt::log::harc_log_enabled("INFO")) {
+                        sim_log_line("INFO", "PASS: sequencer dispatch stream connected to scoreboard sink");
+                    }
                     __done = true;
                     break;
                 }
@@ -305,6 +328,7 @@ int run_SequencerConnectTest(int argc, char** argv) {
     // before the first clock edge. Single-threaded — workers
     // haven't been spawned yet.
     sched.bootstrap();
+    try {
 
     // Drive the clock until the run coroutine completes.
     //
@@ -325,21 +349,22 @@ int run_SequencerConnectTest(int argc, char** argv) {
     // one posedge that observes the just-set values.
     _harc_eval_negedge(dut);
     _harc_trace_dump_next("clk", (uint64_t)cycle_count);
-    now_ps = (long long)_trace_time;
+    now_ps = (unsigned __int128)_trace_time;
     while (_run_slot.kind != harc_rt::WaitKind::Done && !_fatal) {
         _harc_eval_posedge(dut);
         _harc_trace_dump_next("clk", (uint64_t)(cycle_count + 1));
-        now_ps = (long long)_trace_time;
+        now_ps = (unsigned __int128)_trace_time;
         cycle_count++;
-        for (auto& _svc : _post_eval_services) _svc();
+        for (auto& _svc : _post_eval_services) { _svc(); harc_rt::cancellation_point(); }
         if (!_post_eval_services.empty()) dut->eval();
-        if (!_post_eval_services.empty()) { _harc_trace_dump_next("clk", (uint64_t)cycle_count); now_ps = (long long)_trace_time; }
-        sched.tick();
+        if (!_post_eval_services.empty()) { _harc_trace_dump_next("clk", (uint64_t)cycle_count); now_ps = (unsigned __int128)_trace_time; }
+        sched.tick(); harc_rt::cancellation_point();
         _harc_eval_negedge(dut);
         _harc_trace_dump_next("clk", (uint64_t)cycle_count);
-        now_ps = (long long)_trace_time;
-        for (auto& _c : _checkers) _c();
+        now_ps = (unsigned __int128)_trace_time;
+        for (auto& _c : _checkers) { _c(); harc_rt::cancellation_point(); }
     }
+    } catch (const harc_rt::HarcFatalAbort&) {}
 
 
     for (auto& _r : _auto_cov_reports) _r();

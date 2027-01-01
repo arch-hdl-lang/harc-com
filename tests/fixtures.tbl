@@ -7,7 +7,7 @@ pipe_reg_test           | PipeRegTest    | pipe_reg_test.sv       |
 single_port_ram_test    | SimpleMem      | single_port_ram.sv     |
 int_regs_test           | IntRegs        | int_regs.sv            |
 top_counter_test        | Top            | top_counter.sv         |
-backend_parity_test     | Top            | top_counter.sv         |
+tbir_backend_smoke_test | Top            | top_counter.sv         |
 const_expr_init_test    | Top            | top_counter.sv         |
 signed_use_site_test    | Top            | top_counter.sv         |
 signed_helper_param_test | Top           | top_counter.sv         |
@@ -19,6 +19,10 @@ lazy_impure_helper_test | Top              | top_counter.sv         |
 lazy_transactor_value_test | Top            | top_counter.sv         |
 lazy_message_noneval_test | Top            | top_counter.sv         |
 signed_host_state_test  | Top            | top_counter.sv         |
+wide_signed_default_test | Top           | top_counter.sv         |
+wide_testbench_default_test | Top        | top_counter.sv         |
+component_value_argument_test | Top      | top_counter.sv         |
+component_local_field_test | Top         | top_counter.sv         |
 signed_state_field_test | TlmReadInitiatorRuntimeLen | TlmReadInitiatorRuntimeLen.sv |
 msg_call_hoist_test     | Top            | top_counter.sv         |
 log_paths_test          | Top            | top_counter.sv         |
@@ -45,6 +49,7 @@ bare_stmt_scope_test    | Top            | top_counter.sv         |
 time_literal_test       | Top            | top_counter.sv         |
 check_phase_let_test    | Top            | top_counter.sv         |
 check_phase_shadow_let_test | Top        | top_counter.sv         |
+impl_local_shadow_test    | Top        | top_counter.sv         |
 watchdog_quiesce_test   | Top            | top_counter.sv         |
 agent_periodic_test     | Top            | top_counter.sv         |
 component_method_randomize_test | Top     | top_counter.sv         |
@@ -111,7 +116,12 @@ bound_component_split_bindings_test | DualByteSource | DualByteSource.sv |
 axilite_multi_payload_test | AxiLiteRegs | AxiLiteRegs.sv         |
 axilite_regs_full_test  | AxiLiteRegs    | AxiLiteRegs.sv         |
 regblock_basic_test     | AxiLiteRegs    | AxiLiteRegs.sv         |
+regblock_direct_bus_test | TlmMemory     | TlmMemory.sv           |
 regblock_fields_test    | AxiLiteRegs    | AxiLiteRegs.sv         |
+regblock_signed_field_test | AxiLiteRegs | AxiLiteRegs.sv |
+regblock_signed_reset_test | AxiLiteRegs | AxiLiteRegs.sv |
+regblock_typed_access_test | AxiLiteRegs | AxiLiteRegs.sv |
+addrmap_typed_read_let_test | AxiLiteRegs | AxiLiteRegs.sv |
 regblock_access_test    | AxiLiteRegs    | AxiLiteRegs.sv         |
 regblock_bitbash_test   | AxiLiteRegs    | AxiLiteRegs.sv         |
 regblock_addrmap_test   | AxiLiteRegs    | AxiLiteRegs.sv         |
@@ -172,11 +182,17 @@ buf_mgr_sm_test         | BufMgrSm       | buf_mgr_sm.sv data_mem_sm.sv free_lis
 aes_cipher_top_test     | AesCipherTop   | aes_cipher_top.sv aes_key_expand_128.sv xtime.sv |
 wide_reg_test           | WideReg        | wide_reg.sv            |
 signed_wide_ops_test    | Top            | top_counter.sv         |
+arch_result_width_carry_test | Top        | top_counter.sv         |
+const_exact_width_test       | Top        | top_counter.sv         |
+ternary_signed_widening_c08_test | Top            | top_counter.sv         |
+signed_remainder_constraint_test | Top | top_counter.sv |
+signed_wide_ordering_v1_test | Top         | top_counter.sv         |
 signed_wide_field_test  | Top            | top_counter.sv         |
 buf_mgr_test            | BufMgr         | buf_mgr.sv data_mem.sv next_ptr_mem.sv free_list_bank.sv setup_counter.sv |
 sha256_test             | Sha256         | sha256.sv              |
 cov_cross_bins_test     | Top            | top_counter.sv         |
 cov_runtime_bound_test  | Top            | top_counter.sv         |
+cov_runtime_signed_bounds_test | Top            | top_counter.sv         |
 cov_runtime_bin_value_test | Top         | top_counter.sv         |
 wide_cover_helper_test | WideCoverHelperTop | wide_cover_helper.sv |
 wait_any_of_test        | Top            | top_counter.sv         |
@@ -208,3 +224,6 @@ enum_variant_scope_test | Top            | top_counter.sv         |
 
 randomize_range_preference_test | Top | top_counter.sv | | |
 randomize_range_boundary_test | Top | top_counter.sv | | |
+regblock_field_reset_defaults_test | Top | top_counter.sv |
+
+randomize_rotating_preferences_test | Top | top_counter.sv | | |

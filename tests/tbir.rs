@@ -1,5 +1,5 @@
 //! TB-IR pipeline tests: AST → IR lowering snapshots, verifier checks,
-//! `LowerError::Unsupported` stubs, and tbir C++ emission smoke tests.
+//! precise lowering diagnostics, and tbir C++ emission smoke tests.
 //! The end-to-end v1-vs-tbir trace-equivalence gate runs out-of-band
 //! (`harc sim --codegen {v1,tbir}` + `harc trace-diff`); these tests
 //! lock the in-process shapes.
@@ -124,6 +124,41 @@ fn assert_cpp_typechecks(name: &str, cpp: &str) {
     );
 }
 
+fn assert_cpp_runs(name: &str, cpp: &str) {
+    let dir = std::env::temp_dir().join(format!("harc_tbir_{name}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create C++ run directory");
+    let source = dir.join("probe.cpp");
+    let binary = dir.join("probe");
+    std::fs::write(&source, cpp).expect("write C++ probe");
+    let compile = std::process::Command::new("c++")
+        .args(["-std=gnu++20"])
+        .arg("-I")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime"))
+        .arg(&source)
+        .arg("-o")
+        .arg(&binary)
+        .output()
+        .expect("spawn C++ compiler");
+    assert!(
+        compile.status.success(),
+        "C++ probe must compile\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&compile.stdout),
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let run = std::process::Command::new(&binary)
+        .output()
+        .expect("run C++ probe");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        run.status.success(),
+        "C++ probe must pass (status {})\nstdout:\n{}\nstderr:\n{}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
 fn v1_user_symbol(cpp: &str, kind: &str, source_name: &str) -> String {
     let prefix = format!("harc_user_{kind}_{source_name}_");
     cpp.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
@@ -164,22 +199,6 @@ fn assert_wiring_matches_v1(src: &str, what: &str) {
         "{what}: v1 emits no wiring — fixture is inert"
     );
     assert_eq!(v1, tb, "{what}: tbir must wire it exactly as v1 does");
-}
-
-/// The negative-test contract: every out-of-subset fixture must produce
-/// `LowerError::Unsupported` whose rendered message names the offending
-/// construct and points the user at `--codegen v1`.
-fn assert_unsupported(err: &lower::LowerError) -> String {
-    assert!(
-        matches!(err, lower::LowerError::Unsupported { .. }),
-        "must be LowerError::Unsupported: {err:?}"
-    );
-    let msg = err.to_string();
-    assert!(
-        msg.contains("--codegen v1"),
-        "unsupported error must suggest --codegen v1: {msg}"
-    );
-    msg
 }
 
 /// A construct no backend implements. The diagnostic must NOT suggest
@@ -228,12 +247,13 @@ fn bin_repr(v: &ir::CovBinValue) -> (&'static str, Option<u64>, Option<u64>) {
     fn bound(b: &ir::CovBinBound) -> Option<u64> {
         match b {
             ir::CovBinBound::Const(x) => Some(*x),
+            ir::CovBinBound::ConstSigned(x) => Some(*x as u64),
             ir::CovBinBound::Runtime(_) => Some(u64::MAX),
         }
     }
     match v {
         ir::CovBinValue::Eq(x) => ("eq", bound(x), None),
-        ir::CovBinValue::Range { lo, hi } => (
+        ir::CovBinValue::Range { lo, hi, .. } => (
             "range",
             lo.as_ref().and_then(bound),
             hi.as_ref().and_then(bound),
@@ -365,6 +385,62 @@ end test T"#,
     }
 }
 
+/// Boolean-origin metadata is retained for dimension checks, while bitwise
+/// constant folding preserves the full 64-bit result of noncanonical Boolean
+/// operands such as `~true`.
+#[test]
+fn const_bitwise_boolean_origin_preserves_raw_bits() {
+    let src = r#"const A = (~true) & (~false)
+const B = (~true) | false
+const C = (true ? ~true : false) | false
+const D = (false ? ~false : ~true) & (~false)
+const E = ~true
+const F = ~false
+const G = true & false
+const H : bool = true
+const I = ~(H & H)
+
+test T
+    let dut : Top
+    run
+        assert A == -2 else fail("A")
+        assert B == -2 else fail("B")
+        assert C == -2 else fail("C")
+        assert D == -2 else fail("D")
+        assert E == -2 else fail("E")
+        assert F == -1 else fail("F")
+        assert G == 0 else fail("G")
+        assert I < 0 else fail("typed Boolean promotion")
+    end run
+end test T"#;
+    let program = lower_src(src).expect("bitwise Boolean constants lower");
+    verify::verify_program(&program).expect("bitwise Boolean constants verify");
+    let ir = format!("{program}");
+    assert!(
+        ir.matches("18446744073709551614").count() >= 4,
+        "all complement-derived constants must retain 0xfffffffffffffffe: {ir}"
+    );
+    assert!(
+        !ir.contains("(1 == -2)"),
+        "bitwise Boolean result must not be canonicalized to 1: {ir}"
+    );
+
+    let invalid = r#"scoreboard S
+    lanes : Vec<uint<8>, (~true) & (~false)>
+end scoreboard S
+
+test T
+    let dut : Top
+    run
+    end run
+end test T"#;
+    let err = lower_src(invalid).expect_err("Boolean-origin vector length must be rejected");
+    assert!(
+        err.to_string().contains("integer expression"),
+        "Boolean-origin metadata must remain visible to dimension checks: {err}"
+    );
+}
+
 /// #494 P2a / #521: a `const` initializer referencing an undefined name
 /// is rejected with a precise `Invalid` diagnostic naming both the
 /// const and the unknown reference — never silently accepted.
@@ -453,8 +529,8 @@ test T
     let dut : Top
     run
         let epoch : uint<32> = 100
-        let tail_index : uint<32> = epoch - SYSTEMATIC_COUNT
-        let signed_next : sint<8> = SIGNED_STEP + SIGNED_STEP
+        let tail_index : uint<32> = (epoch - SYSTEMATIC_COUNT).resize<32>()
+        let signed_next : sint<8> = (SIGNED_STEP + SIGNED_STEP).resize<8>()
         assert tail_index == 36 else fail("tail")
         assert signed_next == -4 else fail("signed")
     end run
@@ -467,7 +543,15 @@ end test T"#,
     let mut saw_unsigned = false;
     let mut saw_signed = false;
     for stmt in run.blocks.iter().flat_map(|block| &block.stmts) {
-        let ir::Stmt::Assign(_, ir::Expr::Binary(_, lhs, rhs)) = stmt else {
+        let ir::Stmt::Assign(_, value) = stmt else {
+            continue;
+        };
+        // The widened sum is narrowed by `.resize<N>()` (owner decision D2).
+        let mut value = value;
+        while let ir::Expr::WidthCast { inner, .. } = value {
+            value = inner;
+        }
+        let ir::Expr::Binary(_, lhs, rhs) = value else {
             continue;
         };
         for value in [lhs.as_ref(), rhs.as_ref()] {
@@ -503,9 +587,9 @@ const S : sint<16> = -8
 scoreboard Counts
     total : uint<32> default 0
     hookable exercise()
-        total = total + U
-        total = total - V
-        total = total * V
+        total = (total + U).resize<32>()
+        total = (total - V).resize<32>()
+        total = (total * V).resize<32>()
         total = total / V
         total = total % V
         total = total << V
@@ -657,8 +741,8 @@ end test T"#
 #[test]
 fn const_sint_reinterprets_high_bit_patterns() {
     let cpp = emit_cpp_src(
-        r#"const ALL63 : sint<63> = 0xFFFFFFFFFFFFFFFF
-const CASTNEG : sint<8> = (0 - 1) as uint<8>
+        r#"const ALL63 : sint<63> = 0xFFFFFFFFFFFFFFFF as sint<63>
+const CASTNEG : sint<8> = 0xFF as sint<8>
 
 test T
     let dut : Top
@@ -670,8 +754,37 @@ end test T"#,
     );
     assert!(
         cpp.contains("((int64_t)(-1))"),
-        "sint reinterpretation must store -1; got:\n{cpp}"
+        "an explicit `as sint<N>` reinterpretation must store -1; got:\n{cpp}"
     );
+    // Without the cast the pattern is NOT reinterpreted (strict fit, owner
+    // decision): 2**64 - 1 does not fit `sint<63>`.
+    let err = lower_src(
+        r#"const ALL63 : sint<63> = 0xFFFFFFFFFFFFFFFF
+
+test T
+    let dut : Top
+    run
+        assert ALL63 == 0 else fail("x")
+    end run
+end test T"#,
+    )
+    .expect_err("2**64 - 1 does not fit sint<63>");
+    assert!(assert_invalid(&err).contains("does not fit `sint<63>`"));
+    // `as uint<8>` is the 8-bit value (255), the same as at runtime, so it
+    // does not fit a `sint<8>` constant.
+    let err = lower_src(
+        r#"const CASTU : sint<8> = (0 - 1) as uint<8>
+
+test T
+    let dut : Top
+    run
+        assert CASTU == 0 else fail("x")
+    end run
+end test T"#,
+    )
+    .expect_err("an 8-bit unsigned 255 must not fit sint<8>");
+    let msg = assert_invalid(&err);
+    assert!(msg.contains("value 255 does not fit `sint<8>`"), "{msg}");
     // Positive patterns still range-check: 255 has no negative reading.
     let err = lower_src(
         r#"const BAD : sint<8> = 0xFF
@@ -721,7 +834,7 @@ end test T"#,
 #[test]
 fn pure_helper_calls_fold_in_const_initializers() {
     let src = r#"function add(a: uint<8>, b: uint<8>) -> uint<8>
-    return a + b
+    return a +% b
 end function add
 
 function twice(x: uint<8>) -> uint<8>
@@ -747,7 +860,7 @@ end test T"#;
         assert!(text.contains(folded), "missing `{folded}` in:\n{text}");
     }
 
-    let multi_stmt = src.replace("return a + b", "let sum = a + b\n    return sum");
+    let multi_stmt = src.replace("return a +% b", "let sum = a + b\n    return sum");
     let msg = assert_not_implemented(
         &lower_src(&multi_stmt).expect_err("multi-statement helpers remain outside const folding"),
         lower::V1Status::EmitsUncompilable,
@@ -839,12 +952,19 @@ const RESULT : bool = negative_time() < 0"#,
         let source = format!(
             "{helper}\n\ntest T\n    let dut : Top\n    run\n        assert RESULT == false else fail(\"{label}\")\n    end run\nend test T"
         );
-        let prog = lower_src(&source).unwrap_or_else(|err| panic!("{label} helper folds: {err}"));
-        let text = format!("{prog}");
-        assert!(
-            text.contains("(0 == 0)"),
-            "{label} must coerce to the unsigned helper ABI before comparison:\n{text}"
+        // Strict fit (owner decision): -1 does not fit the unsigned
+        // helper slot, so it is an error rather than a reinterpreted
+        // 64-bit pattern.
+        let msg = assert_invalid(
+            &lower_src(&source).expect_err("-1 does not fit an unsigned helper slot"),
         );
+        assert!(msg.contains("does not fit"), "{label}: {msg}");
+        // A value that fits folds through the unsigned slot.
+        let fitting = source
+            .replace("(-1)", "(1)")
+            .replace("return -1", "return 1");
+        let prog = lower_src(&fitting).unwrap_or_else(|err| panic!("{label} helper folds: {err}"));
+        assert!(format!("{prog}").contains("(0 == 0)"), "{label}");
     }
 }
 
@@ -869,7 +989,7 @@ test T
         assert NEG_MOD == 0 - 1 else fail("x")
         assert (NEG_ONE >> 1) == NEG_ONE else fail("direct-shr")
         assert ((NEG_ONE + 0) >> 1) == NEG_ONE else fail("nested-shr")
-        assert ((NEG_ONE as uint<8>) >> 1) == 9223372036854775807 else fail("cast-shr")
+        assert ((NEG_ONE as uint<8>) >> 1) == 127 else fail("cast-shr")
         assert (NEG_ONE.sext<64>() >> 1) == NEG_ONE else fail("sext-shr")
     end run
 end test T"#,
@@ -884,8 +1004,8 @@ end test T"#,
         "signed const use sites must use arithmetic right shift; got:\n{cpp}"
     );
     assert!(
-        cpp.contains("((uint64_t)(((uint64_t)(((int64_t)(-1)))))) >> 1"),
-        "uint relabel casts must use logical right shift; got:\n{cpp}"
+        cpp.contains("((uint64_t)(((uint64_t)(((uint64_t)(((int64_t)(-1))) & 0xFFULL))))) >> 1"),
+        "a uint cast masks to its width and uses a logical right shift; got:\n{cpp}"
     );
     // The declared sint<8> source width reaches `.sext<64>()`, so the
     // emitter performs an explicit 8-to-64 sign extension before the
@@ -918,11 +1038,12 @@ end test T"#,
     );
 }
 
-/// Unsigned constants must retain uint64_t rank at use sites. Otherwise
-/// `sint`/`uint` mixed expressions lose C++'s usual-arithmetic conversion.
+/// A mixed `sint`/`uint` comparison of two typed constants used to pin
+/// C++'s usual-arithmetic conversion at the use site. Owner decision D1
+/// (R16) makes the mix a compile-time error; the user converts with `as`.
 #[test]
-fn const_mixed_signedness_use_preserves_usual_arithmetic_conversion() {
-    let cpp = emit_cpp_src(
+fn const_mixed_signedness_use_is_rejected() {
+    let error = lower_src(
         r#"const NEG : sint<8> = -1
 const ONE : uint<8> = 1
 
@@ -932,10 +1053,13 @@ test T
         assert !(NEG < ONE) else fail("mixed")
     end run
 end test T"#,
-    );
+    )
+    .expect_err("a sint/uint comparison must not lower");
     assert!(
-        cpp.contains("((int64_t)(-1)) < ((uint64_t)(1))"),
-        "mixed signed/unsigned consts must retain C++ conversion rank; got:\n{cpp}"
+        error
+            .to_string()
+            .contains("mixes signed and unsigned operands"),
+        "{error}"
     );
 }
 
@@ -948,7 +1072,7 @@ fn const_width_violation_is_rejected() {
     for (src_ty, init, needle) in [
         ("uint<8>", "0x1FF", "does not fit `uint<8>`"),
         ("uint<32>", "~0", "does not fit `uint<32>`"),
-        ("uint<32>", "0 - 1", "negative values cannot initialize"),
+        ("uint<32>", "0 - 1", "value -1 does not fit `uint<32>`"),
         ("sint<8>", "128", "does not fit `sint<8>`"),
         ("sint<8>", "0 - 129", "does not fit `sint<8>`"),
     ] {
@@ -1010,7 +1134,7 @@ fn const_width_boundaries_fold() {
 const S8_MAX  : sint<8>  = 127
 const S8_MIN  : sint<8>  = 0 - 128
 const U63     : uint<63> = (1 << 63) - 1
-const ALL_ONES : uint<64> = ~0
+const ALL_ONES : uint<64> = (~0) as uint<64>
 
 test T
     let dut : Top
@@ -1019,7 +1143,7 @@ test T
         assert S8_MAX == 127 else fail("x")
         assert S8_MIN + 128 == 0 else fail("x")
         assert U63 == 9223372036854775807 else fail("x")
-        assert ALL_ONES == ~0 else fail("x")
+        assert ALL_ONES == 0xFFFFFFFFFFFFFFFF else fail("x")
     end run
 end test T"#,
     );
@@ -1044,8 +1168,11 @@ fn const_invalid_evaluations_are_rejected() {
         ("1 / 0", "division by zero"),
         ("1 % 0", "modulo by zero"),
         ("1 / (BASE - BASE)", "division by zero"),
-        ("1 << 64", "shift amount 64 is out of range"),
-        ("1 >> 200", "shift amount 200 is out of range"),
+        // A literal-only shift is exact: 2**64 is a value, which then does
+        // not fit the declared type (strict fit).
+        ("1 << 64", "does not fit `uint<32>`"),
+        ("1 << 2000", "shift amount 2000 is out of range"),
+        ("BASE << 64", "shift amount 64 is out of range"),
         ("1 << (0 - 1)", "negative shift amount (-1)"),
         ("BAD + 1", "references itself"),
     ] {
@@ -1077,12 +1204,12 @@ end test T"#
 fn const_relabel_cast_folds() {
     let cpp = emit_cpp_src(
         r#"const ALL : uint<64> = (0 - 1) as uint<64>
-const BACK : sint<8> = (255 as sint<64>) >> 8
+const BACK : sint<8> = ((255 as sint<64>) >> 8) as sint<8>
 
 test T
     let dut : Top
     run
-        assert ALL == ~0 else fail("x")
+        assert ALL == 0xFFFFFFFFFFFFFFFF else fail("x")
         assert BACK == 0 else fail("x")
     end run
 end test T"#,
@@ -1188,10 +1315,10 @@ end test T"#,
         cpp.contains("static int64_t harc_helper_halve_twice(int64_t x)"),
         "sint helper with internal sint local must declare int64_t; got:\n{cpp}"
     );
-    // A `bool` return keeps uint64_t; only the sint param flips.
+    // A `bool` return uses its canonical Boolean carrier; the sint param stays signed.
     assert!(
-        cpp.contains("static uint64_t harc_helper_isneg(int64_t x)"),
-        "bool-returning helper keeps uint64_t return, int64_t sint param; got:\n{cpp}"
+        cpp.contains("static bool harc_helper_isneg(int64_t x)"),
+        "bool-returning helper uses bool return and int64_t sint param; got:\n{cpp}"
     );
 }
 
@@ -1278,8 +1405,14 @@ fn signed_wide_right_shift_uses_declared_width_arithmetic_helper() {
 end test T"#,
     );
     assert!(
-        cpp.matches("harc_rt::harc_ashr_u128").count() >= 3,
+        cpp.matches("harc_rt::harc_ashr_u128").count() >= 1,
         "wide signed shifts must use the arithmetic helper: {cpp}"
+    );
+    // `wide + 1` is a 129-bit sum (ARCH result width), held in HarcWide<5>,
+    // so its shift uses the HarcWide arithmetic helper at 129 bits.
+    assert!(
+        cpp.matches("harc_rt::harc_wide_ashr(").count() >= 2 && cpp.contains(", 129)"),
+        "nested wide signed shifts shift the 129-bit sum arithmetically: {cpp}"
     );
 }
 
@@ -1349,6 +1482,103 @@ fn top_counter_dump_ir_snapshot() {
     let prog = lower_src(&fixture("top_counter_test.harc")).expect("lowers");
     verify::verify_program(&prog).expect("verifies");
     insta::assert_snapshot!("top_counter_dump_ir", format!("{prog}"));
+}
+
+/// Numeric range induction variables must retain v1's signed int64 semantics
+/// in TB-IR, including when the range starts below zero.
+#[test]
+fn numeric_range_induction_is_signed() {
+    let prog = lower_src(&fixture("signed_numeric_range_test.harc")).expect("lowers");
+    verify::verify_program(&prog).expect("verifies");
+    let function = prog
+        .functions
+        .iter()
+        .find(|f| f.name.contains("SignedNumericRange"))
+        .expect("signed numeric range test function");
+    let induction = function
+        .locals
+        .iter()
+        .find(|local| local.name == "i")
+        .expect("numeric range induction local");
+    assert_eq!(induction.ty, ir::IrType::SInt(None));
+    let cached_bound = function
+        .locals
+        .iter()
+        .find(|local| local.name.starts_with("__t"))
+        .expect("cached negative upper bound local");
+    assert_eq!(cached_bound.ty, ir::IrType::SInt(None));
+    let positive_induction = function
+        .locals
+        .iter()
+        .find(|local| local.name == "i_3")
+        .expect("positive numeric range induction local");
+    assert_eq!(positive_induction.ty, ir::IrType::Unknown);
+    let dynamic_upper = function
+        .locals
+        .iter()
+        .find(|local| local.name == "dynamic_upper")
+        .expect("dynamic signed upper bound local");
+    assert_eq!(dynamic_upper.ty, ir::IrType::SInt(Some(64)));
+}
+
+#[test]
+fn numeric_range_rejects_unsigned_upper_beyond_signed_carrier() {
+    let src = r#"
+test MixedRange
+    let dut : Top
+    run
+        let lo : sint<64> = 0x7fffffffffffffff
+        let hi : uint<64> = 0xffffffffffffffff
+        for i in lo .. hi
+            log(info, "unreachable ${i}")
+        end for
+    end run
+end test MixedRange
+"#;
+    let program = lower_src(src).expect("dynamic mixed range lowers with a runtime failure guard");
+    assert!(
+        program.functions.iter().flat_map(|f| &f.blocks).any(|b| {
+            b.stmts.iter().any(|stmt| matches!(stmt, ir::Stmt::ErrorIncrement))
+        }),
+        "dynamic mixed range must contain a structured runtime failure"
+    );
+}
+
+#[test]
+fn positive_numeric_range_keeps_unsigned_port_assignment() {
+    let src = r#"
+test PositiveRangePort
+    let dut : Top
+    run
+        for i in 0 .. 1
+            dut.en = i
+        end for
+    end run
+end test PositiveRangePort
+"#;
+    let prog = lower_src(src).expect("positive range lowers");
+    verify::verify_program(&prog).expect("positive range verifies");
+    let cpp = emit_cpp_src(src);
+    assert!(cpp.contains("uint64_t i"), "positive range must retain unsigned induction: {cpp}");
+}
+
+#[test]
+fn pure_ternary_stays_an_expression() {
+    let src = r#"
+domain SysDomain
+  freq_mhz: 100
+end domain SysDomain
+test PureTernary
+    let dut : Top
+    clock clk = SysDomain
+    run
+        let selected : uint<8> = true ? 11 : 22
+        assert selected == 11 else fail("pure ternary")
+    end run
+end test PureTernary
+"#;
+    let cpp = emit_cpp_src(src);
+    assert!(cpp.contains("? 11 : 22"), "pure ternary was lowered into CFG: {cpp}");
 }
 
 /// Locks the dump-ir text for the arbiter fixture: request-mask
@@ -1760,7 +1990,7 @@ end testbench ProbeTb
 impl ProbeTest for ProbeTb
     run
         let before : uint<32> = user.read_probe()
-        user.force_probe(before + 1)
+        user.force_probe(before +% 1)
         user.release_probe()
     end run
 end impl ProbeTest"#;
@@ -1831,7 +2061,7 @@ impl ProbeTest for ProbeTb
     run
         driver.dut = dut
         let before : uint<32> = driver.read_probe()
-        driver.force_probe(before + 1)
+        driver.force_probe(before +% 1)
         driver.release_probe()
     end run
 end impl ProbeTest"#;
@@ -1997,6 +2227,14 @@ end impl ProbeTest"#,
     .unwrap();
     let merged = merge::merge_for_sim(vec![tb, test], None).expect("merge");
     let err = lower::lower_program_diagnostic(&merged).expect_err("probe type must be rejected");
+    assert!(matches!(
+        err.error(),
+        lower::LowerError::NotImplemented {
+            v1: lower::V1Status::Rejects,
+            ..
+        }
+    ));
+    cpp_tb::emit(&merged).expect_err("v1 rejects the same non-scalar probe type");
     let source = merged
         .source_for_id(err.source_id())
         .expect("diagnostic source remains available");
@@ -2012,11 +2250,11 @@ fn recovered_message_lowering_does_not_mask_a_later_assignment_diagnostic() {
 
     function read() -> uint<8>
         return value
-    end read
+    end function read
 
     function check_value()
         assert true else fail("value=${read()}")
-    end check_value
+    end function check_value
 end agent MessageModel"#,
     )
     .unwrap();
@@ -2039,7 +2277,7 @@ testbench CopyTb
 
     function reset()
         destination = holder.leaf
-    end reset
+    end function reset
 end testbench CopyTb"#;
     let testbench = harc::parser::parse_source_named("copy_tb.harc", testbench_source).unwrap();
     let test = harc::parser::parse_source_named(
@@ -2550,6 +2788,37 @@ fn watchdog_quiesce_emitted_cpp_snapshot() {
     );
 }
 
+#[test]
+fn data_scoreboard_watchdog_routes_through_component_ir() {
+    let src = r#"scoreboard Watched
+    hits : uint<32> default 0
+    watchdog
+        period 2 cycles
+        max_idle 10 cycles
+        log(info, "scoreboard watchdog")
+    end watchdog
+end scoreboard Watched
+testbench Tb
+    dut : Top
+    watched : Watched
+end testbench Tb
+impl T for Tb
+    run
+        wait 1 cycle
+    end run
+end impl T"#;
+    let prog = lower_src(src).expect("watchdog scoreboard lowers as a component");
+    verify::verify_program(&prog).expect("watchdog scoreboard verifies");
+    assert!(prog.scoreboards.is_empty());
+    let watched = prog
+        .components
+        .iter()
+        .find(|component| component.name == "Watched")
+        .expect("watchdog scoreboard component schema");
+    assert!(watched.watchdog.is_some());
+    assert!(emit_cpp_src(src).contains("Watched_watchdog"));
+}
+
 /// `env_quiesced_phase_test` exercises three TB-IR constructs together:
 ///   1. a DATA-ONLY `scoreboard` (`DrainSb`) bound as an env SUB-component
 ///      (`ComponentFieldKind::ScoreboardSub`) — accessed by the nested
@@ -2958,7 +3227,7 @@ end test RandTest
     // TBIR emits the typed Z3 solve block with all mutable state owned by the
     // selected run context.
     let cpp = tbir::emit(&prog, &merged, &cpp_tb::EmitOpts::default()).expect("emits");
-    assert!(cpp.contains("z3::solver"), "Z3 solve block emitted");
+    assert!(cpp.contains("auto& _s = _harc_ctx_lease.solver();"), "Z3 solve block emitted");
     assert!(
         cpp.contains("#include \"harc_z3_rt.h\""),
         "z3 runtime header included"
@@ -3126,17 +3395,13 @@ fn scoreboard_scalar_schema_and_write_width_are_verified() {
             ir::ScoreboardFieldKind::Scalar {
                 ty: ir::IrType::UInt(Some(128)),
                 default: ir::ScoreboardScalarDefault::Wide(words),
-            } if words == &[0, 0, 1]
+            } if words == &[0, 0, 1, 0]
         ));
     }
 
     for bad_ty in [
         ir::IrType::UInt(Some(0)),
-        ir::IrType::UInt(Some(harc::MAX_WIDTH_METHOD_BITS + 1)),
-        // Signed now shares the unsigned ceiling (harc#657): `sint<65>`
-        // is a valid field, so the invalid signed case is one past the
-        // ceiling, same as the unsigned row above it.
-        ir::IrType::SInt(Some(harc::MAX_WIDTH_METHOD_BITS + 1)),
+        ir::IrType::SInt(Some(0)),
         ir::IrType::Record(ir::RecordId(0)),
     ] {
         let mut broken = prog.clone();
@@ -3277,7 +3542,7 @@ end impl NarrowingTest
 
     let masked_write = read_types.replace(
         "let wide_copy = sb.wide\n        assert wide_copy[207:193] == 128",
-        "sb.narrow = (sb.wide & 0xFF) >> 4\n        sb.narrowq.push((sb.wide & 0xFF) >> 4)\n        let signed_a : sint<8> = -2\n        let signed_b : sint<8> = -1\n        sb.signed = signed_a & signed_b\n        sb.signedq.push(signed_a & signed_b)\n        sb.wide = sb.wide + 1",
+        "sb.narrow = (sb.wide & 0xFF) >> 4\n        sb.narrowq.push((sb.wide & 0xFF) >> 4)\n        let signed_a : sint<8> = -2\n        let signed_b : sint<8> = -1\n        sb.signed = signed_a & signed_b\n        sb.signedq.push(signed_a & signed_b)\n        sb.wide = (sb.wide + 1).resize<256>()",
     );
     let masked = lower_src(&masked_write).expect("a masked wide read can enter a narrow scalar");
     verify::verify_program(&masked).expect("the masked scalar write verifies");
@@ -3289,8 +3554,10 @@ end impl NarrowingTest
     .expect("mixed-carrier wide expressions emit");
     assert!(
         emitted.contains("harc_rt::harc_wide_zext<8>(255, 8)")
-            && emitted.contains("harc_rt::harc_wide_zext<8>(1, 1)"),
-        "wide/scalar operators promote the scalar to HarcWide<8>:\n{emitted}"
+            && emitted.contains("harc_rt::harc_wide_zext<9>(_tb.sb.wide, 256)")
+            && emitted.contains("harc_rt::harc_wide_zext<9>(1, 1)"),
+        "wide/scalar operators promote the scalar to HarcWide<8>, and the 257-bit \
+         `wide + 1` (ARCH result width) runs in HarcWide<9>:\n{emitted}"
     );
 
     let wide_read = ir::Expr::ScoreboardQuery {
@@ -3373,8 +3640,8 @@ end impl NarrowingTest
         );
         let err = lower_src(&narrowing).expect_err("storage literals must fit their declaration");
         assert!(
-            err.to_string().contains("narrows"),
-            "an over-width literal must identify storage narrowing: {err}"
+            err.to_string().contains("does not fit"),
+            "an over-width literal must be the strict-fit storage error: {err}"
         );
     }
 
@@ -3424,10 +3691,13 @@ end impl NarrowingTest
             "let wide_copy = sb.wide\n        assert wide_copy[207:193] == 128",
             statement,
         );
+        // A `sint` mask on a `uint` value is a mixed-signedness operator
+        // (owner decision D1), rejected before any narrowing is judged.
         let err = lower_src(&narrowing).expect_err("a signed mask cannot narrow a wide value");
         assert!(
-            err.to_string().contains("narrows"),
-            "signed masks retain the wide operand's bound: {err}"
+            err.to_string()
+                .contains("mixes signed and unsigned operands"),
+            "a signed mask on a wide unsigned value is rejected: {err}"
         );
     }
     let queue_narrowing = read_types.replace(
@@ -3483,7 +3753,7 @@ end transactor Source
 
 scoreboard Sink
     function accept(v: uint<8>)
-    end accept
+    end function accept
 end scoreboard Sink
 
 env E
@@ -3520,7 +3790,7 @@ end test T
     // parameter and the program behaves as written (built and run:
     // count=2 sum=8). TBIR now accepts and emits the same bridge.
     let mismatched_payload = non_hookable.replace(
-        "function accept(v: uint<8>)\n    end accept",
+        "function accept(v: uint<8>)\n    end function accept",
         "hookable accept(v: sint<8>)\n    end accept",
     );
     let prog = lower_src(&mismatched_payload).expect("TBIR lowers the sign conversion");
@@ -3586,7 +3856,7 @@ scoreboard Sink
     count : uint<32> default 0
 
     hookable accept(v: uint<8>)
-        count = count + 1
+        count = (count + 1).resize<32>()
     end accept
 end scoreboard Sink
 
@@ -3636,7 +3906,7 @@ transactor Relay
     count : uint<32> default 0
 
     hookable publish(v: uint<8>)
-        count = count + 1
+        count = (count + 1).resize<32>()
         emit observed(v)
     end publish
 
@@ -3649,7 +3919,7 @@ scoreboard Sink
     count : uint<32> default 0
 
     hookable accept(v: uint<8>)
-        count = count + v
+        count = (count + v).resize<32>()
     end accept
 end scoreboard Sink
 
@@ -3733,11 +4003,11 @@ transactor Relay
 
     when active
         hookable bump()
-            active_ticks = active_ticks + 1
+            active_ticks = (active_ticks + 1).resize<32>()
         end bump
 
         on 1 cycles
-            active_ticks = active_ticks + 1
+            active_ticks = (active_ticks + 1).resize<32>()
         end on
     end when
 end transactor Relay
@@ -3802,11 +4072,11 @@ transactor Relay
         ticks : uint<32> default 0
 
         hookable bump()
-            ticks = ticks + 1
+            ticks = (ticks + 1).resize<32>()
         end bump
 
         on 1 cycles
-            ticks = ticks + 1
+            ticks = (ticks + 1).resize<32>()
         end on
     end when
 end transactor Relay
@@ -3902,7 +4172,7 @@ end transactor Source
 scoreboard Sink
     count : uint<32> default 0
     hookable accept(v: uint<8>)
-        count = count + v
+        count = (count + v).resize<32>()
     end accept
 end scoreboard Sink
 
@@ -4125,7 +4395,7 @@ testbench QueueTb
 
     function enqueue(v: uint<32>)
         pending.push(v)
-    end enqueue
+    end function enqueue
 
     check
         assert pending.size() == 1
@@ -4420,8 +4690,8 @@ end impl QueueBoundaryTest
 /// earns, which is not the same grade for all of them. Fully specified
 /// `Vec<scalar, N>` elements are covered by the fixed-vector queue test below.
 ///
-/// Bare `Vec` and `list` keep `Unsupported`: v1 gives them a C++
-/// element type and builds. An ENUM does not — v1 emits the bare name
+/// Bare `Vec` and `list` are silent v1 type erasures: v1 gives them a
+/// fallback C++ element type and builds. An ENUM does not — v1 emits the bare name
 /// into `HarcQueue<Color>` and declares no C++ enum, so g++ refuses and
 /// `--codegen v1` is a dead end. One label used to cover all three.
 #[test]
@@ -4457,13 +4727,20 @@ end impl AggregateQueueTest
     );
 
     for elem in ["Vec", "list"] {
-        let msg = assert_unsupported(&lower_src(&prog(elem)).unwrap_err());
+        let msg = assert_not_implemented(
+            &lower_src(&prog(elem)).unwrap_err(),
+            lower::V1Status::SilentlyMisLowers,
+        );
         assert!(
             msg.contains("non-scalar queue element")
-                && msg.contains("has no typed queue representation yet"),
-            "`queue<{elem}>` must stay explicitly unsupported: {msg}"
+                && msg.contains("does not preserve the declared value shape"),
+            "`queue<{elem}>` must report the v1 type erasure: {msg}"
         );
-        cpp_tb::emit(&merged_src(&prog(elem))).expect("v1 emits these, which keeps it honest");
+        let v1 = cpp_tb::emit(&merged_src(&prog(elem))).expect("v1 emits the erased queue");
+        assert!(
+            v1.contains("HarcQueue<uint64_t> values"),
+            "v1 must erase `queue<{elem}>` to a scalar element: {v1}"
+        );
     }
 }
 
@@ -5833,12 +6110,12 @@ agent Mixed
     seen  : uint<32> default 0
 
     on in_ev(t)
-        seen = seen + 1
+        seen = (seen + 1).resize<32>()
         bump()
     end on
 
     hookable bump()
-        seen = seen + 1
+        seen = (seen + 1).resize<32>()
     end bump
 end agent Mixed
 
@@ -5954,7 +6231,7 @@ transactor LifecycleMonitor
     history : queue<LifeRec>
 
     hookable note_start(tag: uint<8>)
-        starts = starts + 1
+        starts = (starts + 1).resize<32>()
         let r : LifeRec
         r.tag = tag
         r.stamp = starts
@@ -5970,7 +6247,7 @@ end transactor LifecycleMonitor
 scoreboard LifeSink
     count : uint<32> default 0
     hookable accept(v: uint<8>)
-        count = count + 1
+        count = (count + 1).resize<32>()
     end accept
 end scoreboard LifeSink
 
@@ -6127,7 +6404,7 @@ fn active_mode_on_analysis_monitor_field_is_rejected() {
     // monitor classifier when an observation handler is also present.
     let reactive = passive_monitor_src(" active").replace(
         "end transactor LifecycleMonitor",
-        "    on 1 cycles\n        starts = starts + 1\n    end on\nend transactor LifecycleMonitor",
+        "    on 1 cycles\n        starts = (starts + 1).resize<32>()\n    end on\nend transactor LifecycleMonitor",
     );
     let err = lower_src(&reactive).expect_err("active periodic analysis monitor is invalid");
     let msg = assert_invalid(&err);
@@ -6146,7 +6423,7 @@ transactor ModeRelay
     published : uint<32> default 0
 
     hookable publish(v: uint<8>)
-        published = published + 1
+        published = (published + 1).resize<32>()
         emit observed(v)
     end publish
 
@@ -6155,7 +6432,7 @@ transactor ModeRelay
         aev    : out event<uint<8>>
 
         hookable activate()
-            acalls = acalls + 1
+            acalls = (acalls + 1).resize<32>()
             emit aev(1)
         end activate
     end when
@@ -6164,7 +6441,7 @@ end transactor ModeRelay
 scoreboard ModeSink
     count : uint<32> default 0
     hookable accept(v: uint<8>)
-        count = count + 1
+        count = (count + 1).resize<32>()
     end accept
 end scoreboard ModeSink
 "#
@@ -6293,7 +6570,7 @@ transactor Mon
     beats : uint<32> default 0
 
     on 1 cycles
-        beats = beats + 1
+        beats = (beats + 1).resize<32>()
     end on
 end transactor Mon
 
@@ -6356,7 +6633,7 @@ fn an_active_only_consumer_registers_only_when_active() {
         } else {
             ""
         };
-        let handler = "on req(v)\n            n = n + 1\n        end on";
+        let handler = "on req(v)\n            n = (n + 1).resize<32>()\n        end on";
         let body = if active_only {
             format!("    when active\n        {handler}\n    end when\n")
         } else {
@@ -6564,7 +6841,7 @@ fn scoreboard_method_testbench_field_lowers() {
 scoreboard Sb
     n : uint<32> default 0
     hookable bump()
-        n = n + 1
+        n = (n + 1).resize<32>()
     end bump
 end scoreboard Sb
 
@@ -6695,7 +6972,7 @@ end test ReinitTest
     // The body block is a loop participant (reachable from the header
     // branch), so the init re-runs per iteration by construction.
     assert!(
-        matches!(prog.records[0].fields[0].default, Some(5)),
+        matches!(prog.records[0].fields[0].default, Some(ir::ScalarDefault::Narrow(5))),
         "default carried into the schema"
     );
 }
@@ -6716,7 +6993,7 @@ test StructTest
     let dut : Top
     run
         let p : Pkt
-        p.count = p.count + 1
+        p.count = (p.count + 1).resize<16>()
         assert p.flag else fail("flag")
     end run
 end test StructTest
@@ -6728,8 +7005,8 @@ end test StructTest
     let rec = &prog.records[0];
     assert_eq!(rec.name, "Pkt");
     assert_eq!(rec.fields.len(), 3, "fields not double-counted from body");
-    assert_eq!(rec.fields[0].default, Some(1), "bool true → 1");
-    assert_eq!(rec.fields[1].default, Some(7));
+    assert_eq!(rec.fields[0].default, Some(ir::ScalarDefault::Narrow(1)), "bool true → 1");
+    assert_eq!(rec.fields[1].default, Some(ir::ScalarDefault::Narrow(7)));
     assert_eq!(rec.fields[2].default, None, "undefaulted field re-zeroes");
     // The body carries RecordInit + a RecordFieldWrite for `p.count`.
     let run = prog.function(prog.tests[0].run);
@@ -7857,7 +8134,7 @@ transactor Drv
         hookable get() -> uint<8>
             wait 1 cycle
             return 7
-        end hookable
+        end get
 {method}
     end when
 end transactor Drv
@@ -8033,7 +8310,7 @@ transactor Drv
         hookable step(n : uint<8>)
             dut.en = 1
             wait 1 cycle
-        end hookable
+        end step
     end when
 end transactor Drv
 
@@ -8203,7 +8480,7 @@ agent Outer
 
     function grab()
 BODY
-        seen = seen + 1
+        seen = (seen + 1).resize<32>()
     end function
 end agent Outer
 
@@ -8301,7 +8578,7 @@ agent Outer
     function grab()
         let b : Inner
 BODY
-        seen = seen + 1
+        seen = (seen + 1).resize<32>()
     end function
 end agent Outer
 
@@ -8797,7 +9074,7 @@ transactor Drv
         hookable step(n : uint<8>)
             dut.en = 1
             wait 1 cycle
-        end hookable
+        end step
     end when
 end transactor Drv
 
@@ -9074,7 +9351,7 @@ agent Src
 
     function take(b : Beat)
 {method}
-        n = n + 1
+        n = (n + 1).resize<32>()
     end function
 end agent Src
 
@@ -9492,7 +9769,7 @@ fn the_bound_to_arms_split_on_what_v1_does_with_the_clause() {
             "\n{kind} Watcher bound to BusAxiLite\n    hits : uint<32> default 0\n\n    \
              hookable poke(v: uint<32>)\n        bus.aw.addr = v\n        \
              bus.aw.valid = 1\n        bus.w.send(v, 15)\n        bus.aw.valid = 0\n    \
-             end hookable\nend {kind} Watcher\n\n"
+             end poke\nend {kind} Watcher\n\n"
         );
         let with_decl = sub(
             &base,
@@ -9538,7 +9815,7 @@ fn the_bound_to_arms_split_on_what_v1_does_with_the_clause() {
             "testbench AxiLiteBoundMonTb\n    dut : AxiLiteRegs",
             &format!(
                 "\n{kind} C\n    seen : uint<32> bound to AxilXactor default 0\n\n    \
-                 on 3 cycles\n        seen = seen + 1\n    end on\nend {kind} C\n\n\
+                 on 3 cycles\n        seen = (seen + 1).resize<32>()\n    end on\nend {kind} C\n\n\
                  testbench AxiLiteBoundMonTb\n    dut : AxiLiteRegs\n    c   : C"
             ),
         );
@@ -9620,7 +9897,7 @@ transactor Drv
         req : in event<uint<8>>
 
         on req(n)
-            fires = fires + n
+            fires = (fires + n).resize<8>()
 {poke}
         end on
     end when
@@ -9706,7 +9983,7 @@ transactor Drv
     fires : uint<8> default 0
 
     on bus.w.handshake(d)
-        fires = fires + 1
+        fires = (fires + 1).resize<8>()
     end on
 end transactor Drv
 
@@ -9743,8 +10020,8 @@ end impl T"#
     let hs = "    on bus.w.handshake(d)\n        sb.written.push(d)\n    end on";
     assert_eq!(bound_src.matches(hs).count(), 1, "unique anchor");
     for to in [
-        "    on bus.w.settle(d)\n        sb.errors = sb.errors + 1\n    end on",
-        "    on bus.handshake(d)\n        sb.errors = sb.errors + 1\n    end on",
+        "    on bus.w.settle(d)\n        sb.errors = (sb.errors + 1).resize<32>()\n    end on",
+        "    on bus.handshake(d)\n        sb.errors = (sb.errors + 1).resize<32>()\n    end on",
     ] {
         let err = lower_with_stdlib_bus_src(&bound_src.replace(hs, to)).unwrap_err();
         let msg = err.to_string();
@@ -9874,7 +10151,7 @@ end impl T"#
     for from in ["    on bus.w.handshake(d)\n        sb.written.push(d)\n    end on"] {
         assert_eq!(bound.matches(from).count(), 1, "unique anchor");
         for to in [
-            "    on bus.w.handshake()\n        sb.errors = sb.errors + 1\n    end on",
+            "    on bus.w.handshake()\n        sb.errors = (sb.errors + 1).resize<32>()\n    end on",
             "    on bus.w.handshake(d, e)\n        sb.written.push(d)\n    end on",
         ] {
             let src = bound.replace(from, to);
@@ -9885,26 +10162,17 @@ end impl T"#
 }
 
 #[test]
-fn discarded_scalar_expression_statements_lower_without_a_v1_fallback() {
-    let src = r#"test DiscardExpr
-    let dut : Top
-    run
-        1 + 2
-        true && false
-    end run
-end test DiscardExpr"#;
-    let prog = lower_src(src).expect("discarded scalar expressions lower");
-    verify::verify_program(&prog).expect("discarded scalar expressions verify");
-    let run = prog.function(prog.tests[0].run);
-    assert!(
-        run.blocks
-            .iter()
-            .flat_map(|block| &block.stmts)
-            .filter(|stmt| matches!(stmt, ir::Stmt::Assign(..)))
-            .count()
-            >= 2,
-        "both expressions must remain evaluated in unread temporaries: {run}"
-    );
+fn discarded_scalar_expression_statements_are_rejected() {
+    // Spec §1 "Statement separation": an expression statement must have an
+    // effect, so a pure value whose result is discarded is a compile error
+    // (it used to lower into unread temporaries).
+    for body in ["1 + 2", "true && false"] {
+        let src = format!(
+            "test DiscardExpr\n    let dut : Top\n    run\n        {body}\n    end run\nend test DiscardExpr"
+        );
+        let err = parse_source(&src).expect_err("a discarded pure expression is rejected");
+        assert!(err.to_string().contains("expression statement has no effect"), "{err}");
+    }
 }
 
 #[test]
@@ -9995,11 +10263,11 @@ agent Src
     seen : uint<32> default 0
 
     function takes(x: uint<8>)
-        seen = seen + x
+        seen = (seen + x).resize<32>()
     end function
 
     function takesr(t: Beat)
-        seen = seen + t.v
+        seen = (seen + t.v).resize<32>()
     end function
 end agent Src
 
@@ -10010,7 +10278,7 @@ transactor Drv
         hookable step(n: uint<8>)
             dut.en = 1
             wait 1 cycle
-        end hookable
+        end step
     end when
 end transactor Drv
 
@@ -10068,7 +10336,7 @@ agent Src
     seen : uint<32> default 0
 
     function takes(x: uint<8>) -> uint<8>
-        seen = seen + x
+        seen = (seen + x).resize<32>()
         return x
     end function
 
@@ -10079,7 +10347,7 @@ agent Src
     end function
 
     function robs(t: Beat)
-        seen = seen + t.v
+        seen = (seen + t.v).resize<32>()
     end function
 end agent Src
 
@@ -10197,7 +10465,7 @@ testbench Tb
         let result : Beat
         result.v = value
         return result
-    end make_result
+    end function make_result
 end testbench Tb
 
 impl T for Tb
@@ -10387,10 +10655,10 @@ end transaction Beat
 agent Src
     seen : uint<32> default 0
     function two(a: uint<8>, b: uint<8>)
-        seen = seen + a + b
+        seen = (seen + a + b).resize<32>()
     end function
     function tworec(a: uint<8>, t: Beat)
-        seen = seen + a + t.v
+        seen = (seen + a + t.v).resize<32>()
     end function
 end agent Src
 
@@ -10400,7 +10668,7 @@ transactor Drv
         hookable step2(m: uint<8>, n: uint<8>)
             dut.en = m
             wait 1 cycle
-        end hookable
+        end step2
     end when
 end transactor Drv
 
@@ -10454,18 +10722,18 @@ transactor Drv
         hookable step2(m: uint<8>, n: uint<8>)
             dut.en = m + n
             wait 1 cycle
-        end hookable
+        end step2
 
         hookable step2r(m: uint<8>, t: Beat)
             dut.en = m + t.v
             wait 1 cycle
-        end hookable
+        end step2r
 
         hookable outer(k: uint<8>)
             let b : Beat
 {body}
             wait 1 cycle
-        end hookable
+        end outer
     end when
 end transactor Drv
 
@@ -10597,7 +10865,7 @@ agent Src
     function fire()
         let b : Beat
         emit obs(b)
-        seen = seen + 1
+        seen = (seen + 1).resize<32>()
     end function
 end agent Src
 
@@ -10860,14 +11128,14 @@ testbench Tb
     n   : uint<32> default 0
 
     function tf(t: Beat) -> uint<8>
-        n = n + 1
+        n = (n + 1).resize<32>()
         return t.v
-    end tf
+    end function tf
 
     function ts(x: uint<8>) -> uint<8>
-        n = n + x
+        n = (n + x).resize<32>()
         return x
-    end ts
+    end function ts
 end testbench Tb
 
 impl T for Tb
@@ -10926,19 +11194,19 @@ transactor Drv
         hookable inner(t: Beat)
             dut.en = t.v
             wait 1 cycle
-        end hookable
+        end inner
 
         hookable innersc(k: uint<8>)
             dut.en = k
             wait 1 cycle
-        end hookable
+        end innersc
 
         hookable outer(n: uint<8>)
             let b : Beat
             let o : Other
 {body}
             wait 1 cycle
-        end hookable
+        end outer
     end when
 end transactor Drv
 
@@ -11023,16 +11291,16 @@ end scoreboard Sb
 agent Sink
     n : uint<32> default 0
     function fsc(x: uint<8>)
-        n = n + 1
+        n = (n + 1).resize<32>()
     end function
     function fseq(s: TSeq<Beat>)
-        n = n + 1
+        n = (n + 1).resize<32>()
     end function
     function fseqs(s: TSeq<uint<8>>)
-        n = n + 1
+        n = (n + 1).resize<32>()
     end function
     function fseqw(s: TSeq<uint<32>>)
-        n = n + 1
+        n = (n + 1).resize<32>()
     end function
 end agent Sink
 
@@ -11043,7 +11311,7 @@ testbench Tb
 
     function tseqf(s: TSeq<Beat>) -> uint<8>
         return 1
-    end tseqf
+    end function tseqf
 end testbench Tb
 
 impl T for Tb
@@ -11149,7 +11417,7 @@ agent Sink
         return s
     end function
     function fseq(s: TSeq<Beat>)
-        n = n + 1
+        n = (n + 1).resize<32>()
     end function
 end agent Sink
 
@@ -11159,7 +11427,7 @@ testbench Tb
 
     function passthru(s: TSeq<Beat>) -> TSeq<Beat>
         return s
-    end passthru
+    end function passthru
 end testbench Tb
 
 impl T for Tb
@@ -11252,7 +11520,7 @@ transactor Drv
         hookable dispatch(txns: TSeq<Beat>)
             dut.en = 1
             wait 1 cycle
-        end hookable
+        end dispatch
     end when
 end transactor Drv
 
@@ -11728,10 +11996,10 @@ end scoreboard Sb
 agent Src
     n : uint<32> default 0
     function obs(t: Beat)
-        n = n + 1
+        n = (n + 1).resize<32>()
     end function
     function obo(t: Other)
-        n = n + 1
+        n = (n + 1).resize<32>()
     end function
 end agent Src
 
@@ -11825,7 +12093,7 @@ fn a_connect_endpoint_may_name_the_owners_own_port() {
         )
         .replacen(
             "    connect",
-            "    hookable own_sink(v: uint<8>)\n        seen = seen + 1\n    end hookable\n\n    connect",
+            "    hookable own_sink(v: uint<8>)\n        seen = (seen + 1).resize<32>()\n    end own_sink\n\n    connect",
             1,
         )
         .replacen(
@@ -11897,7 +12165,7 @@ end domain SysDomain
 agent Prod
     n : uint<32> default 0
     function bump(v: uint<8>)
-        n = n + v
+        n = (n + v).resize<32>()
     end function
 end agent Prod
 
@@ -11990,7 +12258,7 @@ impl T for Tb
     clock clk = SysDomain
     run
         sb.q.push(7)
-        let guard = 0
+        let guard : uint<64> = 0
         assert (guard == 1 && sb.q.pop() == 7) || sb.q.size() == 1
             else fail("queue was popped despite the short circuit")
         wait 2 cycles
@@ -12050,11 +12318,20 @@ end impl T"#;
         "        wait until sb.q.pop() == 7",
         1,
     );
-    let msg = assert_unsupported(&lower_src(&wait).unwrap_err());
-    assert!(
-        msg.contains("queue pop") && msg.contains("wait until"),
-        "wait predicates keep their repeated-evaluation guard: {msg}"
-    );
+    let wait_prog = lower_src(&wait).expect("queue pop is materialized inside the polling loop");
+    verify::verify_program(&wait_prog).expect("effectful wait-until CFG verifies");
+    let wait_run = wait_prog.function(wait_prog.tests[0].run);
+    assert!(wait_run.blocks.iter().any(|block| matches!(
+        block.terminator,
+        ir::Terminator::WaitCycles(_, None, next)
+            if wait_run.blocks[next.index()].stmts.iter().any(|stmt| matches!(
+                stmt,
+                ir::Stmt::ScoreboardOp {
+                    op: ir::ScoreboardOp::QueuePop { .. },
+                    ..
+                }
+            ))
+    )), "the queue pop must be re-run after each polling wait:\n{wait_run}");
 
     let message = src.replacen(
         "        assert (guard == 1 && sb.q.pop() == 7) || sb.q.size() == 1\n            else fail(\"queue was popped despite the short circuit\")",
@@ -12144,7 +12421,7 @@ impl T for Tb
         model.q.push(3)
         let fronts = q.front() + sb.q.front() + model.q.front()
         assert fronts == 6 else fail("queue-front sum")
-        let total = q.pop() + sb.q.pop() + model.q.pop()
+        let total = (q.pop() + sb.q.pop() + model.q.pop()).resize<32>()
         assert total == 6 else fail("nested queue-pop sum")
     end run
 end impl T
@@ -12980,17 +13257,16 @@ end test T
     );
 }
 
-/// `apply` and a lifecycle block shared one arm on three transactor
-/// paths, and only one of them can ever reach it.
-///
-/// A lifecycle block is refused by the PARSER in any component that is
-/// not a `testbench`, so neither backend ever sees one on a transactor
-/// — the arm was promising `--codegen v1` for a program that does not
-/// parse anywhere. `apply` does reach it, and v1 does not implement it:
-/// `ComponentItem::Apply(_) => {}` in `cpp_tb`, so v1 emits the file
-/// with no trace of the aspect and without resolving its name.
+fn assert_component_apply_rejected(src: &str, expected: &str) {
+    let msg = assert_invalid(&lower_src(src).expect_err("TB-IR rejects the apply"));
+    assert!(msg.contains(expected), "{msg}");
+
+    let error = cpp_tb::emit(&merged_src(src)).expect_err("v1 rejects the apply");
+    assert!(error.0.contains(expected), "{error}");
+}
+
 #[test]
-fn a_transactor_apply_is_dropped_by_v1_and_a_lifecycle_block_never_parses() {
+fn bound_transactors_reject_unknown_aspects_and_lifecycle_blocks() {
     let target = |item: &str| {
         format!(
             r#"
@@ -13002,7 +13278,7 @@ transactor TlmMemTarget bound to TlmMemBus
     n : uint<32> default 0
 {item}
     thread bus.read(addr: uint<8>)
-        n = n + 1
+        n = (n + 1).resize<32>()
         return 1
     end thread
 end transactor TlmMemTarget
@@ -13022,17 +13298,16 @@ end impl T
 "#
         )
     };
-    // Initiator side: `hookable` methods instead of a `thread`, bound
-    // `active`. Two more copies of the same arm live on this path.
+    // The active initiator has a hookable method instead of a target thread.
     let initiator = |item: &str| {
         target(item)
             .replace(
                 "    thread bus.read(addr: uint<8>)
-        n = n + 1
+        n = (n + 1).resize<32>()
         return 1
     end thread",
                 "    hookable poke()
-        n = n + 1
+        n = (n + 1).resize<32>()
     end poke",
             )
             .replace("TlmMemTarget passive", "TlmMemTarget active")
@@ -13047,24 +13322,12 @@ end impl T
         lower_src(&prog("")).unwrap_or_else(|e| panic!("{label} control lowers: {e}"));
         cpp_tb::emit(&merged_src(&prog(""))).expect("v1 emits the control");
 
-        let src = prog(
-            "    apply Whatever
-",
-        );
-        let err = lower_src(&src).unwrap_err();
-        let msg = assert_not_implemented(&err, lower::V1Status::SilentlyMisLowers);
-        assert!(msg.contains("`apply` items"), "{label}: {msg}");
-        // v1 emits, and the aspect is nowhere in the output — it is not
-        // even resolved, so a name that exists nowhere emits clean.
-        let v1 = cpp_tb::emit(&merged_src(&src)).expect("v1 emits it");
-        assert!(
-            !v1.contains("Whatever"),
-            "{label}: the aspect is dropped without a word"
+        assert_component_apply_rejected(
+            &prog("    apply Whatever\n"),
+            "unknown aspect package `Whatever`",
         );
     }
 
-    // The lifecycle half cannot reach that arm at all: the parser
-    // rejects the block before any backend runs.
     for kw in ["setup", "check", "teardown"] {
         let src = target(&format!(
             "    {kw}
@@ -13081,9 +13344,8 @@ end impl T
     }
 }
 
-/// Test-scope `apply` reaches a separate lowering arm from component and
-/// transactor items, but v1 gives every reachable spelling the same semantics:
-/// it drops the item without even resolving the aspect name.
+/// An unresolved test-scope `apply` reaches the legacy test lowering arm.
+/// v1 drops that item without resolving the aspect name.
 #[test]
 fn a_test_scope_apply_is_dropped_by_v1_without_a_false_escape_hatch() {
     let control = r#"test T
@@ -13107,18 +13369,14 @@ end test T
     assert!(!apply_cpp.contains("Missing"));
 }
 
-/// Component-scope `apply` reaches the shared component-schema builder rather
-/// than the test or bound-transactor arms, but v1 gives it the same semantics:
-/// the aspect name is never resolved and the emitted component is byte-for-byte
-/// identical to the control.
 #[test]
-fn a_component_scope_apply_is_dropped_by_v1_without_a_false_escape_hatch() {
+fn agents_and_envs_reject_unknown_aspect_packages() {
     for keyword in ["agent", "env"] {
         let control = format!(
             r#"{keyword} Worker
     n : uint<8> default 0
     hookable bump()
-        n = n + 1
+        n = (n + 1).resize<8>()
     end bump
 end {keyword} Worker
 
@@ -13136,16 +13394,8 @@ end test T
         );
 
         lower_src(&control).unwrap_or_else(|err| panic!("{keyword} control lowers: {err}"));
-        let err = lower_src(&with_apply)
-            .err()
-            .unwrap_or_else(|| panic!("{keyword} apply must remain rejected"));
-        let msg = assert_not_implemented(&err, lower::V1Status::SilentlyMisLowers);
-        assert!(msg.contains("`apply` item in component `Worker`"), "{msg}");
-
-        let control_cpp = cpp_tb::emit(&merged_src(&control)).expect("v1 emits control");
-        let apply_cpp = cpp_tb::emit(&merged_src(&with_apply)).expect("v1 emits apply");
-        assert_eq!(apply_cpp, control_cpp, "v1 drops {keyword}-scope apply");
-        assert!(!apply_cpp.contains("Missing"));
+        cpp_tb::emit(&merged_src(&control)).expect("v1 emits control");
+        assert_component_apply_rejected(&with_apply, "unknown aspect package `Missing.Policy`");
     }
 }
 
@@ -13183,7 +13433,7 @@ transactor TlmMemTarget bound to TlmMemBus
     n : uint<32> default 0
 {field}
     thread bus.read(addr: uint<8>)
-        n = n + 1
+        n = (n + 1).resize<32>()
         return 1
     end thread
 end transactor TlmMemTarget
@@ -13260,8 +13510,8 @@ end impl T
     // emits the bare name for a record or an enum, v1 declares the
     // records it emits and no C++ enum at all, so `Color` is undeclared
     // in the subscriber signature. Every OTHER non-record payload goes
-    // through `record_field_c_type`, gets a real C++ type, and builds —
-    // so it keeps the honest `Unsupported`. One label used to cover
+    // through `record_field_c_type`, gets a fallback C++ type, and builds —
+    // but that type does not preserve the declaration. One label used to cover
     // both and promised a v1 that cannot build the enum half; splitting
     // it on "is it a NAMED type" instead got `string` wrong the other
     // way, since `string` parses as a named type and v1 builds it.
@@ -13278,16 +13528,19 @@ end impl T
         "    ev : out event<string>",
         "    ev : out event<queue<uint<8>>>",
     ] {
-        let msg = assert_unsupported(&lower_src(&prog(still_refused)).unwrap_err());
+        let msg = assert_not_implemented(
+            &lower_src(&prog(still_refused)).unwrap_err(),
+            lower::V1Status::SilentlyMisLowers,
+        );
         assert!(!msg.is_empty(), "`{still_refused}` keeps a reason");
-        cpp_tb::emit(&merged_src(&prog(still_refused))).expect("v1 emits and builds these");
+        cpp_tb::emit(&merged_src(&prog(still_refused))).expect("v1 emits the erased payload");
     }
     assert!(
         cpp_tb::emit(&merged_src(&prog("    ev : out event<string>")))
             .expect("v1 emits")
             .contains("std::vector<std::function<void(uint64_t)>> ev;"),
-        "…flattening the payload to a 64-bit integer, which is why the \
-         suggestion stays honest there"
+        "…flattening the payload to a 64-bit integer, which is why v1 is not \
+         a semantic fallback there"
     );
 
     // A `default` on an event field: pasted into the subscriber
@@ -13378,7 +13631,7 @@ transactor Poker
 
     when active
         hookable poke()
-            n = n + 1
+            n = (n + 1).resize<32>()
         end poke
     end when
 end transactor Poker
@@ -13409,7 +13662,7 @@ transactor AxilHelper bound to BusAxiLite
     v : Vec<uint<8>, 4>
 
     hookable poke()
-        n = n + 1
+        n = (n + 1).resize<32>()
     end poke
 end transactor AxilHelper
 
@@ -13573,7 +13826,7 @@ end impl T"#;
     ] {
         let err = lower_src(&bad).expect_err("an oversized state literal is rejected");
         let msg = assert_invalid(&err);
-        assert!(msg.contains("narrows"), "{label}: {msg}");
+        assert!(msg.contains("does not fit"), "{label}: {msg}");
     }
     let mut oversized_scalar_ir = prog.clone();
     let scalar_write = oversized_scalar_ir
@@ -15947,6 +16200,42 @@ end test T"#
     }
 }
 
+#[test]
+fn persistent_records_and_scoreboards_preserve_scalars_beyond_the_method_ceiling() {
+    let source = r#"struct WideRecord
+    values : list<sint<2048>>
+    nested : Vec<Vec<uint<2048>, 2>, 3>
+end struct WideRecord
+
+scoreboard WideBoard
+    scalar : uint<2048> default 0
+    values : list<sint<2048>>
+    nested : list<Vec<uint<2048>, 2>>
+end scoreboard WideBoard
+
+testbench Tb
+    dut : Top
+    board : WideBoard
+end testbench Tb
+
+impl PersistentWide for Tb
+    run
+        let value : WideRecord
+        wait 1 cycle
+    end run
+end impl PersistentWide"#;
+    let program = lower_src(source).expect("persistent wide values lower");
+    verify::verify_program(&program).expect("persistent wide values verify");
+    let cpp = tbir::emit(&program, &merged_src(source), &cpp_tb::EmitOpts::default())
+        .expect("persistent wide values emit");
+    assert!(
+        cpp.contains("std::vector<harc_rt::HarcWide<64>> values")
+            && cpp.contains("harc_rt::HarcWide<64> scalar")
+            && cpp.contains("std::array<harc_rt::HarcWide<64>, 2>"),
+        "{cpp}"
+    );
+}
+
 /// The other `records.rs` arms, each measured on its own.
 ///
 /// | construct | v1 | verdict |
@@ -16054,7 +16343,7 @@ fn the_record_field_arms_split_on_measured_v1_behaviour() {
     )
     .expect("component-only struct keep emits");
     assert!(component_cpp.contains("#include \"harc_z3_rt.h\""));
-    assert!(component_cpp.contains("z3::solver _s(_ctx);"));
+    assert!(component_cpp.contains("auto& _s = _harc_ctx_lease.solver();"));
 
     // Custom phases are separate TestItem bodies, not Scope run/check
     // blocks. They participate in the same source-level solver include
@@ -16069,7 +16358,7 @@ fn the_record_field_arms_split_on_measured_v1_behaviour() {
     )
     .expect("phase-only struct keep emits");
     assert!(phase_cpp.contains("#include \"harc_z3_rt.h\""));
-    assert!(phase_cpp.contains("z3::solver _s(_ctx);"));
+    assert!(phase_cpp.contains("auto& _s = _harc_ctx_lease.solver();"));
 
     // Both `default` shapes make v1 emit an initializer g++ rejects.
     for (decls, needle) in [
@@ -16103,7 +16392,7 @@ fn the_record_field_arms_split_on_measured_v1_behaviour() {
         ));
         let lowered = lower_src(&src).expect("fitting sized record default lowers");
         verify::verify_program(&lowered).expect("sized record default verifies");
-        assert_eq!(lowered.records[0].fields[0].default, Some(value));
+        assert_eq!(lowered.records[0].fields[0].default, Some(ir::ScalarDefault::Narrow(value)));
         let tbir = tbir::emit(&lowered, &merged_src(&src), &cpp_tb::EmitOpts::default())
             .expect("tbir emits fitting sized record default");
         let tbir_folded = format!("uint64_t a = {value};");
@@ -16408,7 +16697,14 @@ end impl T"#
     );
     let nested_vec_list =
         prog("scoreboard Sb\n    l : list<Vec<Vec<uint<8>, 2>, 3>>\nend scoreboard Sb");
-    assert_unsupported(&lower_src(&nested_vec_list).unwrap_err());
+    let nested_prog = lower_src(&nested_vec_list).expect("recursive fixed-vector list lowers");
+    verify::verify_program(&nested_prog).expect("recursive fixed-vector list verifies");
+    let nested_cpp = emit_cpp_src(&nested_vec_list);
+    assert!(
+        nested_cpp.contains("std::vector<std::array<std::array<uint64_t, 2>, 3>> l{};"),
+        "recursive list element layout must be preserved:\n{nested_cpp}"
+    );
+    assert_cpp_typechecks("nested_scoreboard_vec_list", &nested_cpp);
     let defaulted_list = prog("scoreboard Sb\n    l : list<uint<8>> default 0\nend scoreboard Sb");
     assert_not_implemented(
         &lower_src(&defaulted_list).unwrap_err(),
@@ -17391,11 +17687,8 @@ fn addrmap_bind_requires_a_declared_transactor_helper() {
 
 /// The unbound-transactor item arms, from BOTH declaration positions.
 ///
-/// These were two copies of the same 120-line match — the always-on
-/// walk and the `when active` walk — differing in one expression, so
-/// five of the rejections were the same rejection written twice. Every
-/// one said "re-run with `--codegen v1`"; only one of the six shapes
-/// they cover is something v1 gets right.
+/// Always-on and `when active` fields share a lowering path. The
+/// component-local `apply` restrictions depend on declaration position.
 ///
 /// | item | v1 emits | verdict |
 /// |---|---|---|
@@ -17403,7 +17696,6 @@ fn addrmap_bind_requires_a_declared_transactor_helper() {
 /// | `p : in uint<8>` / `out uint<8>` | `uint64_t p;` — the direction is dropped | `SilentlyMisLowers` |
 /// | `dut : Top default 1` | `VTop* dut = 1;` — "invalid conversion from 'int' to 'VTop*'" | `EmitsUncompilable` |
 /// | a second module-typed field | `_tb.drv.dut = dut; _tb.drv.other = dut;` — both bound, both driven | a real escape hatch |
-/// | `apply Some.Policy` | nothing at all | `SilentlyMisLowers` |
 ///
 /// Every row is asserted in both positions, because that is the
 /// property the merge is for.
@@ -17422,7 +17714,7 @@ transactor Drv
         hookable step(n : uint<8>)
 {body}
             wait 1 cycle
-        end hookable
+        end step
     end when
 end transactor Drv
 
@@ -17530,7 +17822,7 @@ transactor Drv
             dut.en = 1
             other.en = 1
             wait 1 cycle
-        end hookable
+        end step
     end when
 end transactor Drv
 
@@ -17601,22 +17893,14 @@ end impl T"#
         }
     }
 
-    // `apply` leaves no trace whatsoever.
-    for src in both("    apply Some.Policy") {
-        assert_not_implemented(
-            &lower_src(&src).unwrap_err(),
-            lower::V1Status::SilentlyMisLowers,
-        );
-    }
-    assert_eq!(
-        cpp_tb::emit(&merged_src(&drv(
-            "    dut : Top\n    apply Some.Policy",
-            "",
-            poke
-        )))
-        .expect("v1 emits"),
-        cpp_tb::emit(&merged_src(&drv("    dut : Top", "", poke))).expect("v1 emits"),
-        "the `apply` item leaves v1's output byte-identical"
+    let outer_apply = drv("    dut : Top\n    apply Some.Policy", "", poke);
+    assert_component_apply_rejected(&outer_apply, "unknown aspect package `Some.Policy`");
+
+    let active_apply = drv("    dut : Top", "        apply Known", poke);
+    let active_apply = format!("package Known\nend package Known\n{active_apply}");
+    assert_component_apply_rejected(
+        &active_apply,
+        "component-local apply inside `when active` is not supported",
     );
 
     // A second module-typed field remains unsupported independently of
@@ -17710,14 +17994,15 @@ end test T"#
 
     // The five shapes the routing predicate excludes. None of them may
     // reach the subscription arms — each is claimed elsewhere first.
-    lower_src(&agent("3 cycles", "seen = seen + 1")).expect("a periodic handler lowers");
+    lower_src(&agent("3 cycles", "seen = (seen + 1).resize<32>()"))
+        .expect("a periodic handler lowers");
     for (trigger, elsewhere) in [
-        ("clk", "the unresolved name `clk`"),
+        ("clk", "unknown identifier `clk`"),
         ("tagger.in_ev(t)", "transactor/method call `.in_ev(...)`"),
         ("other(t)", "helper call `other(...)`"),
         ("nosuch(t)", "helper call `nosuch(...)`"),
     ] {
-        let msg = match lower_src(&agent(trigger, "seen = seen + 1")) {
+        let msg = match lower_src(&agent(trigger, "seen = (seen + 1).resize<32>()")) {
             Ok(_) => panic!("`on {trigger}` unexpectedly lowered"),
             Err(e) => format!("{e:?}"),
         };
@@ -17731,7 +18016,7 @@ end test T"#
     // payload to a synthesized name the body never reads and lowers the
     // handler like the one-arg form (see
     // `a_no_arg_event_handler_lowers_like_the_one_arg_form`).
-    let none = agent("in_ev()", "seen = seen + 1");
+    let none = agent("in_ev()", "seen = (seen + 1).resize<32>()");
     lower_src(&none).expect("a no-payload `on <event>()` handler lowers");
     let v1 = cpp_tb::emit(&merged_src(&none)).expect("v1 emits");
     assert!(
@@ -17745,7 +18030,10 @@ end test T"#
     // Give `u` something else to bind to and v1 compiles and runs to a
     // value the source never asked for, which is the worse one and so
     // the arm's label.
-    for body in ["seen = seen + 1", "seen = seen + u"] {
+    for body in [
+        "seen = (seen + 1).resize<32>()",
+        "seen = (seen + u).resize<32>()",
+    ] {
         let two = agent("in_ev(t, u)", body);
         assert_not_implemented(
             &lower_src(&two).unwrap_err(),
@@ -17771,7 +18059,7 @@ agent Tagger
     seen  : uint<32> default 0
 {extra_field}
     on in_ev(t, u)
-        seen = seen + u
+        seen = (seen + u).resize<32>()
     end on
 end agent Tagger
 
@@ -17798,9 +18086,9 @@ end test T"#
         );
         let v1 = cpp_tb::emit(&merged_src(&src)).expect("v1 emits");
         let resolves_to = if field_shadow {
-            "tagger.seen + tagger.u;".to_string()
+            "tagger.seen + tagger.u)".to_string()
         } else {
-            format!("tagger.seen + {};", v1_const_symbol(&v1, "u"))
+            format!("tagger.seen + {})", v1_const_symbol(&v1, "u"))
         };
         assert!(
             v1.contains(&resolves_to),
@@ -17809,11 +18097,15 @@ end test T"#
     }
     // …and the one-argument control really does bind the name, so the
     // difference above is the dropped parameter and nothing else.
-    let one = agent("in_ev(t)", "seen = seen + t");
+    let one = agent("in_ev(t)", "seen = (seen + t).resize<32>()");
     lower_src(&one).expect("the control lowers");
     assert_eq!(
         cpp_tb::emit(&merged_src(&one)).expect("v1 emits"),
-        cpp_tb::emit(&merged_src(&agent("in_ev(t, u)", "seen = seen + t"))).expect("v1 emits"),
+        cpp_tb::emit(&merged_src(&agent(
+            "in_ev(t, u)",
+            "seen = (seen + t).resize<32>()"
+        )))
+        .expect("v1 emits"),
         "the extra parameter leaves no trace in v1's output"
     );
 }
@@ -17949,7 +18241,7 @@ testbench Tb
     m   : Model
     function peek(d: Top) -> uint<32>
         return d.count_out
-    end peek
+    end function peek
 end testbench Tb
 
 impl T for Tb
@@ -17972,26 +18264,11 @@ end impl T"#;
     );
 }
 
-/// `when` subtype blocks stay outside the lowered record shape, and
-/// this arm took three rounds of measurement because each of the first
-/// two looked at exactly one shape.
-///
-/// | shape | v1 |
-/// |---|---|
-/// | `randomize(q)` on the transaction itself | emits the guard and gates the conditional field on it |
-/// | the same subtype nested in another record, outer randomized | reaches it through an unconditional `randomize_Req` — no guard anywhere, and the field is not in the solve |
-/// | in a struct | the field is gone from the emitted struct entirely |
-///
-/// The first round measured a program with no `randomize` at all, so
-/// nothing about the guard was observable; the second measured the
-/// direct path and called the arm an escape hatch. The nested path is
-/// the worst of the three and so is the arm's label.
 #[test]
-fn record_when_subtype_splits_by_where_it_is_randomized_from() {
+fn guarded_transaction_fields_lower_for_direct_randomization() {
     let prog = |decl: &str, kind: &str| {
         format!(
             r#"{decl}
-
 test WhenTest
     let dut : Top
     run
@@ -18004,27 +18281,19 @@ end test WhenTest
         )
     };
     let txn = prog(
-        "transaction Req\n    op : uint<2>\n    when op == 1\n        addr : uint<32>\n    \
-         end when\nend transaction Req",
+        "transaction Req\n    op : uint<2>\n    when op == 1\n        addr : uint<32>\n    end when\nend transaction Req",
         "Req",
     );
-    let msg = assert_not_implemented(
-        &lower_src(&txn).unwrap_err(),
-        lower::V1Status::SilentlyMisLowers,
-    );
-    assert!(msg.contains("`when` subtype"), "names the construct: {msg}");
-    // DIRECTLY randomized, v1 emits the guard and gates the conditional
-    // field on it. This half is why the arm was once called an escape
-    // hatch, and it is real — it is just not the whole arm.
-    let v1 = cpp_tb::emit(&merged_src(&txn)).expect("v1 emits");
-    assert!(
-        v1.contains("if (q.op == 1) {   // active when-subtype field addr"),
-        "v1 emits the subtype guard: {v1}"
-    );
-    assert!(
-        v1.contains("q.addr = _val_addr;"),
-        "…and assigns the conditional field only under it: {v1}"
-    );
+    let lowered = lower_src(&txn).expect("direct guarded transaction lowers");
+    verify::verify_program(&lowered).unwrap();
+    assert!(lowered.records[0].field("addr").is_some());
+    let merged = merged_src(&txn);
+    let cpp = harc::codegen::tbir::emit(&lowered, &merged, &Default::default()).unwrap();
+    assert!(cpp.contains("#include \"harc_z3_rt.h\""), "{cpp}");
+    let pick = cpp.find("auto _when_r = _s.check();").unwrap();
+    let pin = cpp.find("_s.add(_z_op == _when_m.eval(_z_op, true));").unwrap();
+    let write = cpp.find("active when-subtype field addr").unwrap();
+    assert!(pick < pin && pin < write);
     // Reached through an OUTER record, the same subtype loses the guard
     // entirely. `randomize_Req` assigns the conditional field
     // unconditionally and the solver's problem table never mentions it.
@@ -18074,6 +18343,119 @@ end test WhenTest
         structs(&without),
         "the conditional field is gone from v1's struct"
     );
+}
+
+#[test]
+fn guarded_randomize_rejects_invalid_discriminator_dependencies() {
+    let test = r#"
+test Staged
+    let dut : Top
+    run
+        let p : Packet
+        randomize(p)
+        wait 1 cycle
+    end run
+end test Staged
+"#;
+    for (body, field) in [
+        (
+            r#"
+    mode : uint<1>
+    when mode == 0
+        selector : uint<1>
+    end when
+    when mode == 1
+        when selector == 1
+            value : uint<8>
+            keep value == 3
+        end when
+    end when
+"#,
+            "selector",
+        ),
+        (
+            r#"
+    when selector == 1
+        selector : uint<1>
+    end when
+"#,
+            "selector",
+        ),
+        (
+            r#"
+    values : list<uint<8>>
+    value : uint<8>
+    keep values.len() <= 2
+    when values.len() == 1
+        keep value == 3
+    end when
+"#,
+            "values",
+        ),
+    ] {
+        let source = format!("transaction Packet
+{body}end transaction Packet
+{test}");
+        let input = merged_src(&source);
+        let program = lower::lower_program(&input).unwrap();
+        let error = harc::codegen::tbir::emit(&program, &input, &Default::default()).unwrap_err();
+        assert!(error.to_string().contains(&format!("`when` discriminator `{field}`")), "{error}");
+    }
+}
+
+#[test]
+fn guarded_randomize_rejects_cyclic_discriminator_stage_order() {
+    let input = merged_src(r#"
+transaction Packet
+    !mode : uint<1>
+    when mode == 0
+        left : uint<1>
+        right : uint<1>
+        when left == 0
+            when right == 0
+                keep true
+            end when
+        end when
+        when right == 1
+            when left == 1
+                keep true
+            end when
+        end when
+    end when
+end transaction Packet
+test Staged
+    let dut : Top
+    run
+        let p : Packet
+        randomize(p)
+        wait 1 cycle
+    end run
+end test Staged
+"#);
+    let program = lower::lower_program(&input).unwrap();
+    let error = harc::codegen::tbir::emit(&program, &input, &Default::default()).unwrap_err();
+    assert!(error.to_string().contains("cyclic `when` discriminator dependencies"), "{error}");
+}
+
+#[test]
+fn guarded_fields_reject_unsupported_randomization_attributes() {
+    let source = r#"
+transaction Packet
+    mode : uint<1>
+    when mode == 0
+        value : uint<8> with [unique within test]
+    end when
+end transaction Packet
+test UnsupportedPolicy
+    let dut : Top
+    run
+        wait 1 cycle
+    end run
+end test UnsupportedPolicy
+"#;
+    let error = lower_src(source).unwrap_err();
+    let msg = assert_not_implemented(&error, lower::V1Status::SilentlyMisLowers);
+    assert!(msg.contains("attribute `[unique]` on guarded field `Packet.value`"), "{msg}");
 }
 
 /// A pure helper may hold a record local while keeping its scalar ABI. v1
@@ -18355,7 +18737,7 @@ fn fixed_vector_pure_helper_signatures_are_typed_end_to_end() {
     let cpp = emit_cpp_src(&src);
     assert!(
         cpp.contains("static std::array<uint64_t, 2> harc_helper_echo_vec(std::array<uint64_t, 2> values);")
-            && cpp.contains("static uint64_t harc_helper_vec_matches(std::array<uint64_t, 2> values, std::array<uint64_t, 2> expected);")
+            && cpp.contains("static bool harc_helper_vec_matches(std::array<uint64_t, 2> values, std::array<uint64_t, 2> expected);")
             && cpp.contains("std::array<uint64_t, 2> __ret{};")
             && cpp.contains("default: return {};"),
         "{cpp}"
@@ -18795,7 +19177,7 @@ function read_addr(d: Top, addr: uint<3>) -> uint<8>
 end function read_addr
 
 function double_it(x: uint<8>) -> uint<8>
-    return x + x
+    return (x + x).resize<8>()
 end function double_it
 
 test HelperMixTest
@@ -18807,6 +19189,50 @@ test HelperMixTest
     end run
 end test HelperMixTest
 "#;
+
+#[test]
+fn expression_only_bool_helper_converts_truthy_result_live() {
+    let src = r#"
+function pred(d: Top) -> bool
+    return 2
+end function pred
+
+test HelperBoolFastPathTest
+    let dut : Top
+    run
+        assert pred(dut) == true else fail("declared bool return")
+    end run
+end test HelperBoolFastPathTest
+"#;
+    let prog = lower_src(src).expect("expression-only bool helper lowers");
+    verify::verify_program(&prog).expect("expression-only bool helper verifies");
+    let run = prog.function(prog.tests[0].run);
+    let has_truthy_conversion = run.blocks.iter().flat_map(|block| &block.stmts).any(|stmt| {
+        let ir::Stmt::AssertCheck { cond, .. } = stmt else {
+            return false;
+        };
+        matches!(
+            cond,
+            ir::Expr::Binary(
+                ir::BinOp::Eq,
+                lhs,
+                rhs,
+            ) if matches!(
+                lhs.as_ref(),
+                ir::Expr::Binary(
+                    ir::BinOp::Ne,
+                    value,
+                    zero,
+                ) if matches!(value.as_ref(), ir::Expr::Literal { value: 2, .. })
+                    && matches!(zero.as_ref(), ir::Expr::Literal { value: 0, .. })
+            ) && matches!(rhs.as_ref(), ir::Expr::Literal { value: 1, .. })
+        )
+    });
+    assert!(
+        has_truthy_conversion,
+        "declared bool fast path must compare the live expression against zero:\n{run}"
+    );
+}
 
 /// Locks the inlined-CFG dump-ir text: the impure helper's body
 /// (DutWrite / WaitCycles / DutRead-return) appears inline in the run
@@ -18857,6 +19283,92 @@ fn helper_categorization_pure_vs_impure() {
         })
     });
     assert!(calls_double_it, "pure call survives as Expr::Call:\n{run}");
+}
+
+#[test]
+fn pure_void_helper_statement_calls_lower_and_verify() {
+    let src = r#"
+function empty()
+end function empty
+
+function local_only()
+    let x: uint<8> = 7
+end function local_only
+
+function bare_return()
+    return
+end function bare_return
+
+function typed() -> uint<8>
+    return 7
+end function typed
+
+test PureVoidHelperCalls
+    let dut : Top
+    run
+        empty()
+        local_only()
+        bare_return()
+        let value = typed()
+        assert value == 7 else fail("typed helper")
+    end run
+end test PureVoidHelperCalls
+"#;
+    let prog = lower_src(src).expect("pure void helper calls lower");
+    verify::verify_program(&prog).expect("pure void helper calls verify");
+    let run = prog.function(prog.tests[0].run);
+    let void_calls = run
+        .blocks
+        .iter()
+        .flat_map(|block| &block.stmts)
+        .filter(|stmt| matches!(stmt, ir::Stmt::HelperCall { .. }))
+        .count();
+    assert_eq!(void_calls, 3, "void helpers use statement calls:\n{run}");
+    assert!(run.blocks.iter().flat_map(|block| &block.stmts).any(|stmt| {
+        matches!(stmt, ir::Stmt::Assign(_, ir::Expr::Call(ir::CallTarget::Helper { name, ret, .. }, _)) if name == "typed" && matches!(ret, ir::IrType::UInt(Some(8))))
+    }));
+}
+
+#[test]
+fn pure_void_helper_statement_call_rejects_bad_argument_type() {
+    let src = r#"
+function consume(value: Vec<uint<8>, 2>)
+end function consume
+
+test PureVoidHelperBadArg
+    let dut : Top
+    let sample : Vec<uint<8>, 2>
+    run
+        consume(sample)
+    end run
+end test PureVoidHelperBadArg
+"#;
+    let mut prog = lower_src(src).expect("pure void helper call lowers");
+    let run_id = prog.tests[0].run;
+    let run = &mut prog.functions[run_id.index()];
+    let call = run
+        .blocks
+        .iter_mut()
+        .flat_map(|block| &mut block.stmts)
+        .find_map(|stmt| match stmt {
+            ir::Stmt::HelperCall { call } => Some(call),
+            _ => None,
+        })
+        .expect("void helper call is represented as a statement");
+    let ir::Expr::Call(_, args) = call else {
+        panic!("expected helper call expression")
+    };
+    args[0] = ir::Expr::Literal {
+        value: 1,
+        ty: ir::IrType::UInt(Some(16)),
+    };
+    let errors = verify::verify_program(&prog).expect_err("bad void helper argument type rejected");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.to_string().contains("argument 1")),
+        "{errors:?}"
+    );
 }
 
 /// CFG-inlined free helpers and direct testbench-method calls are value
@@ -19043,15 +19555,15 @@ end test PureLazyTest
 
     let waiting = fixture("lazy_impure_helper_test.harc").replace(
         "        let free_and = false && nested_tick(dut)",
-        "        wait until nested_tick(dut)",
+        "        let free_and = false\n        wait until nested_tick(dut)",
     );
-    let msg = assert_unsupported(
-        &lower_src(&waiting).expect_err("an impure helper cannot run inside wait-until"),
-    );
-    assert!(
-        msg.contains("wait until") && msg.contains("statement materialization"),
-        "wait-until keeps its repeated-evaluation diagnostic: {msg}"
-    );
+    let waiting_prog = lower_src(&waiting).expect("an impure helper runs in the polling CFG");
+    verify::verify_program(&waiting_prog).expect("helper polling CFG verifies");
+    let waiting_run = waiting_prog.function(waiting_prog.tests[0].run);
+    assert!(waiting_run.blocks.iter().any(|block| matches!(
+        block.terminator,
+        ir::Terminator::WaitCycles(_, None, _)
+    )), "effectful wait-until owns a cycle back-edge:\n{waiting_run}");
 }
 
 /// Bound and sibling transactor value calls are hoisted into call statements.
@@ -19319,7 +19831,7 @@ function fact(n: uint<8>) -> uint<32>
     if n <= 1
         return 1
     end if
-    return n * fact(n - 1)
+    return n *% fact(n -% 1)
 end function fact
 
 test RecTest
@@ -19338,7 +19850,7 @@ end test RecTest
         "the prototype must precede the body so the self-call resolves; got:\n{cpp}"
     );
     assert!(
-        cpp.contains("harc_helper_fact((n - 1))"),
+        cpp.contains("harc_helper_fact(((uint64_t)(((uint64_t)((n - 1)) & 0xFFULL))))"),
         "the self-call must emit as a real call; got:\n{cpp}"
     );
 
@@ -19349,7 +19861,7 @@ function ping(x: uint<8>) -> uint<8>
     if x == 0
         return 0
     end if
-    return pong(x - 1)
+    return pong(x -% 1)
 end function ping
 
 function pong(x: uint<8>) -> uint<8>
@@ -20737,7 +21249,7 @@ testbench WideFmtTb
     calls : uint<8> default 0
 
     function bump(x: uint<8>) -> uint<8>
-        calls = calls + 1
+        calls = (calls + 1).resize<8>()
         return x
     end function bump
 end testbench WideFmtTb
@@ -20846,7 +21358,7 @@ fn tbir_emit_helper_mix() {
         "static uint64_t harc_helper_double_it(uint64_t x);",
         "static uint64_t harc_helper_double_it(uint64_t x) {",
         "harc_helper_double_it(__t",
-        "for (int _w = 0; _w < 1; _w++) tick();",
+        "for (int64_t _w = 0; _w < 1; _w++) { if (_fatal) throw harc_rt::HarcFatalAbort{}; tick(); }",
     ] {
         assert!(cpp.contains(marker), "missing marker `{marker}` in:\n{cpp}");
     }
@@ -20969,7 +21481,8 @@ fn verifier_catches_bad_wait_clock() {
 /// eval_clocks_until loop: advance to whichever clock's next edge is
 /// sooner until the named clock has seen N more rising edges, service
 /// actor schedulers on each primary edge without re-entering the active
-/// run slot, then run the checkers.
+/// run slot, then run the checkers. A fatal that ended the loop with edges
+/// still owed aborts the run after that checker pass.
 #[test]
 fn tbir_emit_wait_on_clock_inline_loop() {
     let merged = merged_src(WAIT_ON_CLOCK_SRC);
@@ -20977,15 +21490,18 @@ fn tbir_emit_wait_on_clock_inline_loop() {
     verify::verify_program(&prog).expect("verifies");
     let cpp = tbir::emit(&prog, &merged, &cpp_tb::EmitOpts::default()).expect("emits");
     for marker in [
-        "{ if (_harc_actor_tick_due) { _harc_advance_actors(); \
-         _harc_actor_tick_due = false; } long long _target = \
-         clocks_[1].rising_count + (long long)(2); while \
-         (clocks_[1].rising_count < _target && !_fatal) {",
-        "long long _next = clocks_[0].next_edge_ps;",
+        "{ if (_harc_actor_tick_due) { _harc_advance_actors(); harc_rt::cancellation_point(); \
+         _harc_actor_tick_due = false; } uint64_t _remaining = \
+         (uint64_t)(2); while (_remaining > 0 && !_fatal) {",
+        "uint64_t _before_rising = clocks_[1].rising_count;",
+        "unsigned __int128 _next = clocks_[0].next_edge_ps;",
         "for (auto& _ck : clocks_) if (_ck.next_edge_ps < _next) _next = _ck.next_edge_ps;",
         "eval_clocks_until(_next);",
+        "uint64_t _advanced = clocks_[1].rising_count - _before_rising;",
+        "if (_advanced > 0) _remaining = _advanced >= _remaining ? 0 : _remaining - _advanced;",
         "if (cycle_count != _before_cycle) _harc_advance_actors();",
-        "} for (auto& _c : _checkers) _c(); }",
+        "} for (auto& _c : _checkers) { _c(); harc_rt::cancellation_point(); } \
+         if (_remaining > 0) throw harc_rt::HarcFatalAbort{}; }",
     ] {
         assert!(
             cpp.contains(marker),
@@ -21015,13 +21531,14 @@ end test LoopTest
     let prog = lower_src(src).expect("lowers");
     verify::verify_program(&prog).expect("verifies");
     let f = prog.function(prog.tests[0].run);
-    // init block jumps to a header that branches on `i < 4`.
+    // init block jumps to a header that branches on `i <= 4`; the latch also
+    // branches around the increment at the inclusive terminal value.
     let n_branches = f
         .blocks
         .iter()
         .filter(|b| matches!(b.terminator, ir::Terminator::Branch(..)))
         .count();
-    assert_eq!(n_branches, 1, "one loop header:\n{f}");
+    assert_eq!(n_branches, 2, "header plus terminal latch:\n{f}");
     let has_latch = f.blocks.iter().any(|b| {
         matches!(b.terminator, ir::Terminator::Jump(_))
             && b.stmts
@@ -21165,6 +21682,229 @@ fn tbir_emit_scaffolding_contract() {
     ] {
         assert!(cpp.contains(marker), "missing scaffolding marker `{marker}`");
     }
+}
+
+#[test]
+fn clock_periods_must_have_two_positive_half_cycles() {
+    let source = |mhz| {
+        format!(
+            "domain D\n  freq_mhz: {mhz}\nend domain D\n\n\
+             test T\n    let dut : Top\n    clock clk = D\n    run\n\
+             \x20       wait 1 cycle\n    end run\nend test T\n"
+        )
+    };
+
+    for (mhz, period) in [(333, 3003)] {
+        let msg = assert_invalid(&lower_src(&source(mhz)).unwrap_err());
+        assert!(msg.contains(&format!("invalid period of {period} ps")), "{msg}");
+        assert!(msg.contains("positive and even"), "{msg}");
+    }
+    // Above 1 THz the period would round to 0 ps; the domain itself is
+    // rejected, naming the bad frequency.
+    let msg = assert_invalid(&lower_src(&source(2_000_000)).unwrap_err());
+    assert!(
+        msg.contains("`freq_mhz: 2000000`") && msg.contains("no greater than 1000000"),
+        "{msg}"
+    );
+
+    let mut corrupted = lower_src(&source(100)).expect("valid 10 ns clock lowers");
+    corrupted.tests[0].clocks[0].period_ps = 0;
+    let errors = verify::verify_program(&corrupted).unwrap_err();
+    assert!(
+        errors.iter().any(|error| matches!(
+            error,
+            verify::VerifyError::BadProgramRef { what }
+                if what.contains("invalid period 0 ps")
+        )),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn cycle_counts_saturate_instead_of_wrapping_at_host_api_widths() {
+    let cpp = emit_cpp_src(
+        r#"
+test CountSaturation
+    let dut : Top
+    run
+        let dynamic : uint<64> = 4294967296
+        wait 4294967296 cycles
+        wait dynamic cycles
+    end run
+end test CountSaturation
+"#,
+    );
+
+    assert!(
+        cpp.contains("co_await harc_rt::wait_cycles(_slot, (uint32_t)(4294967295ULL));"),
+        "{cpp}"
+    );
+    assert!(
+        cpp.contains("harc_rt::harc_u64_shift_count((uint64_t)(dynamic), 4294967295ULL)"),
+        "{cpp}"
+    );
+    assert!(!cpp.contains("(uint32_t)(4294967296)"), "{cpp}");
+    assert!(cpp.contains("uint64_t cycle_count = 0;"), "{cpp}");
+}
+
+#[test]
+fn runtime_logging_and_trace_preserve_cycles_above_signed_int_range() {
+    assert_cpp_runs(
+        "runtime_cycle_width",
+        r#"
+#include "harc_log_rt.h"
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+
+int main() {
+    constexpr uint64_t cycle = 4294967296ULL;
+    char line[512] = {};
+
+    FILE* log = std::tmpfile();
+    if (!log) return 1;
+    harc_rt::log::harc_log_file_line(log, cycle, "INFO", "boundary");
+    std::rewind(log);
+    if (!std::fgets(line, sizeof(line), log)) return 2;
+    if (!std::strstr(line, "[cycle:4294967296 INFO] boundary")) return 3;
+    std::fclose(log);
+
+    harc_rt::trace::HarcTraceWriter trace;
+    trace.out = std::tmpfile();
+    if (!trace.out) return 4;
+    trace.enabled = true;
+    const unsigned __int128 wide_time = static_cast<unsigned __int128>(UINT64_MAX) + 1;
+    trace.set_timing(wide_time, "clk", cycle);
+    trace.raw("boundary", cycle, "");
+    trace.set_timing(~static_cast<unsigned __int128>(0), "clk", cycle);
+    trace.raw("max_time", cycle, "");
+    std::rewind(trace.out);
+    std::memset(line, 0, sizeof(line));
+    if (!std::fgets(line, sizeof(line), trace.out)) return 5;
+    if (!std::strstr(line, "\"cycle\":4294967296")) return 6;
+    if (!std::strstr(line, "\"vcd_time\":18446744073709551616")) return 7;
+    if (harc_rt::trace::harc_wave_time(wide_time) != UINT64_MAX) return 8;
+    if (!std::fgets(line, sizeof(line), trace.out)) return 9;
+    if (!std::strstr(line, "\"vcd_time\":340282366920938463463374607431768211455")) return 10;
+    trace.close();
+    return 0;
+}
+"#,
+    );
+}
+
+#[test]
+fn signed_and_secondary_cycle_count_lanes_do_not_wrap_or_turn_negative_huge() {
+    let signed = emit_cpp_src(
+        r#"
+test SignedCount
+    let dut : Top
+    run
+        let negative : sint<64> = -1
+        wait negative cycles
+        wait -9223372036854775808 cycles
+    end run
+end test SignedCount
+"#,
+    );
+    assert!(
+        signed.contains("int64_t _harc_count = (int64_t)(negative)"),
+        "{signed}"
+    );
+    assert!(
+        signed.contains("_harc_count <= 0 ? 0ULL"),
+        "{signed}"
+    );
+    assert!(!signed.contains("(uint64_t)(-(9223372036854775808))"), "{signed}");
+    assert_cpp_typechecks("signed_count_clamp", &signed);
+
+    let handler = emit_cpp_src(
+        r#"
+test HandlerCount
+    let dut : Top
+    run
+        on true
+            wait 4294967296 cycles
+        end on
+        wait 1 cycle
+    end run
+end test HandlerCount
+"#,
+    );
+    assert!(
+        handler.contains("co_await harc_rt::wait_cycles(_slot, (uint32_t)(4294967295ULL));"),
+        "{handler}"
+    );
+    assert!(!handler.contains("(uint32_t)(4294967296)"), "{handler}");
+
+    let helper = emit_cpp_src(
+        r#"
+function delay_count(n: uint<64>)
+    wait n cycles
+end function delay_count
+
+test HelperCount
+    let dut : Top
+    run
+        delay_count(4294967296)
+    end run
+end test HelperCount
+"#,
+    );
+    assert!(
+        helper.contains("for (int64_t _w = 0; _w <"),
+        "{helper}"
+    );
+    assert!(!helper.contains("for (int _w = 0; _w <"), "{helper}");
+}
+
+#[test]
+fn named_clock_waits_count_remaining_edges_without_target_overflow() {
+    let cpp = emit_cpp_src(
+        r#"
+domain D
+    freq_mhz: 100
+end domain D
+
+test NamedClockCount
+    let dut : Top
+    clock clk = D
+    run
+        let count : uint<64> = 18446744073709551615
+        wait count cycles on clk
+    end run
+end test NamedClockCount
+"#,
+    );
+
+    assert!(cpp.contains("uint64_t _remaining = (uint64_t)("), "{cpp}");
+    assert!(cpp.contains("uint64_t rising_count;"), "{cpp}");
+    assert!(cpp.contains("unsigned __int128 now_ps = 0;"), "{cpp}");
+    assert!(cpp.contains("unsigned __int128 next_edge_ps;"), "{cpp}");
+    assert!(cpp.contains("if (_advanced > 0) _remaining ="), "{cpp}");
+    assert!(!cpp.contains("rising_count + (long long)"), "{cpp}");
+
+    let handler = emit_cpp_src(
+        r#"
+domain D
+    freq_mhz: 100
+end domain D
+
+test NamedClockHandlerCount
+    let dut : Top
+    clock clk = D
+    run
+        on true
+            wait 18446744073709551615 cycles on clk
+        end on
+        wait 1 cycle
+    end run
+end test NamedClockHandlerCount
+"#,
+    );
+    assert!(handler.contains("uint64_t _harc_start_edges = (uint64_t)clocks_[0].rising_count;"), "{handler}");
+    assert!(handler.contains("(uint64_t)clocks_[0].rising_count - _harc_start_edges >= _harc_wait_edges"), "{handler}");
+    assert!(!handler.contains("_harc_target_edges"), "{handler}");
 }
 
 /// The harness's divergence detector (`harc trace-diff` wraps this):
@@ -21385,7 +22125,7 @@ fn covergroup_runtime_range_bounds_lower_and_emit() {
     let sel_lo = &cp_count.bins[0];
     assert_eq!(sel_lo.name, "sel_lo");
     match &sel_lo.values[0] {
-        ir::CovBinValue::Range { lo, hi } => {
+        ir::CovBinValue::Range { lo, hi, .. } => {
             assert!(
                 matches!(lo, Some(ir::CovBinBound::Runtime(ir::Expr::Port(_)))),
                 "sel_lo low bound must be a runtime port read, got {lo:?}"
@@ -21402,7 +22142,7 @@ fn covergroup_runtime_range_bounds_lower_and_emit() {
     let sel_expr = &cp_count.bins[1];
     assert_eq!(sel_expr.name, "sel_expr");
     match &sel_expr.values[0] {
-        ir::CovBinValue::Range { lo, hi } => {
+        ir::CovBinValue::Range { lo, hi, .. } => {
             assert!(
                 matches!(lo, Some(ir::CovBinBound::Runtime(ir::Expr::Binary(..)))),
                 "sel_expr low bound must be a runtime binary expr, got {lo:?}"
@@ -21430,6 +22170,81 @@ fn covergroup_runtime_range_bounds_lower_and_emit() {
 /// Width-method coverpoint targets carry source widths when they can be
 /// inferred, so signed extension samples the same values as ordinary
 /// TBIR expressions.
+#[test]
+fn covergroup_static_signed_bounds_preserve_signedness() {
+    let src = r#"
+const NEG8 : sint<8> = -1
+
+covergroup Cov @(posedge dut.clk)
+    cp : cover dut.count_out
+        bins
+            cross_zero = [NEG8..1]
+            negative = [NEG8..NEG8]
+            positive = [1..1]
+        end bins
+end covergroup Cov
+
+testbench Tb
+    dut : Top
+    cov : Cov
+end testbench Tb
+
+impl T for Tb
+    run
+        wait 1 cycle
+    end run
+end impl T
+"#;
+    let prog = lower_src(src).expect("signed static bounds lower");
+    verify::verify_program(&prog).expect("signed static bounds verify");
+    let cpp = emit_cpp_src(src);
+    assert!(
+        (cpp.contains("_v >= -1") && cpp.contains("_v <= 1"))
+            || cpp.contains("harc_rt::harc_slt_u128"),
+        "signed bounds were not emitted through a signed comparison: {cpp}"
+    );
+    assert!(!cpp.contains("18446744073709551615 && _v <= 1"), "{cpp}");
+    match &prog.covgroups[0].points[0].bins[0].values[0] {
+        ir::CovBinValue::Range {
+            lo: Some(ir::CovBinBound::ConstSigned(-1)),
+            hi: Some(ir::CovBinBound::Const(1)),
+            ..
+        } => {}
+        other => panic!("cross-zero bound lost signedness: {other:?}"),
+    }
+}
+
+#[test]
+fn covergroup_static_i64_min_bound_uses_signed_cpp_spelling() {
+    let src = r#"
+const MIN64 : sint<64> = -9223372036854775808
+
+covergroup Cov @(posedge dut.clk)
+    cp : cover dut.count_out
+        bins
+            from_min = [MIN64..1]
+        end bins
+end covergroup Cov
+
+testbench Tb
+    dut : Top
+    cov : Cov
+end testbench Tb
+
+impl T for Tb
+    run
+        wait 1 cycle
+    end run
+end impl T
+"#;
+    let cpp = emit_cpp_src(src);
+    assert!(
+        cpp.contains("_v >= (-9223372036854775807LL - 1) && _v <= 1"),
+        "{cpp}"
+    );
+    assert!(!cpp.contains("_v >= -9223372036854775808 &&"), "{cpp}");
+}
+
 #[test]
 fn covergroup_width_methods_lower_with_source_width() {
     let src = r#"
@@ -21469,8 +22284,9 @@ end impl CovTest
 }
 
 /// Covergroup width-method targets use the same basic guardrails as the
-/// ordinary TBIR expression path: no zero widths, no >64-bit widths, and
-/// no wrong-direction casts when the source width is known.
+/// ordinary TBIR expression path: no zero widths and no wrong-direction
+/// casts when the source width is known. Wide destinations use the same
+/// exact-width scalar ABI as other cover expressions.
 #[test]
 fn covergroup_width_methods_reject_bad_widths() {
     let src_zero = r#"
@@ -21505,8 +22321,12 @@ test BadWidthWide
     end run
 end test
 "#;
-    let err = lower_src(src_wide).unwrap_err();
-    assert_unsupported(&err);
+    let wide = lower_src(src_wide).expect("wide covergroup width cast lowers");
+    verify::verify_program(&wide).expect("wide covergroup width cast verifies");
+    assert!(matches!(
+        wide.covgroups[0].points[0].target,
+        ir::Expr::WidthCast { width: 65, .. }
+    ));
 
     let src_wrong_direction = r#"
 covergroup Cov @(posedge dut.clk)
@@ -21559,7 +22379,7 @@ end impl CovTest
     let prog = lower_src(src).expect("runtime range bound now lowers");
     verify::verify_program(&prog).expect("verifies");
     match &prog.covgroups[0].points[0].bins[0].values[0] {
-        ir::CovBinValue::Range { lo, hi } => {
+        ir::CovBinValue::Range { lo, hi, .. } => {
             match lo {
                 Some(ir::CovBinBound::Runtime(ir::Expr::Port(p))) => {
                     assert_eq!(p.port_path, vec!["lo".to_string()]);
@@ -21574,14 +22394,14 @@ end impl CovTest
 
 /// The axilite_cov fixture (range bins + declared cross + randomize)
 /// previously tripped on its range bins; those now lower, so the
-/// rejection shifted to the first construct still out of subset — the
-/// cross-file `axil_write(...)` helper call (the fixture's helper and
-/// `RegData` transaction live in axilite_regs_test.harc). When helpers
-/// across registries land, this shifts again to `randomize`.
+/// rejection shifted to a missing cross-file `axil_write(...)` helper
+/// (the fixture's helper and `RegData` transaction live in
+/// axilite_regs_test.harc). v1 accepts the isolated file but emits an
+/// undeclared C++ call, so this is not a working fallback.
 #[test]
-fn axilite_cov_fixture_still_unsupported() {
+fn axilite_cov_fixture_reports_missing_cross_file_helper() {
     let err = lower_src(&fixture("axilite_cov_test.harc")).unwrap_err();
-    let msg = assert_unsupported(&err);
+    let msg = assert_not_implemented(&err, lower::V1Status::EmitsUncompilable);
     assert!(msg.contains("axil_write"), "names the helper call: {msg}");
 }
 
@@ -21652,6 +22472,35 @@ end impl CovTest
     assert!(
         matches!(err, lower::LowerError::Invalid(_)),
         "unknown cross point is Invalid, not Unsupported: {err:?}"
+    );
+    assert!(err.to_string().contains("cp_nope"), "{err}");
+}
+
+/// Reachability only controls backend capability diagnostics. Structural
+/// declaration errors remain errors even when no runtime instance exists,
+/// matching v1's declaration-time cross validation.
+#[test]
+fn unused_covergroup_cross_unknown_point_is_invalid() {
+    let src = r#"
+covergroup Cov @(posedge dut.clk)
+    cp_a : cover dut.a
+        bins
+            hi = {1}
+        end bins
+    cross cp_a, cp_nope
+end covergroup Cov
+
+test CovTest
+    let dut : Top
+    run
+        wait 1 cycle
+    end run
+end test CovTest
+"#;
+    let err = lower_src(src).unwrap_err();
+    assert!(
+        matches!(err, lower::LowerError::Invalid(_)),
+        "unused unknown cross point is still Invalid: {err:?}"
     );
     assert!(err.to_string().contains("cp_nope"), "{err}");
 }
@@ -22108,7 +22957,7 @@ fn tbir_emit_declared_cross_contract() {
     );
 }
 
-/// `--mt` is now accepted by the tbir emitter (multi-thread actor model,
+/// `--mt` is now accepted by the tbir emitter (actor-phase worker model,
 /// issue #425). For a program with no bound monitors / target actors the
 /// `--mt` output is byte-identical to the cooperative default — `--mt`
 /// only changes emission for programs that actually carry actors, so an
@@ -22127,6 +22976,25 @@ fn tbir_accepts_mt() {
         cpp_mt, cpp_default,
         "an actor-free program must emit identical C++ with and without --mt"
     );
+}
+
+#[test]
+fn tbir_mt_uses_one_deterministic_actor_phase_worker() {
+    let merged = merged_src(&fixture("tlm_target_thread_test.harc"));
+    let prog = lower::lower_program(&merged).expect("lowers");
+    verify::verify_program(&prog).expect("verifies");
+    let opts = cpp_tb::EmitOpts {
+        mt: true,
+        ..Default::default()
+    };
+    let cpp = tbir::emit(&prog, &merged, &opts).expect("emits under --mt");
+
+    assert_eq!(cpp.matches("std::thread _actor_worker").count(), 1, "{cpp}");
+    assert!(cpp.contains("harc_rt::Barrier _start_barrier(2);"), "{cpp}");
+    assert!(cpp.contains("harc_rt::Barrier _end_barrier(2);"), "{cpp}");
+    assert!(cpp.contains("_actor_worker.join();"), "{cpp}");
+    assert!(!cpp.contains("worker_turn"), "{cpp}");
+    assert!(!cpp.contains("std::vector<std::thread> _workers"), "{cpp}");
 }
 
 // ── placement pass snapshots — tier/timing annotation per block plus
@@ -22776,10 +23644,10 @@ transactor IdentityXt
     dut : Top
     when active
         hookable first(value: uint<16>) -> uint<16>
-            return value + 1
+            return (value + 1).resize<16>()
         end first
         hookable second(value: uint<16>) -> uint<16>
-            return value + 2
+            return (value + 2).resize<16>()
         end second
     end when
 end transactor IdentityXt
@@ -23155,11 +24023,12 @@ end impl XtWaitUntilSelfCallTest
     let predicate = wait_ready
         .blocks
         .iter()
-        .find_map(|block| match &block.terminator {
-            ir::Terminator::WaitUntil { preds, .. } => Some(preds[0].expr.clone()),
+        .flat_map(|block| &block.stmts)
+        .find_map(|stmt| match stmt {
+            ir::Stmt::TransactorSelfCall { call, .. } => Some(call.clone()),
             _ => None,
         })
-        .expect("wait-until predicate");
+        .expect("re-evaluated self-call predicate");
     assert!(
         matches!(
             predicate,
@@ -23173,8 +24042,18 @@ end impl XtWaitUntilSelfCallTest
         unreachable!()
     };
     assert!(
-        matches!(args.as_slice(), [ir::Expr::Port(_)]),
-        "the DUT argument must remain inline for every predicate attempt: {predicate:?}"
+        matches!(args.as_slice(), [ir::Expr::Local(_)]),
+        "the DUT argument must be materialized inside every polling attempt: {predicate:?}"
+    );
+    let argument = match args.as_slice() {
+        [ir::Expr::Local(argument)] => *argument,
+        _ => unreachable!(),
+    };
+    assert!(
+        wait_ready.blocks.iter().any(|block| block.stmts.iter().any(|stmt| {
+            matches!(stmt, ir::Stmt::DutRead(local, _) if *local == argument)
+        })),
+        "the polling loop must refresh the DUT argument before every self call: {wait_ready}"
     );
 
     // The same call edge remains illegal in an ordinary expression landing;
@@ -23190,11 +24069,12 @@ end impl XtWaitUntilSelfCallTest
         prog.functions[fid.index()]
             .blocks
             .iter_mut()
-            .find_map(|block| match &mut block.terminator {
-                ir::Terminator::WaitUntil { preds, .. } => Some(&mut preds[0].expr),
+            .flat_map(|block| &mut block.stmts)
+            .find_map(|stmt| match stmt {
+                ir::Stmt::TransactorSelfCall { call, .. } => Some(call),
                 _ => None,
             })
-            .expect("wait predicate")
+            .expect("re-evaluated self-call predicate")
     }
 
     let mut broken = prog.clone();
@@ -23257,8 +24137,9 @@ end impl XtWaitUntilSelfCallTest
 
     let cpp = emit_cpp_src(&fixture("transactor_wait_self_predicate_test.harc"));
     assert!(
-        cpp.contains("CounterWaiter_reached(self_state, harc_rt::harc_read(dut->count_out))"),
-        "a sibling predicate forwards state and re-reads its DUT argument:\n{cpp}"
+        cpp.contains("= harc_rt::harc_read(dut->count_out);")
+            && cpp.contains("CounterWaiter_reached(self_state, __t"),
+        "a sibling predicate forwards state and re-reads its DUT argument on every polling pass:\n{cpp}"
     );
 }
 
@@ -23303,11 +24184,11 @@ end impl XtWaitUntilInstanceCallTest
             .unwrap_or_else(|error| panic!("`wait until {predicate}` must verify: {error:?}"));
         let run = prog.function(prog.tests[0].run);
         assert!(
-            !run.blocks
+            run.blocks
                 .iter()
                 .flat_map(|block| &block.stmts)
                 .any(|stmt| matches!(stmt, ir::Stmt::TransactorCall { .. })),
-            "the instance call must remain in the re-evaluated predicate: {run}"
+            "the instance call must be materialized inside the polling loop: {run}"
         );
         let cpp = emit_cpp_src(&src);
         assert!(
@@ -23645,7 +24526,7 @@ testbench XtTb
 
     function apply_pulse(n: uint<32>)
         xt.pulse(n)
-    end apply_pulse
+    end function apply_pulse
 end testbench XtTb
 
 impl XtHelperWrapperTest for XtTb
@@ -23910,11 +24791,11 @@ end test ClocklessMethodWaitTest
 "#;
     let cpp = emit_cpp_src(src);
     assert!(
-        cpp.contains("long long now_ps = 0;"),
+        cpp.contains("unsigned __int128 now_ps = 0;"),
         "clockless tests with wall waits should emit absolute time state:\n{cpp}"
     );
     assert!(
-        cpp.contains("auto eval_clocks_until = [&](long long t_ps)"),
+        cpp.contains("auto eval_clocks_until = [&](unsigned __int128 t_ps)"),
         "clockless tests with wall waits should emit a time-advance helper:\n{cpp}"
     );
     assert!(
@@ -23948,11 +24829,11 @@ end impl ClocklessTransactorMethodEmitTest
 "#;
     let cpp = emit_cpp_src(src);
     assert!(
-        cpp.contains("long long now_ps = 0;"),
+        cpp.contains("unsigned __int128 now_ps = 0;"),
         "clockless transactor method waits should emit absolute time state:\n{cpp}"
     );
     assert!(
-        cpp.contains("auto eval_clocks_until = [&](long long t_ps)"),
+        cpp.contains("auto eval_clocks_until = [&](unsigned __int128 t_ps)"),
         "clockless transactor method waits should emit a time-advance helper:\n{cpp}"
     );
     assert!(
@@ -23990,11 +24871,11 @@ end impl ClocklessTestHookEmitTest
 "#;
     let cpp = emit_cpp_src(src);
     assert!(
-        cpp.contains("long long now_ps = 0;"),
+        cpp.contains("unsigned __int128 now_ps = 0;"),
         "clockless hook waits should emit absolute time state:\n{cpp}"
     );
     assert!(
-        cpp.contains("auto eval_clocks_until = [&](long long t_ps)"),
+        cpp.contains("auto eval_clocks_until = [&](unsigned __int128 t_ps)"),
         "clockless hook waits should emit a time-advance helper:\n{cpp}"
     );
     assert!(
@@ -25824,7 +26705,7 @@ transactor Mon
     last : uint<32> default 0
 
     hookable observe()
-        samples = samples + 1
+        samples = (samples + 1).resize<32>()
         last = dut.count
     end observe
 end transactor Mon
@@ -25930,9 +26811,9 @@ fn transactor_method_timed_wait_lowers_to_the_sync_poll_loop() {
 
     let cpp = emit_cpp_src(&timed);
     for needle in [
-        "int64_t _wu_budget = (int64_t)(",
-        "int64_t _wu_start = (int64_t)cycle_count;",
-        ") < _wu_budget) tick();",
+        "uint64_t _wu_budget = (uint64_t)(",
+        "uint64_t _wu_start = cycle_count;",
+        ") < _wu_budget) { if (_fatal) throw harc_rt::HarcFatalAbort{}; tick(); }",
         "ctx.errors++;",
     ] {
         assert!(cpp.contains(needle), "missing `{needle}` in:\n{cpp}");
@@ -25960,7 +26841,10 @@ fn transactor_method_sync_only_waits() {
         "wait 1 cycle\n            dut.en = 0",
         "wait 1 cycle on clk\n            dut.en = 0",
     );
-    let msg = assert_unsupported(&lower_src(&clocked).unwrap_err());
+    let msg = assert_not_implemented(
+        &lower_src(&clocked).unwrap_err(),
+        lower::V1Status::EmitsUncompilable,
+    );
     assert!(
         msg.contains("`wait N cycles on <clock>` inside a transactor method"),
         "{msg}"
@@ -26345,7 +27229,7 @@ testbench LogicalTb
         let first = fork mem.read_ooo(addr)
         let second = fork mem.read_ooo(addr + 1)
         join_all
-        return first + second
+        return (first + second).resize<32>()
     end function forked
 end testbench LogicalTb
 
@@ -27169,6 +28053,79 @@ end impl T
     assert!(lower_src(&mk("0")).is_err(), "tags 0 must be rejected");
     assert!(lower_src(&mk("65")).is_err(), "tags 65 must be rejected");
     assert!(lower_src(&mk("2")).is_ok(), "tags 2 must lower");
+    for source in [
+        mk("1 < 2"),
+        mk("true | false"),
+        mk("TAGS").replacen(
+            "bus MemBus",
+            "const TAGS : bool = true\n\nbus MemBus",
+            1,
+        ),
+    ] {
+        let err = lower_src(&source).expect_err("boolean tag counts must be rejected");
+        assert!(
+            err.to_string()
+                .contains("compile-time integer, not a boolean expression"),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn tlm_target_ooo_responder_folds_constant_tag_count() {
+    let src = r#"const TAGS : int = 1 + 1
+
+bus MemBus
+    tlm_method read(addr: uint<8>) -> uint<32>: out_of_order tags TAGS;
+end bus MemBus
+transactor MemTarget bound to MemBus
+    thread bus.read(addr: uint<8>)
+        return addr
+    end thread
+end transactor MemTarget
+testbench Tb
+    dut : Dummy
+end testbench Tb
+impl T for Tb
+    let mem : MemBus = bind dut
+    let target : MemTarget passive = bind mem
+    run
+        wait 1 cycle
+    end run
+end impl T"#;
+    let prog = lower_src(src).expect("constant OOO tag count lowers");
+    verify::verify_program(&prog).expect("constant OOO tag count verifies");
+    assert!(matches!(
+        prog.testbenches[0].bus_bindings[0].methods[0].mode,
+        ir::TlmMethodMode::OutOfOrder { tags: 2 }
+    ));
+    assert_eq!(prog.transactors[0].target_methods[0].ooo_tags, Some(2));
+    assert!(emit_cpp_src(src).contains("std::array<std::atomic<bool>, 2>"));
+}
+
+#[test]
+fn responderless_bound_component_is_inert_in_target_ir() {
+    let src = r#"bus MemBus
+    tlm_method read(addr: uint<8>) -> uint<32>: blocking;
+end bus MemBus
+transactor EmptyTarget bound to MemBus
+    count : uint<32> default 0
+end transactor EmptyTarget
+testbench Tb
+    dut : Dummy
+end testbench Tb
+impl T for Tb
+    let mem : MemBus = bind dut
+    let target : EmptyTarget passive = bind mem
+    run
+        assert target.count == 0
+        wait 1 cycle
+    end run
+end impl T"#;
+    let prog = lower_src(src).expect("responderless bound state holder lowers");
+    verify::verify_program(&prog).expect("responderless bound state holder verifies");
+    assert!(prog.transactors[0].target_methods.is_empty());
+    emit_cpp_src(src);
 }
 
 /// Responder `TbFunction`s are shared per transactor TYPE. Each target actor
@@ -27184,7 +28141,7 @@ end bus MemBus
 transactor MemTarget bound to MemBus
     read_count : uint<32> default 0
     thread bus.read(addr: uint<8>)
-        read_count = read_count + 1
+        read_count = (read_count + 1).resize<32>()
         return 256 + addr
     end thread
 end transactor MemTarget
@@ -27241,8 +28198,8 @@ end impl TestB
     let cpp = tbir::emit(&prog, &merged_src(src), &cpp_tb::EmitOpts::default())
         .expect("both target actors emit from the shared body");
     assert!(
-        cpp.contains("target.read_count = (target.read_count + 1);")
-            && cpp.contains("responder.read_count = (responder.read_count + 1);"),
+        cpp.contains("target.read_count = ((uint64_t)(((uint64_t)((target.read_count + 1)) & 0xFFFFFFFFULL)));")
+            && cpp.contains("responder.read_count = ((uint64_t)(((uint64_t)((responder.read_count + 1)) & 0xFFFFFFFFULL)));"),
         "each actor must bind the shared state access to its own receiver:\n{cpp}"
     );
 
@@ -27266,7 +28223,7 @@ end impl TestB
     let cpp = tbir::emit(&prog, &merged_src(src), &cpp_tb::EmitOpts::default())
         .expect("actor receiver overrides a stale baked state name");
     assert!(
-        cpp.contains("responder.read_count = (responder.read_count + 1);"),
+        cpp.contains("responder.read_count = ((uint64_t)(((uint64_t)((responder.read_count + 1)) & 0xFFFFFFFFULL)));"),
         "the second actor must override the corrupted first-actor receiver:\n{cpp}"
     );
 }
@@ -27490,10 +28447,9 @@ fn placement_classifies_transactor_call_block_timing_tolerant() {
     assert_eq!(timing, placement::TimingClass::TimingTolerant);
 }
 
-/// Out-of-subset transactor shapes reject with precise messages:
-/// event fields (the sequencer-driven form) and >64-bit method params
-/// (the tbir value model is u64). Scalar STATE fields, by contrast, now
-/// lower (state-field slice) — asserted positively here.
+/// Out-of-subset event-field transactor shapes reject precisely. Scalar
+/// state fields and exact-width method parameters lower, including widths
+/// above the old u64/u128 limits.
 #[test]
 fn transactor_shape_rejections() {
     let event_src = r#"
@@ -27899,8 +28855,8 @@ end function seed
 test RuntimePromotedLetTest
     let dut : Top
     let first : uint<32> = seed()
-    let middle : uint<32> = first + 1
-    let observed : uint<32> = middle + 1
+    let middle : uint<32> = (first + 1).resize<32>()
+    let observed : uint<32> = (middle + 1).resize<32>()
 
     run
         wait 1 cycle
@@ -27917,11 +28873,9 @@ end test RuntimePromotedLetTest"#;
     let first = cpp
         .find("first = harc_helper_seed()")
         .expect("first local initializes");
-    let middle = cpp
-        .find("middle = (first + 1)")
-        .expect("middle local initializes");
+    let middle = cpp.find("((first + 1))").expect("middle local initializes");
     let observed = cpp
-        .find("_tb.observed = (middle + 1)")
+        .find("_tb.observed = ((uint64_t)(((uint64_t)((middle + 1))")
         .expect("promoted field initializes at runtime");
     assert!(
         first < middle && middle < observed,
@@ -27930,7 +28884,7 @@ end test RuntimePromotedLetTest"#;
     assert!(cpp.contains("uint64_t observed = 0;"), "{cpp}");
 
     let untyped = src.replace(
-        "let observed : uint<32> = middle + 1",
+        "let observed : uint<32> = (middle + 1).resize<32>()",
         "let observed = middle + 1",
     );
     let untyped_prog = lower_src(&untyped).expect("untyped runtime initializer type is inferred");
@@ -27942,7 +28896,9 @@ end test RuntimePromotedLetTest"#;
             .iter()
             .find(|field| field.name == "observed")
             .map(|field| &field.ty),
-        Some(&ir::IrType::UInt(Some(32)))
+        // The untyped promoted let infers the ARCH result width (owner
+        // decision D2): `middle + 1` on a `uint<32>` is `uint<33>`.
+        Some(&ir::IrType::UInt(Some(33)))
     );
     let untyped_cpp = emit_cpp_src(&untyped);
     assert!(
@@ -27955,7 +28911,7 @@ end test RuntimePromotedLetTest"#;
     );
 
     let helper_result = src.replace(
-        "let observed : uint<32> = middle + 1",
+        "let observed : uint<32> = (middle + 1).resize<32>()",
         "let observed = seed()",
     );
     let helper_prog =
@@ -27971,7 +28927,7 @@ end test RuntimePromotedLetTest"#;
     );
 
     let port_init = src.replace(
-        "let observed : uint<32> = middle + 1",
+        "let observed : uint<32> = (middle + 1).resize<32>()",
         "let observed = dut.count_out",
     );
     let port_prog = lower_src(&port_init).expect("an untyped promoted DUT read lowers");
@@ -27998,7 +28954,7 @@ end test RuntimePromotedLetTest"#;
     );
 
     let compound_port = src.replace(
-        "let observed : uint<32> = middle + 1",
+        "let observed : uint<32> = (middle + 1).resize<32>()",
         "let observed = dut.count_out + 1",
     );
     let compound_prog = lower_src(&compound_port)
@@ -28027,7 +28983,7 @@ end test RuntimePromotedLetTest"#;
 
     for initializer in ["-4'd1", "~4'd0", "~(middle + 4'd0)"] {
         let sized_unary = src.replace(
-            "let observed : uint<32> = middle + 1",
+            "let observed : uint<32> = (middle + 1).resize<32>()",
             &format!("let observed = {initializer}"),
         );
         let sized_prog =
@@ -28049,7 +29005,7 @@ end test RuntimePromotedLetTest"#;
     let mixed_width = src
         .replace("let first : uint<32> = seed()", "let first : uint = seed()")
         .replace(
-            "let observed : uint<32> = middle + 1",
+            "let observed : uint<32> = (middle + 1).resize<32>()",
             "let observed = first + middle",
         );
     let mixed_prog = lower_src(&mixed_width).expect("mixed widthless and fixed operands lower");
@@ -28065,7 +29021,7 @@ end test RuntimePromotedLetTest"#;
     );
 
     let narrowing = src.replace(
-        "let observed : uint<32> = middle + 1",
+        "let observed : uint<32> = (middle + 1).resize<32>()",
         "let observed : uint<8> = first",
     );
     let msg = lower_src(&narrowing)
@@ -28077,7 +29033,7 @@ end test RuntimePromotedLetTest"#;
     );
 
     let signedness = src.replace(
-        "let observed : uint<32> = middle + 1",
+        "let observed : uint<32> = (middle + 1).resize<32>()",
         "let observed : sint<32> = first",
     );
     let msg = lower_src(&signedness)
@@ -28139,21 +29095,21 @@ testbench Tb
     function seed(v: uint<8>)
         cur.value = v
         cur.data[0] = v
-        cur.data[1] = v + 1
-    end seed
+        cur.data[1] = (v + 1).trunc<8>()
+    end function seed
 
     function bump()
-        _tb.cur.value = cur.value + 1
-        _tb.cur.data[1] = _tb.cur.data[1] + 1
-    end bump
+        _tb.cur.value = (cur.value + 1).resize<8>()
+        _tb.cur.data[1] = (_tb.cur.data[1] + 1).trunc<8>()
+    end function bump
 
     function mirror(t: Txn) -> uint<8>
         return t.data[1]
-    end mirror
+    end function mirror
 
     function check_mirror()
         assert mirror(cur) == 8 else fail("bare cur data=${cur.data[1]}")
-    end check_mirror
+    end function check_mirror
 end testbench Tb
 
 impl TbRecordFieldTest for Tb
@@ -28213,7 +29169,9 @@ end impl TbRecordFieldTest
     assert!(
         cpp.contains("Tb_seed")
             && cpp.contains("_tb.cur.value = v;")
-            && cpp.contains("_tb.cur.value = (_tb.cur.value + 1);"),
+            && cpp.contains(
+                "_tb.cur.value = ((uint64_t)(((uint64_t)((_tb.cur.value + 1)) & 0xFFULL)));"
+            ),
         "canonical methods should mutate the shared record object:\n{cpp}"
     );
     assert!(
@@ -28273,11 +29231,11 @@ testbench Tb
 
     function seed()
         cur.value = 1
-    end seed
+    end function seed
 
     function call_helper()
         illegal_call(dut)
-    end call_helper
+    end function call_helper
 end testbench Tb
 
 impl TbNestedHelperFenceTest for Tb
@@ -28287,8 +29245,8 @@ impl TbNestedHelperFenceTest for Tb
 end impl TbNestedHelperFenceTest
 "#;
     let err = lower_src(src).expect_err("free helper must not see sibling testbench methods");
-    let msg = assert_unsupported(&err);
-    assert!(msg.contains("helper call `seed(...)`"), "{msg}");
+    let msg = assert_not_implemented(&err, lower::V1Status::EmitsUncompilable);
+    assert!(msg.contains("unresolved helper call `seed(...)`"), "{msg}");
 }
 
 #[test]
@@ -28299,8 +29257,8 @@ testbench Tb
     count : uint<32> default 0
 
     function bump()
-        count = count + 1
-    end bump
+        count = (count + 1).resize<32>()
+    end function bump
 end testbench Tb
 
 impl TbScalarFieldTest for Tb
@@ -28312,7 +29270,8 @@ end impl TbScalarFieldTest
 "#;
     let cpp = emit_cpp_src(src);
     assert!(
-        cpp.contains("_tb.count = (_tb.count + 1);") && cpp.contains("if (!((_tb.count == 1)))"),
+        cpp.contains("_tb.count = ((uint64_t)(((uint64_t)((_tb.count + 1)) & 0xFFFFFFFFULL)));")
+            && cpp.contains("if (!((_tb.count == 1)))"),
         "bare scalar testbench field should lower through _tb host state:\n{cpp}"
     );
 }
@@ -28338,8 +29297,8 @@ end impl TbScalarFreeHelperFenceTest
     let err = lower_src(src).expect_err("free helper must not capture scalar testbench field");
     // v1 emits the bare identifier into a function that never declared
     // it (`return count;`), so there is no working backend to point at.
-    let msg = assert_not_implemented(&err, lower::V1Status::EmitsUncompilable);
-    assert!(msg.contains("unresolved name `count`"), "{msg}");
+    let msg = assert_invalid(&err);
+    assert!(msg.contains("unknown identifier `count`"), "{msg}");
 }
 
 /// Shared record fields must not disturb hook/callback parameter local
@@ -28370,7 +29329,7 @@ end testbench Tb
 
 impl TbRecordHookShadowTest for Tb
     on drv.observe pre
-        _tb.cur.value = cur.value + 1
+        _tb.cur.value = (cur.value + 1).resize<8>()
     end on
 
     run
@@ -28387,7 +29346,7 @@ end impl TbRecordHookShadowTest
         "hook parameter should remain first and be renamed away from shared cur:\n{cpp}"
     );
     assert!(
-        cpp.contains("cur.value = (cur_2.value + 1);"),
+        cpp.contains("cur.value = ((uint64_t)(((uint64_t)((cur_2.value + 1)) & 0xFFULL)));"),
         "_tb.cur should resolve to the shared record while bare cur resolves to the hook param:\n{cpp}"
     );
 }
@@ -28452,6 +29411,101 @@ fn width_methods_dump_ir_snapshot() {
     let prog = lower_src(&fixture("width_methods_test.harc")).expect("lowers");
     verify::verify_program(&prog).expect("verifies");
     insta::assert_snapshot!("width_methods_dump_ir", format!("{prog}"));
+}
+
+#[test]
+fn width_methods_preserve_lowered_receiver_width_metadata() {
+    let source = r#"test T
+    let dut : Top
+    run
+        let n : sint<65> = -8 / 3
+        let z : sint<65> = 0
+        let direct : sint<129> = n.sext<129>()
+        let compound : sint<129> = (n + z).sext<129>()
+        let inferred = n + z
+        let inferred_cast : sint<129> = inferred.sext<129>()
+        let nested : uint<65> = ((n + z).sext<129>()).trunc<65>()
+        let n8 : sint<8> = -1
+        let compound_zext : uint<16> = (n8 + (0 as sint<8>)).zext<16>()
+        let masked_sext : sint<129> = (n & 0xFF).sext<129>()
+        let masked_trunc : uint<16> = (n & 0xFF).trunc<16>()
+    end run
+end test T"#;
+    let prog = lower_src(source).expect("lowers");
+    let mut casts = Vec::new();
+    fn collect(e: &ir::Expr, out: &mut Vec<(ir::WidthCastKind, u32, Option<u32>)>) {
+        if let ir::Expr::WidthCast {
+            kind,
+            width,
+            src_width,
+            inner,
+        } = e
+        {
+            out.push((*kind, *width, *src_width));
+            collect(inner, out);
+        }
+    }
+    for function in &prog.functions {
+        for block in &function.blocks {
+            for stmt in &block.stmts {
+                if let ir::Stmt::Assign(_, value) = stmt {
+                    collect(value, &mut casts);
+                }
+            }
+        }
+    }
+    assert_eq!(
+        casts
+            .iter()
+            .filter(|cast| **cast == (ir::WidthCastKind::Sext, 129, Some(65)))
+            .count(),
+        1,
+        "the direct local keeps its declared 65-bit width: {casts:?}"
+    );
+    // `n & 0xFF` is an 8-bit unsigned value (a literal mask bounds `&`),
+    // so a width method on it sees 8 bits.
+    assert_eq!(
+        casts
+            .iter()
+            .filter(|cast| **cast == (ir::WidthCastKind::Sext, 129, Some(8)))
+            .count(),
+        1,
+        "the masked sext receiver is the 8-bit mask result: {casts:?}"
+    );
+    // All three casts of the sum use its 66-bit ARCH result width.
+    assert_eq!(
+        casts
+            .iter()
+            .filter(|cast| **cast == (ir::WidthCastKind::Sext, 129, Some(66)))
+            .count(),
+        3,
+        "compound, stored, and nested sum casts all use 66 bits: {casts:?}"
+    );
+    assert_eq!(
+        casts
+            .iter()
+            .filter(|cast| **cast == (ir::WidthCastKind::Trunc, 65, Some(129)))
+            .count(),
+        1,
+        "nested trunc receiver must retain 129-bit metadata: {casts:?}"
+    );
+    assert_eq!(
+        casts
+            .iter()
+            .filter(|cast| **cast == (ir::WidthCastKind::Zext, 16, Some(9)))
+            .count(),
+        1,
+        "compound zext receiver must carry the 9-bit sum: {casts:?}"
+    );
+    assert!(
+        casts.contains(&(ir::WidthCastKind::Sext, 129, Some(65))),
+        "{casts:?}"
+    );
+    assert!(
+        casts.contains(&(ir::WidthCastKind::Trunc, 16, Some(8))),
+        "{casts:?}"
+    );
+    assert!(casts.iter().all(|(_, _, src_width)| src_width.is_some()));
 }
 
 #[test]
@@ -28822,6 +29876,152 @@ end impl Test
     );
 }
 
+/// A regblock may route its frontdoor straight through a concrete bus
+/// binding. Writes reuse the ordinary blocking TLM statement edge; reads
+/// materialize the response before predicting the mirror, including reads in
+/// general expressions and lazy failure messages.
+#[test]
+fn regblock_direct_bus_frontdoor_uses_concrete_tlm_edges() {
+    let src = r#"
+bus RegBus
+    tlm_method write(addr: uint<8>, data: uint<32>): blocking;
+    tlm_method read(addr: uint<8>) -> uint<32>: blocking;
+end bus RegBus
+regblock R via RegBus width 32
+    register A @ 0x10 access rw
+end regblock R
+testbench Tb
+    dut : Top
+end testbench Tb
+impl Test for Tb
+    let mem : RegBus = bind dut
+    let regs : R = bind mem
+    run
+        regs.A = 5
+        let v = regs.A
+        assert regs.A == v
+            else fail("readback ${regs.A}")
+    end run
+end impl Test
+"#;
+    let prog = lower_src(src).expect("a direct bus regblock frontdoor lowers");
+    verify::verify_program(&prog).expect("direct bus regblock frontdoor verifies");
+    let run = prog.function(prog.tests[0].run);
+    let mut calls = 0;
+    let mut predicts = 0;
+    let mut failure_block_calls = 0;
+    for block in &run.blocks {
+        let is_failure_block = block.stmts.iter().any(|stmt| {
+            matches!(
+                stmt,
+                ir::Stmt::AssertCheck {
+                    cond: ir::Expr::Literal {
+                        value: 0,
+                        ty: ir::IrType::Bool
+                    },
+                    ..
+                }
+            )
+        });
+        let mut block_calls = 0;
+        for stmt in &block.stmts {
+            match stmt {
+                ir::Stmt::Assign(
+                    _,
+                    ir::Expr::Call(
+                        ir::CallTarget::TransactorMethod {
+                            bus_field,
+                            target: ir::TransactorMethodTarget::ConcreteBusBinding { field, .. },
+                            ..
+                        },
+                        _,
+                    ),
+                ) => {
+                    assert_eq!(bus_field, "mem");
+                    assert_eq!(field, "mem");
+                    calls += 1;
+                    block_calls += 1;
+                }
+                ir::Stmt::RecordFieldWrite { local, field, .. }
+                    if run.local(*local).name == "regs" && field == "A" =>
+                {
+                    predicts += 1;
+                }
+                _ => {}
+            }
+            ir::visit::try_visit_stmt_exprs(stmt, &mut |expr| -> Result<(), ()> {
+                assert!(
+                    !matches!(expr, ir::Expr::RegRead { .. }),
+                    "a bus-backed read must not use the inline helper-lambda RegRead form"
+                );
+                Ok(())
+            })
+            .unwrap();
+        }
+        if is_failure_block {
+            failure_block_calls += block_calls;
+        }
+    }
+    assert_eq!(calls, 4, "write + let read + assert read + lazy message read");
+    assert_eq!(predicts, 4, "every frontdoor access updates the mirror");
+    assert_eq!(
+        failure_block_calls, 1,
+        "the lazy message read must execute only inside the failed-check block"
+    );
+
+    let wait = src.replace("        let v = regs.A", "        wait until regs.A == 5\n        let v = regs.A");
+    let wait_prog = lower_src(&wait).expect("a bus read is materialized inside the polling loop");
+    verify::verify_program(&wait_prog).expect("effectful regblock polling IR verifies");
+    let wait_run = wait_prog.function(wait_prog.tests[0].run);
+    let poll = wait_run
+        .blocks
+        .iter()
+        .find_map(|block| match block.terminator {
+            ir::Terminator::WaitCycles(_, None, successor) => Some(successor),
+            _ => None,
+        })
+        .expect("polling backedge");
+    let polling_reads = wait_run.blocks[poll.index()]
+        .stmts
+        .iter()
+        .filter(|stmt| {
+            matches!(
+                stmt,
+                ir::Stmt::Assign(
+                    _,
+                    ir::Expr::Call(ir::CallTarget::TransactorMethod { method, .. }, _)
+                ) if method == "read"
+            )
+        })
+        .count();
+    assert_eq!(polling_reads, 1, "the frontdoor read must run once per polling pass: {wait_run}");
+
+    let ooo = src.replace(
+        "tlm_method read(addr: uint<8>) -> uint<32>: blocking;",
+        "tlm_method read(addr: uint<8>) -> uint<32>: out_of_order tags 2;",
+    );
+    let error = lower_src(&ooo).expect_err("a regblock frontdoor is synchronous/blocking");
+    assert!(error.to_string().contains("must be blocking"), "{error}");
+
+    let no_read_value = src.replace(
+        "tlm_method read(addr: uint<8>) -> uint<32>: blocking;",
+        "tlm_method read(addr: uint<8>): blocking;",
+    );
+    let error = lower_src(&no_read_value).expect_err("a regblock read needs a response value");
+    assert!(
+        error.to_string().contains("must return the register value"),
+        "{error}"
+    );
+
+    let write_returns_value = src.replace(
+        "tlm_method write(addr: uint<8>, data: uint<32>): blocking;",
+        "tlm_method write(addr: uint<8>, data: uint<32>) -> uint<32>: blocking;",
+    );
+    let error = lower_src(&write_returns_value)
+        .expect_err("a regblock write frontdoor must not discard a bus return value");
+    assert!(error.to_string().contains("must not return a value"), "{error}");
+}
+
 /// RO write suppresses the bus traffic (mirror update only); WO read
 /// serves from the mirror (no bus traffic).
 #[test]
@@ -29153,6 +30353,9 @@ fn bound_initiator_transactor_with_state_lowers() {
         .find(|x| x.name == "AxilHelper")
         .expect("AxilHelper transactor lowered");
     assert_eq!(helper.bound_bus.as_deref(), Some("BusAxiLite"));
+    assert!(helper
+        .method("cached_read")
+        .is_some_and(|method| method.readonly && method.active_only));
     let names: Vec<&str> = helper
         .state_fields
         .iter()
@@ -29162,6 +30365,15 @@ fn bound_initiator_transactor_with_state_lowers() {
         names,
         vec!["last_read", "read_count"],
         "state fields on schema"
+    );
+    let merged = merged_with_stdlib_bus(
+        &fixture("transactor_bound_initiator_state_test.harc"),
+        "BusAxiLite.arch",
+    );
+    let cpp = tbir::emit(&prog, &merged, &cpp_tb::EmitOpts::default()).expect("emits");
+    assert!(
+        cpp.contains("AxilHelper_cached_read = [&](const struct _AxilHelper_state& self_state)"),
+        "{cpp}"
     );
 
     // The stateful bound-initiator instance is recorded for per-instance
@@ -29719,6 +30931,91 @@ fn regblock_fields_corpus_lowers() {
     );
 }
 
+#[test]
+fn regblock_field_resets_compose_into_mirror_default() {
+    let fixture = fixture("regblock_fields_test.harc");
+    let src = format!(
+        "const MODE_RESET : uint<3> = 1 + 2\n\n{}",
+        fixture
+            .replace(
+                "register DMACR @ 0x00 access rw",
+                "register DMACR @ 0x00 reset 0x8001 access rw",
+            )
+            .replace(
+                "field MODE : uint<3> @ 4  reset 0",
+                "field MODE : uint<3> @ 4  reset MODE_RESET",
+            )
+    );
+    let prog = lower_with_stdlib_bus_src(&src).expect("field resets lower");
+    let record = prog
+        .records
+        .iter()
+        .find(|record| record.name == "DmaRegs")
+        .expect("regblock mirror record");
+    assert_eq!(record.field("DMACR").and_then(|field| field.default.clone()), Some(ir::ScalarDefault::Narrow(0x8030)));
+
+    let too_wide = src.replace("reset MODE_RESET", "reset 8");
+    let error = lower_with_stdlib_bus_src(&too_wide)
+        .expect_err("a field reset wider than its declared type must be rejected");
+    assert!(
+        error.to_string().contains("field `MODE`")
+            && error.to_string().contains("does not fit its 3-bit width"),
+        "unexpected field reset diagnostic: {error}"
+    );
+}
+
+/// `UInt<N>`/`SInt<N>` are exactly `N` bits, like `uint<N>`/`sint<N>`
+/// (spec §2). A capitalized field type must lower identically to its
+/// lowercase spelling — width, reset fit, overlay mask and overflow check
+/// all come from the same field width.
+#[test]
+fn regblock_capitalized_field_types_lower_like_lowercase() {
+    let fixture = fixture("regblock_fields_test.harc");
+    let field = "field MODE : uint<3> @ 4  reset 0";
+    assert!(fixture.contains(field), "fixture field line moved");
+    let lower = |ty: &str, reset: &str| {
+        let src = fixture.replace(field, &format!("field MODE : {ty} @ 4  reset {reset}"));
+        // The fixture writes and reads MODE as 0b101 = 5; as a signed 3-bit
+        // field that pattern is -3 (5 does not fit `sint<3>`, strict fit).
+        let src = if ty.starts_with('s') || ty.starts_with('S') {
+            src.replace("regs.DMACR.MODE = 5", "regs.DMACR.MODE = -3")
+                .replace("regs.DMACR.MODE == 5", "regs.DMACR.MODE == -3")
+        } else {
+            src
+        };
+        lower_with_stdlib_bus_src(&src)
+    };
+    for (lowercase, capitalized) in [("uint<3>", "UInt<3>"), ("sint<3>", "SInt<3>")] {
+        let expected = format!("{}", lower(lowercase, "3").expect("lowercase field lowers"));
+        let actual = format!(
+            "{}",
+            lower(capitalized, "3").expect("capitalized field lowers")
+        );
+        assert_eq!(
+            actual, expected,
+            "{capitalized} must lower like {lowercase}"
+        );
+    }
+    let reset = lower("UInt<3>", "5").expect("a 3-bit reset fits UInt<3>");
+    let record = reset
+        .records
+        .iter()
+        .find(|record| record.name == "DmaRegs")
+        .expect("regblock mirror record");
+    assert_eq!(
+        record.field("DMACR").and_then(|field| field.default.clone()),
+        Some(ir::ScalarDefault::Narrow(0x50))
+    );
+
+    let overflow = fixture.replace(field, "field MODE : UInt<32> @ 4  reset 0");
+    let error = lower_with_stdlib_bus_src(&overflow)
+        .expect_err("a capitalized field wider than its register must be rejected");
+    assert!(
+        error.to_string().contains("exceeds the register width"),
+        "unexpected field overflow diagnostic: {error}"
+    );
+}
+
 /// The corpus `regblock_addrmap_test` fixture — two `DmaChan` instances
 /// at distinct bases composed by an `addrmap`, accessed 3-level
 /// (`chip.inst.REG`) and 4-level (`chip.inst.REG.FIELD`) — FULLY lowers.
@@ -29730,7 +31027,8 @@ fn regblock_addrmap_corpus_lowers() {
     let dump = format!("{prog}");
     // Two distinct per-instance mirror locals (mangled), not one.
     assert!(
-        dump.contains("__addrmap_chip_mm2s") && dump.contains("__addrmap_chip_s2mm"),
+        dump.contains("__addrmap_4_chip_4_mm2s")
+            && dump.contains("__addrmap_4_chip_4_s2mm"),
         "expected two per-instance addrmap mirror locals: {dump}"
     );
 }
@@ -29745,13 +31043,13 @@ fn regblock_alias_corpus_lowers() {
         lower_with_stdlib_bus("regblock_alias_test.harc", "BusAxiLite.arch").expect("lowers");
     let dump = format!("{prog}");
     // The alias instance shares the primary's mirror — only ONE mirror
-    // local is declared (no `__addrmap_chip_mm2s_view`).
+    // local is declared (no `__addrmap_4_chip_9_mm2s_view`).
     assert!(
-        dump.contains("__addrmap_chip_mm2s"),
+        dump.contains("__addrmap_4_chip_4_mm2s"),
         "expected the primary mirror local: {dump}"
     );
     assert!(
-        !dump.contains("__addrmap_chip_mm2s_view"),
+        !dump.contains("__addrmap_4_chip_9_mm2s_view"),
         "alias must NOT get its own mirror local (shares the target's cell): {dump}"
     );
 }
@@ -29905,7 +31203,7 @@ fn testbench_cycle_trigger_on_handler_lowers() {
     dut : Top
     hit : uint<32> default 0
     on dut.count_out == 7
-        hit = hit + 1
+        hit = (hit + 1).resize<32>()
     end on
 end testbench TbCyc
 
@@ -30493,7 +31791,7 @@ fn ordered_argument_consumers_share_the_typed_snapshot_seam() {
 end transaction Beat
 
 function helper_combine(first: uint<32>, second: uint<32>) -> uint<32>
-    return first * 1000 + second
+    return (first * 1000 + second).resize<32>()
 end function helper_combine
 
 extern function extern_combine(first: uint<32>, second: uint<32>) -> uint<32>
@@ -30501,7 +31799,7 @@ extern function extern_combine(first: uint<32>, second: uint<32>) -> uint<32>
 agent Cell
     value : uint<32> default 0
     function step(tag: uint<8>) -> uint<32>
-        value = value * 10 + tag
+        value = (value * 10 + tag).resize<32>()
         return value
     end function step
     function peek() -> uint<32>
@@ -30511,10 +31809,10 @@ end agent Cell
 
 agent Sink
     function take(snapshot: Cell, latest: uint<32>) -> uint<32>
-        return snapshot.peek() * 1000 + latest
+        return (snapshot.peek() * 1000 + latest).resize<32>()
     end function take
     function take_record(snapshot: Beat, latest: uint<32>) -> uint<32>
-        return snapshot.value * 1000 + latest
+        return (snapshot.value * 1000 + latest).resize<32>()
     end function take_record
 end agent Sink
 
@@ -30537,14 +31835,14 @@ transactor Driver
     dut : Top
     when active
         hookable take(first: uint<32>, latest: uint<32>) -> uint<32>
-            return first * 1000 + latest
+            return (first * 1000 + latest).resize<32>()
         end take
     end when
 end transactor Driver
 
 tseq Make(first: uint<32>, second: uint<32>) -> TSeq<Beat>
     let beat : Beat
-    beat.value = first + second
+    beat.value = (first + second).resize<32>()
     yield beat
 end tseq Make
 
@@ -31139,10 +32437,51 @@ fn component_call_in_message_stays_in_the_failure_branch() {
         "assert true else fail(\"untaken diagnostic call=${harness.inner.step(2)}\")",
         "wait until harness.inner.peek() == 66891",
     );
-    let msg = assert_unsupported(
-        &lower_src(&wait).expect_err("component call in wait predicate must be rejected"),
-    );
-    assert!(msg.contains("`wait until` predicate"), "{msg}");
+    let wait_prog = lower_src(&wait).expect("component call lowers into the polling loop");
+    verify::verify_program(&wait_prog).expect("component-call polling CFG verifies");
+    let wait_run = wait_prog.function(wait_prog.tests[0].run);
+    assert!(wait_run.blocks.iter().any(|block| block.stmts.iter().any(|stmt| matches!(
+        stmt,
+        ir::Stmt::ComponentCall { method, .. } if method == "peek"
+    ))), "the predicate call remains in the repeated loop body:\n{wait_run}");
+
+    // `all of` and `any of` retain source-order short-circuiting even when a
+    // later predicate needs statement-level materialization. The component
+    // call block must only be reached through the undecided edge.
+    for (mode, first, call_on_true_edge) in
+        [("all", "false", true), ("any", "true", false)]
+    {
+        let source = fixture("component_value_expression_test.harc").replace(
+            "assert true else fail(\"untaken diagnostic call=${harness.inner.step(2)}\")",
+            &format!(
+                "wait until {mode} of {first}, harness.inner.peek() == 66891 timeout 1 cycle"
+            ),
+        );
+        let program = lower_src(&source)
+            .unwrap_or_else(|error| panic!("effectful `{mode} of` lowers: {error}"));
+        verify::verify_program(&program)
+            .unwrap_or_else(|error| panic!("effectful `{mode} of` verifies: {error:?}"));
+        let run = program.function(program.tests[0].run);
+        let call_block = run
+            .blocks
+            .iter()
+            .rposition(|block| {
+                block.stmts.iter().any(|stmt| {
+                    matches!(stmt, ir::Stmt::ComponentCall { method, .. } if method == "peek")
+                })
+            })
+            .map(|index| ir::BlockId(index as u32))
+            .expect("later predicate call block");
+        assert!(run.blocks.iter().any(|block| match block.terminator {
+            ir::Terminator::Branch(_, on_true, on_false) if call_on_true_edge => {
+                on_true == call_block && on_false != call_block
+            }
+            ir::Terminator::Branch(_, on_true, on_false) => {
+                on_false == call_block && on_true != call_block
+            }
+            _ => false,
+        }), "`{mode} of` must bypass the effectful predicate once decided:\n{run}");
+    }
 }
 
 #[test]
@@ -31406,20 +32745,20 @@ end domain SysDomain
 
 test ShadowPromote
     let dut : Top
-    let expected_total = 0
+    let expected_total : uint<64> = 0
 
     clock clk = SysDomain
 
     run
         dut.en = 1
-        expected_total = expected_total + 1
+        expected_total = expected_total +% 1
         wait 1 cycle
     end run
 
     check
         assert expected_total == 1 else fail("outer ${expected_total}")
         if expected_total == 1
-            let expected_total = 99
+            let expected_total : uint<64> = 99
             assert expected_total == 99 else fail("inner ${expected_total}")
         end if
     end check
@@ -31471,9 +32810,9 @@ impl HookLetShadowTest for HookShadowTb
     let acc : uint<32> = 0
 
     on drv.send post
-        acc = acc + t.value
+        acc = (acc + t.value).resize<32>()
         if t.value == 7
-            let acc = 99
+            let acc : uint<64> = 99
             log(info, "inner acc=${acc}")
         end if
     end on
@@ -31741,7 +33080,12 @@ end test T"#;
     ] {
         let err =
             lower_src(&source(argument)).expect_err("narrowing callable argument must be rejected");
-        assert!(err.to_string().contains("narrows"), "{argument}: {err}");
+        // An untyped literal argument is judged by strict fit.
+        let err = err.to_string();
+        assert!(
+            err.contains("narrows") || err.contains("does not fit"),
+            "{argument}: {err}"
+        );
     }
 }
 
@@ -31800,7 +33144,7 @@ end test T"#
         ),
         (
             format!(
-                "transactor Driver\n    dut : Top\n    when active\n        hookable take16(value: uint<16>)\n            log(info, \"value=${{value}}\")\n        end hookable\n    end when\nend transactor Driver\n\ntestbench Tb\n    dut : Top\n    drv : Driver active\nend testbench Tb\n\n{helper}\nimpl T for Tb\n    run\n        drv.dut = dut\n        drv.take16(wide_value())\n    end run\nend impl T"
+                "transactor Driver\n    dut : Top\n    when active\n        hookable take16(value: uint<16>)\n            log(info, \"value=${{value}}\")\n        end take16\n    end when\nend transactor Driver\n\ntestbench Tb\n    dut : Top\n    drv : Driver active\nend testbench Tb\n\n{helper}\nimpl T for Tb\n    run\n        drv.dut = dut\n        drv.take16(wide_value())\n    end run\nend impl T"
             ),
             "parameter `value` of `Driver.take16`",
         ),
@@ -31922,7 +33266,8 @@ end impl T"#
         let err = lower_src(&source(argument)).expect_err("narrowing tseq argument must reject");
         let message = assert_invalid(&err);
         assert!(
-            message.contains("parameter of tseq `Make`") && message.contains("narrows"),
+            message.contains("parameter of tseq `Make`")
+                && (message.contains("narrows") || message.contains("does not fit")),
             "{argument}: {message}"
         );
     }
@@ -32077,7 +33422,7 @@ fn bare_identifier_assert_without_a_property_stays_immediate() {
         r#"test T
     let dut : Top
     run
-        let flag = 1
+        let flag : uint<64> = 1
         assert flag else fail("flag")
     end run
 end test T"#,
@@ -32310,10 +33655,8 @@ end test T"#;
     );
 
     let zero = src.replace("wait 1 cycle\n    return 1", "wait 0 cycles\n    return 1");
-    let msg = assert_unsupported(
-        &lower_src(&zero).expect_err("a zero-wait helper still needs an unavailable CFG step"),
-    );
-    assert!(msg.contains("statement-level step"), "got: {msg}");
+    let prog = lower_src(&zero).expect("a zero-wait value helper is expression-only");
+    verify::verify_program(&prog).expect("zero-wait concurrent helper verifies");
 }
 
 /// `cover` registers a per-run witness counter and reports it at end of test.
@@ -32499,9 +33842,9 @@ end test T"#;
         "bool cycle_run_hs0_previous = false;",
         "if (!_harc_runtime_cells.cycle_run_hs0_previous && _onh_0_curr) {",
         "_harc_runtime_cells.cycle_run_hs0_previous = _onh_0_curr;",
-        "int64_t cycle_run_hs1_last = 0;",
+        "uint64_t cycle_run_hs1_last = 0;",
         "int64_t _onh_1_period = (int64_t)(3);",
-        "if (_onh_1_period > 0 && (int64_t)cycle_count - _harc_runtime_cells.cycle_run_hs1_last >= _onh_1_period) {",
+        "if (_onh_1_period > 0 && cycle_count - _harc_runtime_cells.cycle_run_hs1_last >= (uint64_t)_onh_1_period) {",
     ] {
         assert!(cpp.contains(needle), "missing `{needle}` in:\n{cpp}");
     }
@@ -32555,7 +33898,7 @@ fn an_on_body_referencing_an_enclosing_local_is_rejected() {
         r#"test T
     let dut : Top
     run
-        let seen = 0
+        let seen : uint<64> = 0
         on dut.rst == 1
             log(info, "seen=${seen}")
         end on
@@ -32607,7 +33950,7 @@ end impl T"#;
         r#"test T
     let dut : Top
     run
-        let n = 4
+        let n : uint<64> = 4
         on n cycles
             log(info, "tick")
         end on
@@ -33044,11 +34387,10 @@ end impl T"#;
     );
 }
 
-/// A synchronous cycle callback cannot advance time: doing so re-enters the
-/// checker pass that invoked it. The rejection is a language-safety rule,
-/// rather than a backend fallback.
+/// A suspending statement-position handler runs as its own scheduler task;
+/// the checker callback only launches it and never advances time recursively.
 #[test]
-fn a_wait_inside_an_on_handler_body_is_rejected() {
+fn a_wait_inside_an_on_handler_body_runs_as_a_coroutine() {
     let src = r#"test T
     let dut : Top
     run
@@ -33059,12 +34401,13 @@ fn a_wait_inside_an_on_handler_body_is_rejected() {
         wait 2 cycles
     end run
 end test T"#;
-    let err = lower_src(src).expect_err("a suspending handler body must not lower");
-    let msg = assert_not_implemented(&err, lower::V1Status::EmitsUncompilable);
-    assert!(
-        msg.contains("void per-cycle checker callback"),
-        "got: {msg}"
-    );
+    let prog = lower_src(src).expect("a suspending handler lowers");
+    verify::verify_program(&prog).expect("suspending handler IR verifies");
+    let cpp = emit_cpp_src(src);
+    assert!(cpp.contains("-> harc_rt::HarcThread"), "{cpp}");
+    assert!(cpp.contains("co_await harc_rt::wait_cycles"), "{cpp}");
+    assert!(cpp.contains("sched.new_callback()"), "{cpp}");
+    assert_cpp_typechecks("suspending_statement_on_handler", &cpp);
 
     let v1 = cpp_tb::emit(&merged_src(src)).expect("v1 emits the re-entrant handler");
     let checker_start = v1
@@ -33078,7 +34421,7 @@ end test T"#;
 }
 
 #[test]
-fn other_suspending_on_handler_shapes_remain_conservatively_unsupported() {
+fn other_suspending_on_handler_shapes_use_scheduler_tasks() {
     let cases = [
         r#"test T
     let dut : Top
@@ -33165,11 +34508,28 @@ test T
     end run
 end test T"#,
     ];
-    for src in cases {
-        let err = lower_src(src).expect_err("a suspending handler body must not lower");
-        let msg = assert_unsupported(&err);
-        assert!(msg.contains("per-cycle checker pass"), "got: {msg}");
+    for (index, src) in cases.into_iter().enumerate() {
+        let prog = lower_src(src)
+            .unwrap_or_else(|error| panic!("suspending handler case {index} lowers: {error}"));
+        verify::verify_program(&prog)
+            .unwrap_or_else(|error| panic!("suspending handler case {index} verifies: {error:?}"));
+        let cpp = emit_cpp_src(src);
+        assert!(cpp.contains("-> harc_rt::HarcThread"), "case {index}: {cpp}");
+        if !matches!(index, 1..=3) {
+            assert_cpp_typechecks(&format!("suspending_statement_on_handler_{index}"), &cpp);
+        }
     }
+}
+
+fn assert_async_handler_supported(src: &str, label: &str) {
+    let prog = lower_src(src).unwrap_or_else(|error| panic!("{label} lowers: {error}"));
+    verify::verify_program(&prog)
+        .unwrap_or_else(|error| panic!("{label} verifies: {error:?}"));
+    let cpp = emit_cpp_src(src);
+    assert!(
+        cpp.contains("-> harc_rt::HarcThread"),
+        "{label} did not emit a scheduler-owned coroutine: {cpp}"
+    );
 }
 
 #[test]
@@ -33185,11 +34545,7 @@ fn a_named_clock_wait_inside_an_on_handler_reports_v1_recursion() {
         wait 2 cycles
     end run
 end test T"#;
-    let msg = assert_not_implemented(
-        &lower_src(src).expect_err("a named-clock handler wait must be fenced"),
-        lower::V1Status::SilentlyMisLowers,
-    );
-    assert!(msg.contains("recursively re-entering"), "got: {msg}");
+    assert_async_handler_supported(src, "named-clock handler wait");
 
     let v1 = cpp_tb::emit(&merged_src(src)).expect("v1 emits the re-entrant handler");
     let checker_start = v1
@@ -33201,7 +34557,7 @@ end test T"#;
         "v1 emits the named-clock wait inside the checker: {checker_window}"
     );
     assert!(
-        checker_window.contains("for (auto& _c : _checkers) _c();"),
+        checker_window.contains("for (auto& _c : _checkers) { _c(); harc_rt::cancellation_point(); }"),
         "v1 re-enters the checker list after the wait: {checker_window}"
     );
 }
@@ -33221,25 +34577,17 @@ fn a_guaranteed_nested_named_clock_handler_wait_reports_v1_recursion() {
         wait 2 cycles
     end run
 end test T"#;
-    let msg = assert_not_implemented(
-        &lower_src(src).expect_err("the guaranteed nested named wait must be fenced"),
-        lower::V1Status::SilentlyMisLowers,
-    );
-    assert!(msg.contains("recursively firing"), "got: {msg}");
+    assert_async_handler_supported(src, "guaranteed nested named-clock wait");
 
     let v1 = cpp_tb::emit(&merged_src(src)).expect("v1 emits the recursive handler");
     assert!(v1.contains("while (clocks_[1].rising_count < _target"), "{v1}");
-    assert!(v1.contains("for (auto& _c : _checkers) _c();"), "{v1}");
+    assert!(v1.contains("for (auto& _c : _checkers) { _c(); harc_rt::cancellation_point(); }"), "{v1}");
 
     let mixed = src.replace(
         "            end if\n",
         "            end if\n            wait until false\n",
     );
-    let msg = assert_not_implemented(
-        &lower_src(&mixed).expect_err("the coroutine failure must outrank recursion"),
-        lower::V1Status::EmitsUncompilable,
-    );
-    assert!(msg.contains("untimed `wait until`"), "got: {msg}");
+    assert_async_handler_supported(&mixed, "mixed named-clock and wait-until handler");
 }
 
 #[test]
@@ -33259,11 +34607,7 @@ fn a_literal_false_else_named_clock_handler_wait_reports_v1_recursion() {
         wait 2 cycles
     end run
 end test T"#;
-    let msg = assert_not_implemented(
-        &lower_src(src).expect_err("the literal-false else wait must be fenced"),
-        lower::V1Status::SilentlyMisLowers,
-    );
-    assert!(msg.contains("recursively firing"), "got: {msg}");
+    assert_async_handler_supported(src, "literal-false else named-clock wait");
 
     let v1 = cpp_tb::emit(&merged_src(src)).expect("v1 emits the recursive else arm");
     assert!(v1.contains("if (false)"), "{v1}");
@@ -33273,9 +34617,7 @@ end test T"#;
         "            else\n",
         "            elsif true\n                log(info, \"taken\")\n            else\n",
     );
-    assert_unsupported(
-        &lower_src(&reachable_elsif).expect_err("a reachable elsif keeps the fallback"),
-    );
+    assert_async_handler_supported(&reachable_elsif, "reachable elsif handler");
 }
 
 #[test]
@@ -33297,20 +34639,14 @@ fn all_false_elsif_paths_reach_named_clock_handler_wait() {
         wait 2 cycles
     end run
 end test T"#;
-    let msg = assert_not_implemented(
-        &lower_src(src).expect_err("all-false conditions guarantee the else wait"),
-        lower::V1Status::SilentlyMisLowers,
-    );
-    assert!(msg.contains("recursively firing"), "got: {msg}");
+    assert_async_handler_supported(src, "all-false elsif handler");
 
     let v1 = cpp_tb::emit(&merged_src(src)).expect("v1 emits the recursive else arm");
     assert!(v1.contains("else if (false)"), "{v1}");
     assert!(v1.contains("while (clocks_[1].rising_count < _target"), "{v1}");
 
     let runtime_elsif = src.replace("            elsif false\n", "            elsif dut.rst == 1\n");
-    assert_unsupported(
-        &lower_src(&runtime_elsif).expect_err("a runtime-dependent elsif keeps the fallback"),
-    );
+    assert_async_handler_supported(&runtime_elsif, "runtime-dependent elsif handler");
 }
 
 #[test]
@@ -33328,20 +34664,20 @@ fn a_positive_literal_repeat_reaches_named_clock_handler_wait() {
         wait 2 cycles
     end run
 end test T"#;
-    let msg = assert_not_implemented(
-        &lower_src(src).expect_err("a positive repeat guarantees its first iteration"),
-        lower::V1Status::SilentlyMisLowers,
-    );
-    assert!(msg.contains("recursively firing"), "got: {msg}");
+    assert_async_handler_supported(src, "positive repeat handler");
 
     let v1 = cpp_tb::emit(&merged_src(src)).expect("v1 emits the recursive repeat body");
-    assert!(v1.contains("for (int64_t _r = 0; _r < 2; _r++)"), "{v1}");
+    assert!(
+        v1.lines().any(|line| line.trim_start().starts_with("for (int64_t ")
+            && line.contains(" < 2; ")),
+        "{v1}"
+    );
     assert!(v1.contains("while (clocks_[1].rising_count < _target"), "{v1}");
 
     let zero = src.replace("            repeat 2\n", "            repeat 0\n");
-    assert_unsupported(&lower_src(&zero).expect_err("a zero repeat keeps the fallback"));
+    assert_async_handler_supported(&zero, "zero repeat handler");
     let runtime = src.replace("            repeat 2\n", "            repeat dut.rst\n");
-    assert_unsupported(&lower_src(&runtime).expect_err("a runtime repeat keeps the fallback"));
+    assert_async_handler_supported(&runtime, "runtime repeat handler");
 }
 
 #[test]
@@ -33359,11 +34695,7 @@ fn an_unconditional_loop_reaches_named_clock_handler_wait() {
         wait 2 cycles
     end run
 end test T"#;
-    let msg = assert_not_implemented(
-        &lower_src(src).expect_err("an unconditional loop guarantees its first iteration"),
-        lower::V1Status::SilentlyMisLowers,
-    );
-    assert!(msg.contains("recursively firing"), "got: {msg}");
+    assert_async_handler_supported(src, "unconditional loop handler");
 
     let v1 = cpp_tb::emit(&merged_src(src)).expect("v1 emits the recursive loop body");
     assert!(v1.contains("while (true)"), "{v1}");
@@ -33373,19 +34705,13 @@ end test T"#;
         "                wait 1 cycle on aux\n",
         "                if dut.rst == 1\n                    wait 1 cycle on aux\n                end if\n",
     );
-    assert_unsupported(
-        &lower_src(&conditional).expect_err("a conditional loop-entry wait keeps the fallback"),
-    );
+    assert_async_handler_supported(&conditional, "conditional loop-entry handler");
 
     let uncompilable = src.replace(
         "                wait 1 cycle on aux\n",
         "                wait 1 cycle on aux\n                wait until false\n",
     );
-    let msg = assert_not_implemented(
-        &lower_src(&uncompilable).expect_err("wait-until must outrank loop recursion"),
-        lower::V1Status::EmitsUncompilable,
-    );
-    assert!(msg.contains("untimed `wait until`"), "got: {msg}");
+    assert_async_handler_supported(&uncompilable, "loop with named wait and wait-until");
 }
 
 #[test]
@@ -33403,21 +34729,13 @@ fn parenthesized_boolean_paths_reach_named_clock_handler_wait() {
         wait 2 cycles
     end run
 end test T"#;
-    let msg = assert_not_implemented(
-        &lower_src(true_src).expect_err("parentheses do not hide a literal-true path"),
-        lower::V1Status::SilentlyMisLowers,
-    );
-    assert!(msg.contains("recursively firing"), "got: {msg}");
+    assert_async_handler_supported(true_src, "parenthesized literal-true handler");
 
     let false_src = true_src.replace(
         "            if ((true))\n                wait 1 cycle on aux\n            end if\n",
         "            if ((false))\n                log(info, \"unreachable\")\n            else\n                wait 1 cycle on aux\n            end if\n",
     );
-    let msg = assert_not_implemented(
-        &lower_src(&false_src).expect_err("parentheses do not hide a literal-false path"),
-        lower::V1Status::SilentlyMisLowers,
-    );
-    assert!(msg.contains("recursively firing"), "got: {msg}");
+    assert_async_handler_supported(&false_src, "parenthesized literal-false handler");
 }
 
 #[test]
@@ -33441,20 +34759,14 @@ fn a_literal_true_elsif_reaches_named_clock_handler_wait() {
         wait 2 cycles
     end run
 end test T"#;
-    let msg = assert_not_implemented(
-        &lower_src(src).expect_err("the first literal-true elsif is guaranteed"),
-        lower::V1Status::SilentlyMisLowers,
-    );
-    assert!(msg.contains("recursively firing"), "got: {msg}");
+    assert_async_handler_supported(src, "literal-true elsif handler");
 
     let v1 = cpp_tb::emit(&merged_src(src)).expect("v1 emits the recursive elsif arm");
     assert!(v1.contains("else if (true)"), "{v1}");
     assert!(v1.contains("while (clocks_[1].rising_count < _target"), "{v1}");
 
     let runtime_first = src.replace("            elsif false\n", "            elsif dut.rst == 1\n");
-    assert_unsupported(
-        &lower_src(&runtime_first).expect_err("an earlier runtime elsif keeps the fallback"),
-    );
+    assert_async_handler_supported(&runtime_first, "runtime-first elsif handler");
 }
 
 #[test]
@@ -33472,20 +34784,16 @@ fn a_literal_true_while_reaches_named_clock_handler_wait() {
         wait 2 cycles
     end run
 end test T"#;
-    let msg = assert_not_implemented(
-        &lower_src(src).expect_err("a literal-true while guarantees its first iteration"),
-        lower::V1Status::SilentlyMisLowers,
-    );
-    assert!(msg.contains("recursively firing"), "got: {msg}");
+    assert_async_handler_supported(src, "literal-true while handler");
 
     let v1 = cpp_tb::emit(&merged_src(src)).expect("v1 emits the recursive while body");
     assert!(v1.contains("while ((true))"), "{v1}");
     assert!(v1.contains("while (clocks_[1].rising_count < _target"), "{v1}");
 
     let runtime = src.replace("            while (true)\n", "            while dut.rst == 1\n");
-    assert_unsupported(&lower_src(&runtime).expect_err("a runtime while keeps the fallback"));
+    assert_async_handler_supported(&runtime, "runtime while handler");
     let never = src.replace("            while (true)\n", "            while false\n");
-    assert_unsupported(&lower_src(&never).expect_err("a false while keeps the fallback"));
+    assert_async_handler_supported(&never, "literal-false while handler");
 }
 
 #[test]
@@ -33503,20 +34811,16 @@ fn a_nonempty_literal_for_reaches_named_clock_handler_wait() {
         wait 2 cycles
     end run
 end test T"#;
-    let msg = assert_not_implemented(
-        &lower_src(src).expect_err("a nonempty literal range guarantees its first iteration"),
-        lower::V1Status::SilentlyMisLowers,
-    );
-    assert!(msg.contains("recursively firing"), "got: {msg}");
+    assert_async_handler_supported(src, "nonempty literal for handler");
 
     let v1 = cpp_tb::emit(&merged_src(src)).expect("v1 emits the recursive for body");
     assert!(v1.contains("for (int64_t i = 0; i <= 2; i++)"), "{v1}");
     assert!(v1.contains("while (clocks_[1].rising_count < _target"), "{v1}");
 
     let empty = src.replace("for i in 0 .. 2", "for i in 2 .. 0");
-    assert_unsupported(&lower_src(&empty).expect_err("an empty range keeps the fallback"));
+    assert_async_handler_supported(&empty, "empty literal for handler");
     let runtime = src.replace("for i in 0 .. 2", "for i in 0 .. dut.count");
-    assert_unsupported(&lower_src(&runtime).expect_err("a runtime range keeps the fallback"));
+    assert_async_handler_supported(&runtime, "runtime range handler");
 }
 
 #[test]
@@ -33536,11 +34840,7 @@ fn a_runtime_if_with_two_named_wait_arms_reports_v1_recursion() {
         wait 2 cycles
     end run
 end test T"#;
-    let msg = assert_not_implemented(
-        &lower_src(src).expect_err("both runtime-if paths guarantee a named-clock wait"),
-        lower::V1Status::SilentlyMisLowers,
-    );
-    assert!(msg.contains("recursively firing"), "got: {msg}");
+    assert_async_handler_supported(src, "runtime if with two named-clock waits");
 
     let v1 = cpp_tb::emit(&merged_src(src)).expect("v1 emits both recursive if arms");
     assert!(v1.contains("if (harc_rt::harc_read(dut->rst) == 1)"), "{v1}");
@@ -33550,14 +34850,12 @@ end test T"#;
         "            else\n                wait 2 cycles on aux\n",
         "",
     );
-    assert_unsupported(
-        &lower_src(&missing_else).expect_err("a missing else keeps the fallback path"),
-    );
+    assert_async_handler_supported(&missing_else, "runtime if without else");
     let open_then = src.replace(
         "                wait 1 cycle on aux",
         "                log(info, \"open\")",
     );
-    assert_unsupported(&lower_src(&open_then).expect_err("an open then arm keeps the fallback"));
+    assert_async_handler_supported(&open_then, "runtime if with open then arm");
 }
 
 #[test]
@@ -33581,11 +34879,7 @@ fn a_runtime_elsif_chain_with_all_named_wait_arms_reports_v1_recursion() {
         wait 2 cycles
     end run
 end test T"#;
-    let msg = assert_not_implemented(
-        &lower_src(src).expect_err("every runtime elsif path guarantees a named-clock wait"),
-        lower::V1Status::SilentlyMisLowers,
-    );
-    assert!(msg.contains("recursively firing"), "got: {msg}");
+    assert_async_handler_supported(src, "runtime elsif chain");
 
     let v1 = cpp_tb::emit(&merged_src(src)).expect("v1 emits every recursive elsif arm");
     assert_eq!(v1.matches("while (clocks_[1].rising_count < _target").count(), 4, "{v1}");
@@ -33594,16 +34888,12 @@ end test T"#;
         "                wait 2 cycles on aux",
         "                log(info, \"open\")",
     );
-    assert_unsupported(
-        &lower_src(&open_elsif).expect_err("an open elsif arm keeps the fallback"),
-    );
+    assert_async_handler_supported(&open_elsif, "runtime elsif chain with open arm");
     let missing_else = src.replace(
         "            else\n                wait 4 cycles on aux\n",
         "",
     );
-    assert_unsupported(
-        &lower_src(&missing_else).expect_err("an elsif chain without else keeps the fallback"),
-    );
+    assert_async_handler_supported(&missing_else, "runtime elsif chain without else");
 }
 
 #[test]
@@ -33617,11 +34907,7 @@ fn an_untimed_wait_until_inside_an_on_handler_is_uncompilable_in_v1() {
         wait 2 cycles
     end run
 end test T"#;
-    let msg = assert_not_implemented(
-        &lower_src(src).expect_err("an untimed handler wait-until must be fenced"),
-        lower::V1Status::EmitsUncompilable,
-    );
-    assert!(msg.contains("void checker/service callback"), "got: {msg}");
+    assert_async_handler_supported(src, "untimed wait-until handler");
 
     let v1 = cpp_tb::emit(&merged_src(src)).expect("v1 emits the invalid callback");
     let checker_start = v1
@@ -33647,11 +34933,7 @@ fn a_nested_untimed_wait_until_inside_an_on_handler_is_uncompilable_in_v1() {
         wait 2 cycles
     end run
 end test T"#;
-    let msg = assert_not_implemented(
-        &lower_src(src).expect_err("a nested untimed handler wait-until must be fenced"),
-        lower::V1Status::EmitsUncompilable,
-    );
-    assert!(msg.contains("nested inside control flow"), "got: {msg}");
+    assert_async_handler_supported(src, "nested untimed wait-until handler");
 
     let v1 = cpp_tb::emit(&merged_src(src)).expect("v1 emits the invalid callback");
     let checker_start = v1
@@ -33675,11 +34957,7 @@ fn a_timed_wait_until_inside_an_on_handler_is_uncompilable_in_v1() {
         wait 2 cycles
     end run
 end test T"#;
-    let msg = assert_not_implemented(
-        &lower_src(src).expect_err("a timed handler wait-until must be fenced"),
-        lower::V1Status::EmitsUncompilable,
-    );
-    assert!(msg.contains("void checker/service callback"), "got: {msg}");
+    assert_async_handler_supported(src, "timed wait-until handler");
 
     let v1 = cpp_tb::emit(&merged_src(src)).expect("v1 emits the invalid callback");
     let checker_start = v1
@@ -33705,11 +34983,7 @@ fn a_nested_timed_wait_until_inside_an_on_handler_is_uncompilable_in_v1() {
         wait 2 cycles
     end run
 end test T"#;
-    let msg = assert_not_implemented(
-        &lower_src(src).expect_err("a nested timed handler wait-until must be fenced"),
-        lower::V1Status::EmitsUncompilable,
-    );
-    assert!(msg.contains("nested inside control flow"), "got: {msg}");
+    assert_async_handler_supported(src, "nested timed wait-until handler");
 
     let v1 = cpp_tb::emit(&merged_src(src)).expect("v1 emits the invalid callback");
     let checker_start = v1
@@ -33719,6 +34993,34 @@ end test T"#;
     assert!(
         checker_window.contains("co_await harc_rt::wait_until_timeout(_slot"),
         "v1 emits the nested timed coroutine await inside the checker callback: {checker_window}"
+    );
+}
+
+#[test]
+fn a_suspending_statement_handler_emits_randomization_in_its_coroutine() {
+    let source = r#"transaction Item
+    value : uint<8>
+end transaction Item
+
+testbench Tb
+    dut : Top
+end testbench Tb
+
+impl T for Tb
+    run
+        on true
+            let item : Item
+            wait 1 cycle
+            randomize(item)
+        end on
+        wait 2 cycles
+    end run
+end impl T"#;
+    assert_async_handler_supported(source, "mixed wait/randomize handler");
+    let cpp = emit_cpp_src(source);
+    assert!(
+        cpp.contains("_harc_randomize_c") && cpp.contains("co_await harc_rt::wait_cycles"),
+        "the scheduler-owned hook must contain both suspension and randomization: {cpp}"
     );
 }
 
@@ -33737,11 +35039,7 @@ test T
         wait 2 cycles
     end run
 end test T"#;
-    let msg = assert_not_implemented(
-        &lower_src(src).expect_err("a positive synchronous helper wait must be fenced"),
-        lower::V1Status::SilentlyMisLowers,
-    );
-    assert!(msg.contains("unbounded recursion"), "got: {msg}");
+    assert_async_handler_supported(src, "positive helper wait handler");
 
     let v1 = cpp_tb::emit(&merged_src(src)).expect("v1 emits the re-entrant helper call");
     let delay_once = v1_callable_symbol(&v1, "delay_once");
@@ -33763,13 +35061,9 @@ end test T"#;
     );
 
     let periodic = src.replace("on true", "on 1 cycles");
-    assert_unsupported(
-        &lower_src(&periodic).expect_err("periodic helper waits retain the fallback"),
-    );
+    assert_async_handler_supported(&periodic, "periodic helper wait handler");
     let post_eval = src.replace("on true", "on true phase post_eval");
-    assert_unsupported(
-        &lower_src(&post_eval).expect_err("post-eval helper waits retain the fallback"),
-    );
+    assert_async_handler_supported(&post_eval, "post-eval helper wait handler");
 
     let runtime = r#"function delay_count(n: uint<8>)
     wait n cycles
@@ -33784,9 +35078,7 @@ test T
         wait 2 cycles
     end run
 end test T"#;
-    assert_unsupported(
-        &lower_src(runtime).expect_err("runtime-count helper waits retain the fallback"),
-    );
+    assert_async_handler_supported(runtime, "runtime-count helper wait handler");
 
     let conditional = r#"function maybe_delay()
     if false
@@ -33803,9 +35095,7 @@ test T
         wait 2 cycles
     end run
 end test T"#;
-    assert_unsupported(
-        &lower_src(conditional).expect_err("conditional helper waits retain the fallback"),
-    );
+    assert_async_handler_supported(conditional, "conditional helper wait handler");
 
     let changed_trigger = r#"function clear_then_delay(d: Top)
     d.rst = 0
@@ -33821,10 +35111,7 @@ test T
         wait 2 cycles
     end run
 end test T"#;
-    assert_unsupported(
-        &lower_src(changed_trigger)
-            .expect_err("a helper that changes its trigger retains the fallback"),
-    );
+    assert_async_handler_supported(changed_trigger, "trigger-changing helper wait handler");
 }
 
 #[test]
@@ -33842,11 +35129,7 @@ test T
         wait 2 cycles
     end run
 end test T"#;
-    let msg = assert_not_implemented(
-        &lower_src(src).expect_err("an always-blocking synchronous helper must be fenced"),
-        lower::V1Status::SilentlyMisLowers,
-    );
-    assert!(msg.contains("unbounded recursion"), "got: {msg}");
+    assert_async_handler_supported(src, "untimed helper wait handler");
 
     let v1 = cpp_tb::emit(&merged_src(src)).expect("v1 emits the re-entrant helper");
     assert!(v1.contains("while (!(false)) tick();"), "{v1}");
@@ -33869,11 +35152,7 @@ test T
         wait 2 cycles
     end run
 end test T"#;
-    let msg = assert_not_implemented(
-        &lower_src(src).expect_err("a timed synchronous helper must be fenced"),
-        lower::V1Status::SilentlyMisLowers,
-    );
-    assert!(msg.contains("unbounded recursion"), "got: {msg}");
+    assert_async_handler_supported(src, "timed helper wait handler");
 
     let v1 = cpp_tb::emit(&merged_src(src)).expect("v1 emits the re-entrant helper");
     assert!(
@@ -33898,11 +35177,7 @@ test T
         wait 2 cycles
     end run
 end test T"#;
-    let msg = assert_not_implemented(
-        &lower_src(src).expect_err("a helper-defined blocking handler must be fenced"),
-        lower::V1Status::SilentlyMisLowers,
-    );
-    assert!(msg.contains("recursively firing"), "got: {msg}");
+    assert_async_handler_supported(src, "helper-defined untimed handler");
 
     let v1 = cpp_tb::emit(&merged_src(src)).expect("v1 emits the recursive callback");
     assert!(v1.contains("while (!(false)) tick();"), "{v1}");
@@ -33924,11 +35199,7 @@ test T
         wait 2 cycles
     end run
 end test T"#;
-    let msg = assert_not_implemented(
-        &lower_src(src).expect_err("a timed helper-defined handler must be fenced"),
-        lower::V1Status::SilentlyMisLowers,
-    );
-    assert!(msg.contains("recursively fires"), "got: {msg}");
+    assert_async_handler_supported(src, "helper-defined timed handler");
 
     let v1 = cpp_tb::emit(&merged_src(src)).expect("v1 emits the recursive callback");
     assert!(
@@ -33979,10 +35250,8 @@ end test T"#;
     );
 
     let zero = src.replace("wait 1 cycle", "wait 0 cycles");
-    let msg = assert_unsupported(
-        &lower_src(&zero).expect_err("a zero-wait trigger still needs an unavailable CFG step"),
-    );
-    assert!(msg.contains("statement-level step"), "{msg}");
+    let prog = lower_src(&zero).expect("a zero-wait trigger lowers as a pure trigger");
+    verify::verify_program(&prog).expect("zero-wait trigger IR verifies");
 }
 
 #[test]
@@ -34015,7 +35284,7 @@ end impl T"#,
     dut : Top
     function Delay()
         wait 1 cycle
-    end Delay
+    end function Delay
     on dut.rst == 1
         Delay()
     end on
@@ -34034,7 +35303,7 @@ end impl T"#,
             r#"agent Worker
     function Delay()
         wait 1 cycle
-    end Delay
+    end function Delay
     on 1 cycles
         Delay()
     end on
@@ -34277,7 +35546,7 @@ end test T"#;
     pulse : out event<uint<8>>
     function send()
         emit pulse(1)
-    end send
+    end function send
 end agent Child
 
 env Parent
@@ -34315,7 +35584,7 @@ end test T"#;
     pulse : out event<uint<8>>
     function send()
         emit pulse(1)
-    end send
+    end function send
 end agent Source
 
 scoreboard Sink
@@ -34427,7 +35696,7 @@ end test T"#;
     when active
         on pulse(value)
             wait 1 cycle
-            ticks = ticks + value
+            ticks = (ticks + value).resize<8>()
         end on
     end when
 end transactor Relay
@@ -34575,7 +35844,7 @@ fn dump_ir_renders_a_check_body_that_reads_a_local() {
         r#"test T
     let dut : Top
     run
-        let x = 3
+        let x : uint<64> = 3
         cover x == 3
         wait 1 cycle
     end run
@@ -34896,11 +36165,11 @@ end test T"#,
 fn sync_timed_wait_reserves_its_state_and_covers_both_body_emitters() {
     let shadowing = XACTOR_SRC.replace(
         "wait 1 cycle\n            dut.en = 0",
-        "let _wu_start = 7\n            wait until dut.count_out == 1 timeout 5 cycles\n            dut.en = 0",
+        "let _wu_start : uint<64> = 7\n            wait until dut.count_out == 1 timeout 5 cycles\n            dut.en = 0",
     );
     let cpp = emit_cpp_src(&shadowing);
     assert!(
-        cpp.contains("int64_t _wu_start = (int64_t)cycle_count;"),
+        cpp.contains("uint64_t _wu_start = cycle_count;"),
         "the snapshot must keep its own name; got:\n{cpp}"
     );
     assert!(
@@ -34914,7 +36183,7 @@ fn sync_timed_wait_reserves_its_state_and_covers_both_body_emitters() {
     hits : uint<32> default 0
     function watch()
         wait until hits == 1 timeout 5 cycles
-        hits = hits + 1
+        hits = (hits + 1).resize<32>()
     end function watch
 end scoreboard Sb
 
@@ -34931,8 +36200,8 @@ impl T for Tb
 end impl T"#,
     );
     assert!(
-        cpp.contains("int64_t _wu_start = (int64_t)cycle_count;")
-            && cpp.contains(") < _wu_budget) tick();"),
+        cpp.contains("uint64_t _wu_start = cycle_count;")
+            && cpp.contains(") < _wu_budget) { if (_fatal) throw harc_rt::HarcFatalAbort{}; tick(); }"),
         "a component method must render the same sync poll loop; got:\n{cpp}"
     );
 }
@@ -34949,7 +36218,7 @@ fn probe_sweep_two_constructs_v1_does_not_really_support() {
         r#"test T
     let dut : Top
     run
-        let m = 1
+        let m : uint<64> = 1
         fail(m)
     end run
 end test T"#,
@@ -34964,7 +36233,7 @@ end test T"#,
         r#"test T
     let dut : Top
     run
-        let m = 1
+        let m : uint<64> = 1
         assert dut.a == 1 else fail(m)
         wait 1 cycle
     end run
@@ -35191,7 +36460,7 @@ fn a_runtime_bounded_bit_slice_lowers_through_the_helper() {
 end testbench Tb
 impl T for Tb
     run
-        let i = 1
+        let i : uint<64> = 1
         let b = {slice}
         wait 1 cycle
     end run
@@ -35334,7 +36603,7 @@ fn indexing_and_field_access_on_a_scalar_do_not_point_at_v1() {
 end testbench Tb
 impl T for Tb
     run
-        let a = 5
+        let a : uint<64> = 5
         let b = a[0]
         wait 1 cycle
     end run
@@ -35350,7 +36619,7 @@ end impl T"#,
 end testbench Tb
 impl T for Tb
     run
-        let x = 1
+        let x : uint<64> = 1
         let y = x.foo
         wait 1 cycle
     end run
@@ -35412,7 +36681,7 @@ fn a_concurrent_check_message_interpolates_from_the_closure() {
 end testbench Tb
 impl T for Tb
     run
-        let lo = 0
+        let lo : sint<64> = 0
         assert past(dut.a) == 0 else fail("a=${dut.a} lo=${lo}")
         wait 1 cycle
     end run
@@ -35429,7 +36698,7 @@ end impl T"#,
     );
 
     let effectful = r#"function peek(d: Top) -> uint<8>
-    return d.a
+    return d.rst
 end function peek
 
 testbench Tb
@@ -35437,19 +36706,16 @@ testbench Tb
 end testbench Tb
 impl T for Tb
     run
-        assert past(dut.a) == 0 else fail("a=${peek(dut)}")
+        assert past(dut.rst) == 0 else fail("rst=${peek(dut)}")
         wait 1 cycle
     end run
 end impl T"#;
-    let message = assert_unsupported(
-        &lower_src(effectful)
-            .expect_err("a concurrent message cannot materialize an effectful helper call"),
-    );
-    assert!(
-        message.contains("DUT/sync-touching helper call `peek(...)`")
-            && message.contains("inside a message"),
-        "the concurrent path retains the honest shared lazy-message diagnostic: {message}"
-    );
+    let prog = lower_src(effectful).expect("a DUT-reading message helper stays lazy");
+    verify::verify_program(&prog).expect("effectful concurrent message verifies");
+    let cpp = tbir::emit(&prog, &merged_src(effectful), &cpp_tb::EmitOpts::default())
+        .expect("effectful concurrent message emits");
+    assert_cpp_typechecks("concurrent_effectful_message", &cpp);
+    assert!(cpp.contains("harc_rt::harc_read(dut->rst)"), "{cpp}");
 }
 
 /// An `assume` honors the clause the same way, in both the immediate
@@ -35519,7 +36785,7 @@ fn a_runtime_slice_of_a_wide_value_is_not_cast_to_128_bits() {
 end testbench Tb
 impl T for Tb
     run
-        let i = 200
+        let i : uint<64> = 200
         let w : uint<256> = 5
         let b = w[i:1]
         wait 1 cycle
@@ -35709,9 +36975,9 @@ end testbench Tb
 impl T for Tb
     run
         let r : Bundle
-        let sum = 0
+        let sum : uint<64> = 0
         for x in r.data
-            sum = sum + x
+            sum = sum +% x
         end for
         wait 1 cycle
     end run
@@ -35723,7 +36989,7 @@ end impl T"#,
         "header counts to the Vec length:\n{cpp}"
     );
     assert!(
-        cpp.contains("x = r.data[") && cpp.contains("sum = (sum + x)"),
+        cpp.contains("x = r.data[") && cpp.contains("sum = ((uint64_t)((sum + x)))"),
         "each iteration binds the element, then runs the body:\n{cpp}"
     );
 }
@@ -35745,9 +37011,9 @@ end testbench Tb
 impl T for Tb
     run
         let o : Outer
-        let sum = 0
+        let sum : uint<64> = 0
         for y in o.inner.data
-            sum = sum + y
+            sum = sum +% y
         end for
         wait 1 cycle
     end run
@@ -35825,17 +37091,17 @@ end testbench Tb
 impl T for Tb
     run
         let r : Bundle
-        let sum = 0
+        let sum : uint<64> = 0
         for x in r.data
             if x == 1
-                sum = sum + x
+                sum = sum +% x
             end if
         end for
         wait 1 cycle
     end run
 end impl T"#,
     );
-    assert!(cpp.contains("sum = (sum + x)"), "{cpp}");
+    assert!(cpp.contains("sum = ((uint64_t)((sum + x)))"), "{cpp}");
 }
 
 /// A scalar record field is not iterable in either backend: v1 emits
@@ -36317,7 +37583,7 @@ fn unresolved_names_do_not_point_at_v1() {
     // whether the name is later used — and the rejection fires at the
     // declaration, before that is known.
     let cases: [(&str, &str); 2] = [
-        ("let x = nosuchthing", "unresolved name `nosuchthing`"),
+        ("let x = nosuchthing", "unknown identifier `nosuchthing`"),
         (
             "nosuchthing = 1",
             "assignment to unknown name `nosuchthing`",
@@ -36336,7 +37602,7 @@ impl T for Tb
 end impl T"#
         ))
         .unwrap_err();
-        let msg = assert_not_implemented(&err, lower::V1Status::EmitsUncompilable);
+        let msg = if stmt.starts_with("let ") { assert_invalid(&err) } else { assert_not_implemented(&err, lower::V1Status::EmitsUncompilable) };
         assert!(msg.contains(want), "`{stmt}`: {msg}");
     }
 }
@@ -36533,11 +37799,11 @@ end testbench Tb
 impl T for Tb
     run
         let t : Tbl
-        let k = 0
-        let sum = 0
+        let k : uint<64> = 0
+        let sum : uint<64> = 0
         for x in t.entries[k].data
-            sum = sum + x
-            k = k + 1
+            sum = sum +% x
+            k = k +% 1
         end for
         wait 1 cycle
     end run
@@ -36548,7 +37814,7 @@ end impl T"#,
         "the selector must be snapshotted, not re-read each iteration:\n{cpp}"
     );
     assert!(
-        cpp.contains("t.entries[__t") && cpp.contains("k = (k + 1)"),
+        cpp.contains("t.entries[__t") && cpp.contains("k = ((uint64_t)((k + 1)))"),
         "the body still advances `k`; the loop just stops following it:\n{cpp}"
     );
 }
@@ -36573,9 +37839,9 @@ end testbench Tb
 impl T for Tb
     run
         let t : Tbl
-        let sum = 0
+        let sum : uint<64> = 0
         for x in t.entries[dut.a].data
-            sum = sum + x
+            sum = sum +% x
         end for
         wait 1 cycle
     end run
@@ -36790,11 +38056,8 @@ end impl T"#
     // declaration rejects, reported the same way.
     for (init, want) in [
         ("1 / 0", "division by zero"),
-        (
-            "-1",
-            "negative values cannot initialize an unsigned constant",
-        ),
-        ("300", "does not fit `uint<8>` (max 255)"),
+        ("-1", "it is a signed 1-bit value"),
+        ("300", "does not fit `uint<8>` (range 0..=255"),
     ] {
         let err = lower_src(&src(init)).unwrap_err();
         let msg = assert_invalid(&err);
@@ -36890,7 +38153,7 @@ end impl T"#,
     );
 }
 
-/// A malformed `connect` endpoint keeps its `--codegen v1` suggestion,
+/// A malformed `connect` endpoint does not offer v1 as a fallback,
 /// and the reason is the whole point of the class system: what v1 does
 /// with a bad edge depends on where the edge SITS, not on how it is
 /// malformed.
@@ -36905,10 +38168,10 @@ end impl T"#,
 ///     resolves `connect` for every env in the merged file, so it sees
 ///     edges v1 never reaches.
 ///
-/// One site, three outcomes. No single `V1Status` is honest, so the
-/// suggestion stays — it is true somewhere.
+/// One site, three outcomes. `ReachabilityDependent` records that split
+/// without presenting v1 as a usable fallback.
 #[test]
-fn a_malformed_connect_endpoint_keeps_its_v1_suggestion() {
+fn a_malformed_connect_endpoint_reports_reachability_dependent_v1_behavior() {
     let src = |edge: &str, inst: &str| {
         format!(
             r#"transactor Src
@@ -36923,7 +38186,7 @@ end transactor Src
 scoreboard Sink
     seen : uint<32> default 0
     hookable take(v: uint<8>)
-        seen = seen + 1
+        seen = (seen + 1).resize<32>()
     end take
 end scoreboard Sink
 
@@ -36964,6 +38227,30 @@ end impl T"#
         "{msg}"
     );
 
+    // Non-path endpoint expressions take a different instantiated-v1
+    // failure route: v1 rejects them directly instead of emitting malformed
+    // member access. Uninstantiated owners are still skipped, so both sites
+    // have the same reachability-dependent availability grade.
+    for edge in [
+        "src.observed + 0 -> sink.take",
+        "src.observed -> sink.take + 0",
+    ] {
+        let err = lower_src(&src(edge, "    top : E")).unwrap_err();
+        assert_not_implemented(&err, lower::V1Status::ReachabilityDependent);
+        let v1 = cpp_tb::emit(&merged_src(&src(edge, "    top : E")))
+            .expect_err("instantiated non-path connect endpoint must fail in v1");
+        assert!(
+            v1.to_string()
+                .contains("connect: edge endpoints must be plain field paths"),
+            "`{edge}`: {v1}"
+        );
+
+        let err = lower_src(&src(edge, "")).unwrap_err();
+        assert_not_implemented(&err, lower::V1Status::ReachabilityDependent);
+        cpp_tb::emit(&merged_src(&src(edge, "")))
+            .expect("v1 skips a non-path edge in an uninstantiated owner");
+    }
+
     for (edge, want) in [
         // Reported against the OWNER now: a single-segment source is a
         // real spelling (see the owner-relative test below), so `src`
@@ -36995,15 +38282,15 @@ end impl T"#
             continue;
         }
         let err = lower_src(&src(edge, "    top : E")).unwrap_err();
-        let msg = assert_unsupported(&err);
+        let msg = assert_not_implemented(&err, lower::V1Status::ReachabilityDependent);
         assert!(msg.contains(want), "`{edge}`: {msg}");
 
         // The SAME edge in an UNINSTANTIATED env: v1 emits no wiring
         // there at all, so it succeeds where tbir still rejects. This
-        // is the landing that makes any `NotImplemented` claim on these
-        // sites false.
+        // is the landing that makes a simple `EmitsUncompilable` claim on
+        // these sites false.
         let err = lower_src(&src(edge, "")).unwrap_err();
-        assert_unsupported(&err);
+        assert_not_implemented(&err, lower::V1Status::ReachabilityDependent);
     }
 }
 
@@ -37065,7 +38352,7 @@ end impl T"#
     for (sink, method, want) in [
         (
             "two",
-            "    hookable two(a: uint<8>, b: uint<8>)\n        seen = seen + 1\n    end two",
+            "    hookable two(a: uint<8>, b: uint<8>)\n        seen = (seen + 1).resize<32>()\n    end two",
             "with 2 parameters",
         ),
         (
@@ -37568,7 +38855,7 @@ end transactor Src
 scoreboard Sink
     seen : uint<32> default 0
     hookable take(v: uint<8>)
-        seen = seen + 1
+        seen = (seen + 1).resize<32>()
     end take
 end scoreboard Sink
 
@@ -38455,7 +39742,7 @@ testbench CycTb
     d : CycDrv passive
     hit : uint<32> default 0
     on d.idle(2) == true
-        hit = hit + 1
+        hit = (hit + 1).resize<32>()
     end on
 end testbench CycTb
 
@@ -39044,7 +40331,7 @@ end testbench Tb
 impl T for Tb
     run
         let nibble = 4'd3
-        let ordinary = 3
+        let ordinary : uint<64> = 3
         let byte : uint<8> = 8'hAB
         let flag : bool = 1'b1
         let negative = -8'd1
@@ -39090,9 +40377,13 @@ end impl T
             .find(|local| local.name == "ordinary")
             .expect("ordinary local")
             .ty,
-        ir::IrType::Unknown,
-        "admitting sized literals must not change unsized-let inference"
+        ir::IrType::UInt(Some(64))
     );
+    // Admitting sized literals must not admit an unsized one: a bare
+    // integer literal `let` has no type to infer (owner decision, R16).
+    let bare = src.replace("let ordinary : uint<64> = 3", "let ordinary = 3");
+    let err = lower_src(&bare).expect_err("a bare-literal let is rejected");
+    assert!(err.to_string().contains("untyped integer literal"), "{err}");
     assert_eq!(
         run.locals
             .iter()
@@ -39537,14 +40828,23 @@ fn an_unfoldable_or_out_of_range_regblock_value_is_still_rejected() {
     let msg = assert_invalid(&err);
     assert!(msg.contains("must not be negative"), "{msg}");
 
-    // An untyped `const` folds SIGNED, so a value at or above 2^63
-    // lands in that same arm. The message names the escape hatch, and
-    // the escape hatch works.
-    let err = lower_src(&offset("const K = 0x8000000000000000\n\n", "K")).unwrap_err();
-    let msg = assert_invalid(&err);
-    assert!(msg.contains("`const NAME : uint<64> = ...`"), "{msg}");
-    lower_src(&offset("const K : uint<64> = 0x8000000000000000\n\n", "K"))
-        .expect("a uint<64> const spells a >=2^63 address");
+    // Constants fold exactly, so an untyped `const` at or above 2^63 is
+    // that non-negative address (it used to fold SIGNED and land in the
+    // negative arm); typed or untyped, the address then has to fit the
+    // `via` helper's `addr` parameter, which this fixture declares
+    // `uint<8>`, and the frontdoor says so precisely instead of handing the
+    // verifier a 64-bit argument.
+    for decl in [
+        "const K = 0x8000000000000000",
+        "const K : uint<64> = 0x8000000000000000",
+    ] {
+        let err = lower_src(&offset(&format!("{decl}\n\n"), "K")).unwrap_err();
+        let msg = assert_invalid(&err);
+        assert!(
+            msg.contains("its offset 0x8000000000000000"),
+            "`{decl}` spells a >=2^63 address: {msg}"
+        );
+    }
 
     // A FORWARD reference folds: regblocks lower after the whole
     // constant table is built, so the declaration-order caveat that
@@ -40440,7 +41740,7 @@ fn v1_working_coverpoint_value_forms_lower_and_verify() {
             "sized literal",
             "32'h7",
             "uint64_t _v = (uint64_t)(7)",
-            "(uint64_t)(0x7)",
+            "(uint64_t)(((int64_t)(0x7)))",
         ),
         (
             "sized slice bounds",
@@ -41123,7 +42423,14 @@ fn an_absent_tseq_element_type_is_not_a_bad_one() {
     // ABSENT: a gap CLOSED, not classified. v1 defaults the element type
     // to a signed 64-bit scalar and the sequence runs; TB-IR now does the
     // same, byte-identically.
-    let absent = fixture.replace(DECL, "tseq Squares(n: int)");
+    // The defaulted element is signed, so the accumulators that sum it
+    // are declared signed too (D1: no implicit sign mixing).
+    let absent = fixture
+        .replace(DECL, "tseq Squares(n: int)")
+        .replace("let sum : uint<64> = 0", "let sum : sint<64> = 0")
+        .replace("let sum2 : uint<64> = 0", "let sum2 : sint<64> = 0")
+        .replace("(sum + x).trunc<64>()", "(sum + x).resize<64>()")
+        .replace("(sum2 + x).trunc<64>()", "(sum2 + x).resize<64>()");
     let tbir = emit_cpp_src(&absent);
     let v1 = cpp_tb::emit(&merged_src(&absent)).expect("v1 emits without a return type");
     for out in [&tbir, &v1] {
@@ -41324,7 +42631,7 @@ fn regblock_reset_all_is_a_tbir_native_mirror_operation() {
         let shadowed = fixture.replace(
             "regs.SRC = 305419896",
             &format!(
-                "if 1\n            let regs = 0\n            regs.reset_all({args})\n        end if"
+                "if 1\n            let regs : uint<64> = 0\n            regs.reset_all({args})\n        end if"
             ),
         );
         let err = lower_src(&shadowed).expect_err("a scalar shadow must not reset as a record");
@@ -41409,12 +42716,12 @@ fn the_tseq_default_does_not_swallow_what_it_should_reject() {
 end transaction Req
 
 tseq Gen(n: int) -> TSeq<Req>
-    let i = 1
+    let i : uint<8> = 1
     while i <= n
         let t : Req
         t.a = i
         yield t
-        i = i + 1
+        i = i +% 1
     end while
 end tseq Gen
 
@@ -41484,11 +42791,24 @@ end impl MTest"#;
     }
 
     // A parser-valid TSeq container element that the value-sequence model
-    // cannot represent is still a backend subset boundary, not malformed
-    // source. Record-leaf fixed vectors are supported separately below.
-    let queue_elem = SRC.replace(DECL, "tseq Gen(n: int) -> TSeq<queue<uint<8>>>");
-    let msg = assert_unsupported(&lower_src(&queue_elem).unwrap_err());
+    // cannot represent is not a usable v1 escape hatch: v1 erases the
+    // stream element spelling to its scalar sequence carrier. Record-leaf
+    // fixed vectors are supported separately below. Keep the yielded value
+    // scalar so the probe isolates declaration-type erasure rather than a
+    // later push_back mismatch.
+    let stream_elem = SRC
+        .replace(DECL, "tseq Gen(n: int) -> TSeq<stream<uint<8>>>")
+        .replace(
+            "        let t : Req\n        t.a = i\n        yield t\n",
+            "        yield i\n",
+        );
+    let msg = assert_not_implemented(
+        &lower_src(&stream_elem).unwrap_err(),
+        lower::V1Status::SilentlyMisLowers,
+    );
     assert!(msg.contains("element type"), "{msg}");
+    let v1 = cpp_tb::emit(&merged_src(&stream_elem)).expect("v1 emits the erased TSeq element");
+    assert!(v1.contains("TODO: type Stream") && v1.contains("uint64_t"), "{v1}");
 
     let value_elem = SRC.replace(DECL, "tseq Gen(n: int) -> TSeq<1 + 2>");
     let msg = assert_invalid(&lower_src(&value_elem).unwrap_err());
@@ -41765,9 +43085,9 @@ end testbench MTb
 impl MTest for MTb
     run
         let xs = Gen(false)
-        let sum = 0
+        let sum : uint<64> = 0
         for x in xs
-            sum = sum + x.a
+            sum = (sum + x.a).trunc<64>()
         end for
         assert sum == 10 else fail("record yield expression sum=${sum}")
     end run
@@ -41930,13 +43250,17 @@ env AnalysisEnv"#;
         "v1 emits an undeclared DUT-handle pointer"
     );
 
-    // A DECLARED type of an unsupported kind stays `Unsupported`, since
-    // v1 handles it correctly — the arm must not sweep the two together.
+    // A declared covergroup type is a real nested component field. TB-IR
+    // keeps its counters in the env and installs its sampler with the env.
     let declared = fixture
         .replace(ANCHOR, &format!("{ANCHOR}\n    weird  : ExtraCov"))
         .replacen("env AnalysisEnv", EXTRA_COV, 1);
-    let msg = assert_unsupported(&lower_src(&declared).unwrap_err());
-    assert!(msg.contains("sub-component field"), "{msg}");
+    let prog = lower_src(&declared).expect("nested covergroup field lowers");
+    verify::verify_program(&prog).expect("nested covergroup field verifies");
+    let emitted = tbir::emit(&prog, &merged_src(&declared), &cpp_tb::EmitOpts::default())
+        .expect("nested covergroup field emits");
+    assert_cpp_typechecks("nested_component_covergroup", &emitted);
+    assert!(emitted.contains("env.weird.cp.b0++"), "{emitted}");
 
     // An ENUM is the case the first draft broke: the declared-type set
     // was a whitelist of the kinds that seemed relevant, and omitting
@@ -42206,7 +43530,7 @@ transactor TlmMemTarget bound to TlmMemBus
         last : Beat
         in_ev : in event<uint<8>>
         on in_ev(v)
-            active_only = active_only + v
+            active_only = (active_only + v).resize<32>()
         end on
     end when
 end transactor TlmMemTarget
@@ -42226,7 +43550,7 @@ end impl T
 
     for (body, field) in [
         (
-            "active_only = active_only + 1\n        return active_only + addr",
+            "active_only = (active_only + 1).resize<32>()\n        return active_only + addr",
             "active_only",
         ),
         ("pending.push(addr)\n        return addr", "pending"),
@@ -42607,11 +43931,11 @@ agent Watcher
     seen : uint<32> default 0
     ev   : event<RegOp>
     hookable note(t: RegOp)
-        seen = seen + 1
+        seen = (seen + 1).resize<32>()
     end note
     function plain(t: RegOp)
-        seen = seen + 1
-    end plain
+        seen = (seen + 1).resize<32>()
+    end function plain
 end agent Watcher
 
 env Holder
@@ -43637,7 +44961,7 @@ KINDWORD TaggerDECL
     limit : uint<32> default LIMIT
 
     on in_ev(t)
-        seen = seen + 1
+        seen = (seen + 1).resize<32>()
     end on
 end KINDWORD Tagger
 
@@ -43743,8 +45067,10 @@ end impl ParamTest
         let shadow = |limit: &str, body: &str| {
             format!(
                 "const N = 9\n{}",
-                mk("Tagger #(N: int = 3)", "Tagger #(4)", limit)
-                    .replace("seen = seen + 1", &format!("seen = seen + {body}"))
+                mk("Tagger #(N: int = 3)", "Tagger #(4)", limit).replace(
+                    "seen = (seen + 1).resize<32>()",
+                    &format!("seen = (seen + {body}).resize<32>()")
+                )
             )
         };
         let line_of = |out: &str, needle: &str| {
@@ -43785,7 +45111,10 @@ end impl ParamTest
         // identical use, so `#(4)` changed nothing about the value used.
         let no_param = format!(
             "const N = 9\n{}",
-            mk("Tagger", "Tagger", "7").replace("seen = seen + 1", "seen = seen + N")
+            mk("Tagger", "Tagger", "7").replace(
+                "seen = (seen + 1).resize<32>()",
+                "seen = (seen + N).resize<32>()"
+            )
         );
         lower_src(&no_param)
             .unwrap_or_else(|e| panic!("{kind}: the const-only form lowers: {e:?}"));
@@ -44809,7 +46138,7 @@ relation Band(r: RegOp, lo: int, hi: int) = r.value > lo && r.value < hi
     // field's type — so the site is not collected under `RegOp`.
     assert_eq!(
         sites(&format!(
-            "agent A\n    r : RegOp\n    hookable go()\n        let r = 5\n{RZ_R}    end go\nend agent A\n"
+            "agent A\n    r : RegOp\n    hookable go()\n        let r : uint<64> = 5\n{RZ_R}    end go\nend agent A\n"
         )),
         0,
         "an untyped `let` shadows the field rather than inheriting its type"
@@ -45593,7 +46922,7 @@ fn a_statement_position_hook_is_judged_by_resolution_not_shape() {
         fixture.replacen(
             ANCHOR,
             &format!(
-                "{ANCHOR}\n        on {path} pre\n            pre_count = pre_count + 1\n\
+                "{ANCHOR}\n        on {path} pre\n            pre_count = (pre_count + 1).resize<32>()\n\
                  \x20       end on"
             ),
             1,
@@ -45658,8 +46987,8 @@ fn a_bound_to_transactor_on_arm_is_reachable_only_for_a_periodic_handler() {
     let base = fixture("tlm_target_thread_if_test.harc");
     const THREAD: &str = "    thread bus.read(addr: uint<8>)";
     assert!(base.contains(THREAD), "fixture shape changed");
-    let hookable = "    hookable ping(v: uint<8>)\n        prep_acc = prep_acc + v\n    end ping\n";
-    let periodic = "    on 5 cycles\n        prep_acc = prep_acc + 1\n    end on\n";
+    let hookable = "    hookable ping(v: uint<8>)\n        prep_acc = (prep_acc + v).resize<32>()\n    end ping\n";
+    let periodic = "    on 5 cycles\n        prep_acc = (prep_acc + 1).resize<32>()\n    end on\n";
 
     // The initiator form needs the target thread GONE: a transactor
     // carrying both is caught by the mixing check ahead of these arms.
@@ -45719,7 +47048,7 @@ fn a_bound_to_transactor_on_arm_is_reachable_only_for_a_periodic_handler() {
         let v1 =
             cpp_tb::emit(&merged_src(&src)).unwrap_or_else(|e| panic!("{what}: v1 emits: {e}"));
         assert!(
-            v1.contains("_period = (int64_t)(5);") && v1.contains("prep_acc + 1;"),
+            v1.contains("_period = (int64_t)(5);") && v1.contains("prep_acc + 1)"),
             "{what}: v1 must emit the periodic body"
         );
 
@@ -45728,7 +47057,7 @@ fn a_bound_to_transactor_on_arm_is_reachable_only_for_a_periodic_handler() {
         // so the emitted C++ does not compile.
         let named = src.replacen("on 5 cycles", "on limit cycles", 1).replacen(
             "    run\n",
-            "    let limit = 5\n\n    run\n",
+            "    let limit : uint<64> = 5\n\n    run\n",
             1,
         );
         let v1 = cpp_tb::emit(&merged_src(&named))
@@ -45768,7 +47097,7 @@ fn a_bound_to_transactor_on_arm_is_reachable_only_for_a_periodic_handler() {
             .to_string();
         let early = src.replacen("on 5 cycles", "on limit cycles", 1).replacen(
             &binding,
-            &format!("    let limit = 5\n{binding}"),
+            &format!("    let limit : uint<64> = 5\n{binding}"),
             1,
         );
         assert!(
@@ -45834,7 +47163,8 @@ fn a_bound_to_transactor_on_arm_is_reachable_only_for_a_periodic_handler() {
     // the three arms. Each row below is the same source as one of the
     // positive rows above with only the TRIGGER changed, so what moves
     // it is the gate and nothing else.
-    let non_periodic = "    on read_count > 0\n        prep_acc = prep_acc + 1\n    end on\n";
+    let non_periodic =
+        "    on read_count > 0\n        prep_acc = (prep_acc + 1).resize<32>()\n    end on\n";
     // Every row routes the non-periodic handler to component IR. The target
     // row additionally retains its responder in transactor IR and joins both
     // views at the bound instance; the two initiator rows need only the
@@ -46374,7 +47704,8 @@ end impl T"#,
             }
         )
     };
-    let hookable = "    hookable take(v: uint<8>)\n        seen = seen + 1\n    end take";
+    let hookable =
+        "    hookable take(v: uint<8>)\n        seen = (seen + 1).resize<32>()\n    end take";
     let dst = |payload: &str| {
         format!("transactor Dst\n    incoming : event<{payload}>\nend transactor Dst\n")
     };
@@ -46386,7 +47717,7 @@ end impl T"#,
     for (what, sink_decl, target, extra, want) in [
         (
             "plain function",
-            "    function plain(v: uint<8>)\n        seen = seen + 1\n    end plain",
+            "    function plain(v: uint<8>)\n        seen = (seen + 1).resize<32>()\n    end function plain",
             "sink.plain",
             "".to_string(),
             "not `hookable`",
@@ -46400,7 +47731,7 @@ end impl T"#,
         ),
         (
             "method payload mismatch, record",
-            "    hookable take(v: Beat)\n        seen = seen + 1\n    end take",
+            "    hookable take(v: Beat)\n        seen = (seen + 1).resize<32>()\n    end take",
             "sink.take",
             "".to_string(),
             "payload mismatch",
@@ -46425,7 +47756,7 @@ end impl T"#,
     for (what, sink_decl, target, extra) in [
         (
             "method sink",
-            "    hookable take(v: sint<8>)\n        seen = seen + 1\n    end take",
+            "    hookable take(v: sint<8>)\n        seen = (seen + 1).resize<32>()\n    end take",
             "sink.take",
             "".to_string(),
         ),
@@ -46470,10 +47801,13 @@ fn a_testbench_periodic_handler_with_a_named_period_is_not_an_escape_hatch() {
 
     let named = base.replacen(LITERAL, "    on per cycles", 1).replacen(
         "\n    run\n",
-        "\n    let per = 2\n\n    run\n",
+        "\n    let per : uint<64> = 2\n\n    run\n",
         1,
     );
-    assert!(named.contains("let per = 2"), "the `let` must be inserted");
+    assert!(
+        named.contains("let per : uint<64> = 2"),
+        "the `let` must be inserted"
+    );
 
     for (what, src) in [
         ("bare `let`", named.clone()),
@@ -46713,7 +48047,7 @@ transactor Consumer
     when active
         req : in event<uint<8>>
         on req(n)
-            seen = seen + n
+            seen = (seen + n).resize<32>()
         end on
     end when
 end transactor Consumer
@@ -46784,7 +48118,7 @@ transactor Consumer
     seen : uint<32> default 0
 
     on req(n)
-        seen = seen + n
+        seen = (seen + n).resize<32>()
     end on
 end transactor Consumer
 
@@ -46867,11 +48201,11 @@ end testbench SpTb
 
 impl SpTest for SpTb
     clock clk = SysDomain
-    let per = 2
+    let per : uint<64> = 2
 
     run
         on {on} cycles
-            n = n + 1
+            n = (n + 1).resize<32>()
         end on
         wait 8 cycles
         assert n > 0 else fail("n=${{n}}")
@@ -47042,11 +48376,8 @@ end impl SpTest"#
     );
 
     let zero_composite = composite.replace("wait 1 cycle", "wait 0 cycles");
-    let msg = assert_unsupported(
-        &lower_src(&zero_composite)
-            .expect_err("a zero-wait composite still needs an unavailable CFG step"),
-    );
-    assert!(msg.contains("statement-level step"), "{msg}");
+    let zero_prog = lower_src(&zero_composite).expect("a zero-wait composite period lowers");
+    verify::verify_program(&zero_prog).expect("zero-wait composite period verifies");
 
     // A non-positive literal remains rejected. v1 emits
     // the handler and its own `period > 0` guard never lets it fire —
@@ -47164,11 +48495,11 @@ end domain SysDomain
 agent Calc
     acc : uint<32> default 0
     hookable add(v: uint<8>) -> uint<32>
-        acc = acc + v
+        acc = (acc + v).resize<32>()
         return acc
     end add
     hookable noret(v: uint<8>)
-        acc = acc + v
+        acc = (acc + v).resize<32>()
     end noret
 end agent Calc
 
@@ -47256,8 +48587,8 @@ end agent Model
 scoreboard Obs
     seen : uint<32> default 0
     function observe(a: uint<8>, m: Model)
-        seen = seen + a
-    end observe
+        seen = (seen + a).resize<32>()
+    end function observe
 end scoreboard Obs
 
 test PTest
@@ -47269,8 +48600,8 @@ test PTest
     end run
 end test PTest"#;
     let param = param.replacen(
-        "        seen = seen + a",
-        "        let r : uint<32> = m.nosuch(a)\n        seen = seen + r",
+        "        seen = (seen + a).resize<32>()",
+        "        let r : uint<32> = m.nosuch(a)\n        seen = (seen + r).resize<32>()",
         1,
     );
     let msg = assert_invalid(&lower_src(&param).unwrap_err());
@@ -47477,7 +48808,7 @@ impl SubTest for SubTb
 
     run
         on {on}(v)
-            seen = seen + v
+            seen = (seen + v).resize<32>()
         end on
         emit ch(3)
         wait 1 cycle
@@ -47529,7 +48860,11 @@ end impl SubTest"#
 
     // A local that is not an event falls to the `Invalid` just below
     // the arm under test, not into it.
-    let not_event = src("ch").replacen("    let ch : event<uint<8>>", "    let ch = 5", 1);
+    let not_event = src("ch").replacen(
+        "    let ch : event<uint<8>>",
+        "    let ch : uint<64> = 5",
+        1,
+    );
     let msg = assert_invalid(&lower_src(&not_event).unwrap_err());
     assert!(msg.contains("is not an event channel"), "{msg}");
 
@@ -48242,23 +49577,17 @@ end impl TbQTest"#
 /// | `@(drv.step post)` | the PARSER: "must be a method call before `pre` or `post`" |
 /// | `@(drv.step(n + 1) post)` | the PARSER: "arguments must be identifiers" |
 ///
-/// Both reachable arms are `Unsupported`, and the first version of
-/// this test said `Invalid` because it measured only the INSTANTIATED
-/// position. v1's matching refusal comes from
+/// Both reachable arms are rejected only for an instantiated schema.
+/// v1's matching refusal comes from
 /// `emit_covergroup_hook_sample_registration`, which runs per `cov :
 /// StepCov` field — a covergroup declared and never instantiated never
-/// reaches it, and v1 emits the whole testbench. TB-IR refuses at
-/// DECLARATION, so the two disagree exactly there:
+/// reaches it, and v1 emits the whole testbench. TB-IR now makes that
+/// same declaration/instantiation distinction:
 ///
 /// | | `cov : StepCov` present | covergroup uninstantiated |
 /// |---|---|---|
 /// | v1 | refuses: "must resolve to a `hookable`…" | emits, and g++ compiles it |
-/// | TB-IR | refuses | refuses |
-///
-/// "No backend runs it in ANY configuration" is what `Invalid` claims,
-/// and an uninstantiated covergroup is a configuration. Third time
-/// this rule has been broken on this branch, after `connect` and the
-/// built-in predicates.
+/// | TB-IR | refuses | omits the inert schema and builds |
 ///
 /// The four parser-guarded arms stay `Invalid` as invariant guards —
 /// they cannot emit a false `--codegen v1` suggestion from a position
@@ -48291,7 +49620,10 @@ fn a_covergroup_hook_trigger_has_two_reachable_shape_arms() {
         ("(drv.x + 1).step(n)", "hook trigger receiver"),
     ] {
         let src = with(trigger);
-        let msg = assert_unsupported(&lower_src(&src).unwrap_err());
+        let msg = assert_not_implemented(
+            &lower_src(&src).unwrap_err(),
+            lower::V1Status::Rejects,
+        );
         assert!(msg.contains(want), "{trigger}: {msg}");
 
         // Instantiated, v1 refuses it too — which is what the first
@@ -48320,8 +49652,102 @@ fn a_covergroup_hook_trigger_has_two_reachable_shape_arms() {
             out.contains("int main("),
             "{trigger}: v1 emits a whole testbench, not a stub"
         );
-        // TB-IR still refuses it, which is the gap this records.
-        assert_unsupported(&lower_src(&uninst).unwrap_err());
+        // TB-IR omits an inert declaration too: no instance means no
+        // counters, registration, report, or observable schema identity.
+        let prog = lower_src(&uninst)
+            .unwrap_or_else(|e| panic!("{trigger}: TB-IR lowers the uninstantiated form: {e}"));
+        assert!(prog.covgroups.is_empty(), "{trigger}: unused schema is omitted");
+        verify::verify_program(&prog).expect("unused malformed schema cannot poison verification");
+
+        let local_instance = uninst.replacen(
+            "    run\n",
+            "    run\n        let local_cov : StepCov\n",
+            1,
+        );
+        let msg = assert_not_implemented(
+            &lower_src(&local_instance)
+                .expect_err("a statement-local instance makes the malformed schema live"),
+            lower::V1Status::Rejects,
+        );
+        assert!(msg.contains(want), "{trigger}: {msg}");
+
+        let lifecycle_instance = uninst.replacen(
+            "    drv : StepXactor active\nend testbench CovHookTriggerTb",
+            "    drv : StepXactor active\n\
+             \n\
+             setup\n\
+                 let local_cov : StepCov\n\
+             end setup\n\
+             end testbench CovHookTriggerTb",
+            1,
+        );
+        assert_ne!(lifecycle_instance, uninst, "testbench fixture shape changed");
+        let msg = assert_not_implemented(
+            &lower_src(&lifecycle_instance)
+                .expect_err("a lifecycle-local instance makes the malformed schema live"),
+            lower::V1Status::Rejects,
+        );
+        assert!(msg.contains(want), "{trigger}: {msg}");
+
+        let helper_instance = uninst
+            .replacen(
+                "testbench CovHookTriggerTb",
+                "function sample_locally(dut: Top)\n\
+                     let local_cov : StepCov\n\
+                 end function sample_locally\n\
+                 \n\
+                 testbench CovHookTriggerTb",
+                1,
+            )
+            .replacen(
+                "    run\n",
+                "    run\n        sample_locally(dut)\n",
+                1,
+            );
+        let msg = assert_not_implemented(
+            &lower_src(&helper_instance)
+                .expect_err("a called helper-local instance makes the malformed schema live"),
+            lower::V1Status::Rejects,
+        );
+        assert!(msg.contains(want), "{trigger}: {msg}");
+
+        let initializer_instance = uninst
+            .replacen(
+                "testbench CovHookTriggerTb",
+                "function sample_locally(dut: Top) -> uint<8>\n\
+                     let local_cov : StepCov\n\
+                     return 1\n\
+                 end function sample_locally\n\
+                 \n\
+                 testbench CovHookTriggerTb",
+                1,
+            )
+            .replacen(
+                "    run\n",
+                "    let helper_value : uint<8> = sample_locally(dut)\n\
+                 \n\
+                     run\n",
+                1,
+            );
+        let msg = assert_not_implemented(
+            &lower_src(&initializer_instance)
+                .expect_err("a structural-let helper call makes its local schema live"),
+            lower::V1Status::Rejects,
+        );
+        assert!(msg.contains(want), "{trigger}: {msg}");
+
+        // A typed field inside a component declaration is still inert when
+        // no test instantiates that owner component.
+        let dormant_owner = uninst.replacen(
+            "testbench CovHookTriggerTb",
+            "env DormantCoverOwner\n    cov : StepCov\nend env DormantCoverOwner\n\ntestbench CovHookTriggerTb",
+            1,
+        );
+        let msg = assert_invalid(
+            &lower_src(&dormant_owner)
+                .expect_err("a component field cannot name an omitted malformed schema"),
+        );
+        assert!(msg.contains("DormantCoverOwner") && msg.contains("`cov`"), "{trigger}: {msg}");
     }
 
     // The four the PARSER claims first, so lowering never sees them.
@@ -48335,6 +49761,136 @@ fn a_covergroup_hook_trigger_has_two_reachable_shape_arms() {
         let msg = format!("{err:?}");
         assert!(msg.contains(want), "{trigger}: {msg}");
     }
+}
+
+/// An unused covergroup is a declaration, not a sampler. In particular, an
+/// impure helper hidden in an inert point or bin must not prevent an unrelated
+/// test from using TB-IR. Once instantiated, v1 compiles these schemas but the
+/// first sample enters a coroutine as an ordinary value call and crashes; the
+/// diagnostic must not advertise v1 as an escape hatch.
+#[test]
+fn unused_impure_covergroup_expressions_do_not_block_tbir() {
+    let src = r#"
+function sample_value() -> uint<8>
+    wait 1 cycle
+    return 1
+end function sample_value
+
+function read_value(dut: Top) -> uint<8>
+    return dut.count_out
+end function read_value
+
+covergroup PointCov @(posedge dut.clk)
+    cp : cover sample_value()
+        bins
+            one = {1}
+        end bins
+end covergroup PointCov
+
+covergroup BinCov @(posedge dut.clk)
+    cp : cover dut.out
+        bins
+            one = {sample_value()}
+        end bins
+end covergroup BinCov
+
+covergroup V1Cov @(posedge dut.clk)
+    cp : cover read_value(dut)
+        bins
+            zero = {0}
+        end bins
+end covergroup V1Cov
+
+test T
+    let dut : Top
+    run
+        wait 1 cycle
+    end run
+end test T
+"#;
+    let prog = lower_src(src).expect("unused suspending covergroups are inert");
+    assert_eq!(
+        prog.covgroups.iter().map(|group| group.name.as_str()).collect::<Vec<_>>(),
+        vec!["V1Cov"],
+        "the now-supported value helper schema lowers; unusable inert schemas stay omitted"
+    );
+    verify::verify_program(&prog).expect("program without sampler schemas verifies");
+
+    let dormant_owner = src.replacen(
+        "test T",
+        "env DormantCoverOwner\n    point_cov : PointCov\nend env DormantCoverOwner\n\ntest T",
+        1,
+    );
+    let msg = assert_invalid(
+        &lower_src(&dormant_owner)
+            .expect_err("a component field cannot name an omitted suspending schema"),
+    );
+    assert!(msg.contains("DormantCoverOwner") && msg.contains("`point_cov`"), "{msg}");
+
+    for group in ["PointCov", "BinCov"] {
+        let instantiated = src.replacen(
+            "    run\n",
+            &format!("    let cov : {group}\n    run\n"),
+            1,
+        );
+        let err = lower_src(&instantiated)
+            .expect_err("an instantiated impure covergroup must be rejected");
+        let msg = assert_not_implemented(&err, lower::V1Status::SilentlyMisLowers);
+        let helper = "sample_value";
+        assert!(msg.contains(&format!("impure helper call `{helper}`")), "{group}: {msg}");
+
+        let local_instance = src.replacen(
+            "    run\n",
+            &format!("    run\n        let local_cov : {group}\n"),
+            1,
+        );
+        let msg = assert_not_implemented(
+            &lower_src(&local_instance)
+                .expect_err("a statement-local instance makes the impure schema live"),
+            lower::V1Status::SilentlyMisLowers,
+        );
+        assert!(msg.contains(&format!("impure helper call `{helper}`")), "{group}: {msg}");
+    }
+
+    // A non-suspending helper that reads through a DUT parameter is sampled
+    // by substituting its arguments into the returned expression. The port
+    // read remains live on every sample rather than being cached at setup.
+    let v1_src = src.replacen("    run\n", "    let cov : V1Cov\n    run\n", 1);
+    let prog = lower_src(&v1_src).expect("DUT-reading value helper lowers in a coverpoint");
+    verify::verify_program(&prog).expect("DUT-reading coverpoint helper verifies");
+    let cpp = tbir::emit(&prog, &merged_src(&v1_src), &cpp_tb::EmitOpts::default())
+        .expect("DUT-reading coverpoint helper emits");
+    assert_cpp_typechecks("nonsuspending_impure_cover_helper_tbir", &cpp);
+    let v1_cpp = cpp_tb::emit(&merged_src(&v1_src)).expect("v1 emits the DUT-reading sampler");
+    assert_cpp_typechecks("nonsuspending_impure_cover_helper", &v1_cpp);
+
+    let after_src = r#"
+function after_value() -> uint<8>
+    after 1 cycles
+    end after
+    return 1
+end function after_value
+
+covergroup AfterCov @(posedge dut.clk)
+    cp : cover after_value()
+        bins
+            one = {1}
+        end bins
+end covergroup AfterCov
+
+test T
+    let dut : Top
+    let cov : AfterCov
+    run
+        wait 1 cycle
+    end run
+end test T
+"#;
+    let msg = assert_not_implemented(
+        &lower_src(after_src).expect_err("an `after` helper is a suspending sampler"),
+        lower::V1Status::EmitsUncompilable,
+    );
+    assert!(msg.contains("impure helper call `after_value`"), "{msg}");
 }
 
 /// A transactor `function` is callable but is not a hook target.
@@ -48468,7 +50024,7 @@ transactor Tap
     observed : out event<uint<8>>
     hookable ping()
         emit observed(3)
-    end hookable
+    end ping
 end transactor Tap
 
 env Holder
@@ -49016,7 +50572,7 @@ end impl UnknownField
 fn persistent_nested_fixed_vector_lengths_fold_constants() {
     let src = r#"
 const INNER : uint<8> = 1 + 1
-const OUTER : uint<8> = INNER + 1
+const OUTER : uint<8> = (INNER as uint<8>) +% 1
 
 transactor NestedState
     dut : Top
@@ -49147,7 +50703,7 @@ end test BadNestedTseq
     }
     for source in sources("18446744073709551616") {
         let overflow = lower_src(&source).unwrap_err();
-        let message = assert_unsupported(&overflow);
+        let message = assert_not_implemented(&overflow, lower::V1Status::EmitsUncompilable);
         assert!(message.contains("64-bit constant-evaluation domain"), "{message}");
     }
 }
@@ -49420,13 +50976,13 @@ fn side_table_local_reads_obey_registration_point_dominance() {
     let src = r#"test T
     let dut : Top
     run
-        let x = 3
+        let x : uint<64> = 3
         assert past(x) == 3 else fail("x=${x}")
         cover x == 3
         on x == 3
             log(info, "x")
         end on
-        let y = 4
+        let y : uint<64> = 4
         wait 1 cycle
     end run
 end test T"#;
@@ -49606,7 +51162,7 @@ fn a_wide_scalar_field_keeps_its_width_at_every_field_emitter() {
         // 3. The component struct (an unbound transactor as a member).
         let comp = format!(
             "transactor Src\n    w : uint<{width}> default 1\n\
-             \n    hookable bump(v: uint<8>)\n        w = w + 1\n    end bump\nend transactor Src\n\
+             \n    hookable bump(v: uint<8>)\n        w = (w + 1).resize<{width}>()\n    end bump\nend transactor Src\n\
              \ntestbench Tb\n    dut : Top\n    src : Src passive\nend testbench Tb\n\
              \nimpl T for Tb\n    run\n        src.bump(1)\n    end run\nend impl T\n"
         );
@@ -49620,7 +51176,7 @@ fn a_wide_scalar_field_keeps_its_width_at_every_field_emitter() {
             "bus TlmMemBus\n    tlm_method read(addr: uint<8>) -> uint<32>: blocking;\n\
              end bus TlmMemBus\n\
              \ntransactor TlmMemTarget bound to TlmMemBus\n    w : uint<{width}> default 1\n\
-             \n    thread bus.read(addr: uint<8>)\n        w = w + 1\n        return 1\n\
+             \n    thread bus.read(addr: uint<8>)\n        w = (w + 1).resize<{width}>()\n        return 1\n\
              \n    end thread\nend transactor TlmMemTarget\n\
              \ntestbench Tb\n    dut : TlmReadInitiator\nend testbench Tb\n\
              \nimpl T for Tb\n    let mem : TlmMemBus = bind dut\n\
@@ -49867,13 +51423,14 @@ fn a_wide_component_field_write_is_checked_for_width_and_signedness() {
          agent Tagger\n    \
              in_ev : event<uint<8>>\n    \
              seen  : uint<32> default 0\n\n    \
-             on in_ev(t)\n        seen = seen + t\n    end on\n\
+             on in_ev(t)\n        seen = (seen + t).resize<32>()\n    end on\n\
          end agent Tagger\n\n\
          test T\n    let dut : Top\n    let tagger : Tagger\n    clock clk = SysDomain\n    \
              run\n        wait 2 cycles\n        emit tagger.in_ev(1)\n        \
                  wait 2 cycles\n    end run\n\
          end test T\n";
-    lower_src(counter).expect("`seen = seen + t` on an event payload param stays legal");
+    lower_src(counter)
+        .expect("`seen = (seen + t` on an event payload param stays legal).resize<32>()");
 }
 
 /// A fixed-vector ELEMENT wider than 64 bits keeps its width in the
@@ -49894,7 +51451,7 @@ fn a_wide_fixed_vector_element_keeps_its_width() {
 
     hookable bump(x: uint<8>)
         v[0] = 1
-        n = n + 1
+        n = (n + 1).resize<32>()
     end bump
 end transactor SrcV
 
@@ -49954,7 +51511,7 @@ fn a_wide_event_payload_keeps_its_width() {
     n  : uint<32> default 0
 
     hookable bump(v: uint<8>)
-        n = n + 1
+        n = (n + 1).resize<32>()
     end bump
 end transactor SrcE
 
@@ -50153,7 +51710,7 @@ fn a_connect_between_two_scalar_event_widths_still_lowers() {
     observed : out event<{src}>
     n : uint<32> default 0
     hookable publish(v: uint<8>)
-        n = n + 1
+        n = (n + 1).resize<32>()
     end publish
 end transactor SrcT
 
@@ -50161,7 +51718,7 @@ transactor RelayT
     inev : event<{sink}>
     m : uint<32> default 0
     hookable poke(v: uint<8>)
-        m = m + 1
+        m = (m + 1).resize<32>()
     end poke
 end transactor RelayT
 
@@ -50190,7 +51747,7 @@ end test ConnTest
     observed : out event<{src}>
     n : uint<32> default 0
     hookable publish(v: uint<8>)
-        n = n + 1
+        n = (n + 1).resize<32>()
     end publish
 end transactor SrcTb
 
@@ -50198,7 +51755,7 @@ transactor RelayTb
     inev : event<{sink}>
     m : uint<32> default 0
     hookable poke(v: uint<8>)
-        m = m + 1
+        m = (m + 1).resize<32>()
     end poke
 end transactor RelayTb
 
@@ -50281,7 +51838,7 @@ fn a_connect_that_narrows_its_payload_is_refused() {
     observed : out event<{src}>
     n : uint<32> default 0
     hookable publish(v: uint<8>)
-        n = n + 1
+        n = (n + 1).resize<32>()
     end publish
 end transactor SrcW
 
@@ -50289,7 +51846,7 @@ transactor RelayW
     inev : event<{sink}>
     m : uint<32> default 0
     hookable poke(v: uint<8>)
-        m = m + 1
+        m = (m + 1).resize<32>()
     end poke
 end transactor RelayW
 
@@ -50322,7 +51879,7 @@ end test NarrowTest
     observed : out event<{src}>
     n : uint<32> default 0
     hookable publish(v: uint<8>)
-        n = n + 1
+        n = (n + 1).resize<32>()
     end publish
 end transactor SrcWTb
 
@@ -50330,7 +51887,7 @@ transactor RelayWTb
     inev : event<{sink}>
     m : uint<32> default 0
     hookable poke(v: uint<8>)
-        m = m + 1
+        m = (m + 1).resize<32>()
     end poke
 end transactor RelayWTb
 
@@ -50422,7 +51979,7 @@ fn the_ir_dump_names_an_event_payloads_exact_type() {
     n : uint<32> default 0
 
     hookable publish(v: uint<8>)
-        n = n + 1
+        n = (n + 1).resize<32>()
     end publish
 end transactor DumpSrc
 
@@ -50519,14 +52076,14 @@ fn the_verifier_backstops_the_connect_payload_width_rule() {
     observed : out event<uint<8>>
     n : uint<32> default 0
     hookable publish(v: uint<8>)
-        n = n + 1
+        n = (n + 1).resize<32>()
     end publish
 end transactor BackstopSrc
 
 scoreboard BackstopSb
     seen : uint<32> default 0
     hookable observe(v: uint<8>)
-        seen = seen + 1
+        seen = (seen + 1).resize<32>()
     end observe
 end scoreboard BackstopSb
 
@@ -50552,7 +52109,7 @@ end impl BackstopTest
     observed : out event<uint<8>>
     n : uint<32> default 0
     hookable publish(v: uint<8>)
-        n = n + 1
+        n = (n + 1).resize<32>()
     end publish
 end transactor BackstopSrc2
 
@@ -50560,7 +52117,7 @@ transactor BackstopRelay
     inev : event<uint<8>>
     m : uint<32> default 0
     hookable poke(v: uint<8>)
-        m = m + 1
+        m = (m + 1).resize<32>()
     end poke
 end transactor BackstopRelay
 
@@ -50593,7 +52150,7 @@ end transactor BackstopEnvSrc
 scoreboard BackstopEnvSb
     seen : uint<32> default 0
     hookable observe(v: uint<8>)
-        seen = seen + v
+        seen = (seen + v).resize<32>()
     end observe
 end scoreboard BackstopEnvSb
 
@@ -50746,7 +52303,7 @@ fn a_nested_fixed_vector_component_field_matches_v1() {
             r#"scoreboard Sb
     v : Vec<Vec<{elem}, 2>, 2>
     n : uint<1024> default 0
-    hookable put(x: uint<8>)
+    hookable put(x: {elem})
         {body}
     end put
 end scoreboard Sb
@@ -50772,7 +52329,13 @@ end impl T"#
             "std::array<std::array<harc_rt::HarcWide<32>, 2>, 2> v{};",
         ),
     ] {
-        let src = prog(elem, "v[0][1] = x\n        n = n + v[0][1]");
+        // The hook parameter has the leaf's own type and the leaf is read
+        // in a comparison with it, so every leaf class (`sint<8>`
+        // included) stays a legal program under the mixed-signedness rule.
+        let src = prog(
+            elem,
+            "v[0][1] = x\n        if v[0][1] == x\n            n = (n + 1).resize<1024>()\n        end if",
+        );
         let cpp = emit_cpp_src(&src);
         assert!(
             cpp.contains(member),
@@ -50804,8 +52367,11 @@ end impl T"#
     // the element-type resolvers descending on `inner_index`.)
     let dump = format!(
         "{}",
-        lower_src(&prog("uint<8>", "v[0][1] = x\n        n = n + v[0][1]"))
-            .expect("nested read/write lowers")
+        lower_src(&prog(
+            "uint<8>",
+            "v[0][1] = x\n        n = (n + v[0][1]).resize<1024>()"
+        ))
+        .expect("nested read/write lowers")
     );
     assert!(
         dump.contains("self.v[0][1]"),
@@ -50885,7 +52451,7 @@ fn a_dut_port_in_a_nested_vector_inner_index_lowers_and_emits() {
     v : Vec<Vec<uint<8>, 2>, 2>
     n : uint<32> default 0
     hookable put(x: uint<8>)
-        n = n + 1
+        n = (n + 1).resize<32>()
     end put
 end scoreboard Sb
 testbench Tb
@@ -51471,9 +53037,9 @@ end impl T"#
 
     let cpp = emit_cpp_src(&fixture("transactor_wait_bound_predicate_test.harc"));
     assert!(
-        cpp.contains("CounterPredicate_reached(pred, harc_rt::harc_read(dut->count_out))"),
-        "the direct bound predicate must forward instance state and re-read its DUT argument: \
-         {cpp}"
+        cpp.contains("= harc_rt::harc_read(dut->count_out);")
+            && cpp.contains("CounterPredicate_reached(pred, __t"),
+        "the direct bound predicate must forward instance state and re-read its DUT argument on every polling pass: {cpp}"
     );
 }
 
@@ -51488,11 +53054,12 @@ fn bound_transactor_wait_predicate_verifier_and_bus_boundary() {
         prog.functions[fid.index()]
             .blocks
             .iter_mut()
-            .find_map(|block| match &mut block.terminator {
-                ir::Terminator::WaitUntil { preds, .. } => Some(&mut preds[0].expr),
+            .flat_map(|block| &mut block.stmts)
+            .find_map(|stmt| match stmt {
+                ir::Stmt::TransactorCall { call, .. } => Some(call),
                 _ => None,
             })
-            .expect("wait predicate")
+            .expect("re-evaluated bound-call predicate")
     }
 
     let mut broken = prog.clone();
@@ -51563,7 +53130,7 @@ end impl T
 "#;
     let err = lower_src(aggregate_src)
         .expect_err("an aggregate-returning bound predicate must be rejected before emission");
-    assert_not_implemented(&err, lower::V1Status::EmitsUncompilable);
+    assert_invalid(&err);
 
     let bus_src = r#"
 bus MemBus
@@ -51644,8 +53211,8 @@ end impl CTest
             .unwrap_or_else(|e| panic!("{owner}: a signed wide field must verify: {e:?}"));
     }
 
-    // Width boundaries still hold: `sint` past the 1024-bit ceiling is
-    // still refused, same as unsigned.
+    // Persistent scoreboard storage is not an expression method: its
+    // `HarcWide<N>` carrier preserves widths beyond the method ceiling.
     let too_wide = "scoreboard Ov
     v : sint<1025> default 0
 end scoreboard Ov
@@ -51661,10 +53228,11 @@ end testbench T
     end run
 end impl I
 ";
-    assert!(
-        lower_src(too_wide).is_err(),
-        "a signed field past the 1024-bit ceiling must still be refused"
-    );
+    let wide = lower_src(too_wide).expect("a modeled persistent wide field lowers");
+    verify::verify_program(&wide).expect("a modeled persistent wide field verifies");
+    let cpp = tbir::emit(&wide, &merged_src(too_wide), &cpp_tb::EmitOpts::default())
+        .expect("a modeled persistent wide field emits");
+    assert!(cpp.contains("harc_rt::HarcWide<33> v"), "{cpp}");
 }
 
 /// A no-payload `on <event>()` handler lowers exactly as the one-argument
@@ -51681,7 +53249,7 @@ fn a_no_arg_event_handler_lowers_like_the_one_arg_form() {
     in_ev : event<uint<8>>
     seen  : uint<32> default 0
     on in_ev({arg})
-        seen = seen + 1
+        seen = (seen + 1).resize<32>()
     end on
 end {kind} Tagger
 testbench Tb
@@ -51779,7 +53347,7 @@ fn the_no_arg_handler_payload_never_shadows_a_field() {
     _v : uint<8> default 7
     seen : uint<32> default 0
     on ev()
-        seen = seen + _v
+        seen = (seen + _v).resize<32>()
     end on
 end agent Ag
 testbench Tb
@@ -51843,6 +53411,301 @@ end impl T"#;
     let prog = lower_src(src).expect("test-scope no-arg subscription lowers");
     verify::verify_program(&prog).expect("verifies");
     tbir::emit(&prog, &merged_src(src), &cpp_tb::EmitOpts::default()).expect("emits");
+}
+
+#[test]
+fn testbench_declaration_event_subscription_registers_in_run_flow() {
+    let src = r#"transactor Source
+    observed : out event<uint<8>>
+    hookable publish(v: uint<8>)
+        emit observed(v)
+    end publish
+end transactor Source
+
+testbench Tb
+    dut : Top
+    src : Source passive
+    seen : uint<32> default 0
+    v : uint<8> default 99
+    on src.observed(v)
+        seen = (seen + v).resize<32>()
+    end on
+end testbench Tb
+
+impl T for Tb
+    run
+        src.publish(3)
+        assert seen == 3 else fail("testbench handler did not fire")
+    end run
+end impl T"#;
+    let program = lower_src(src).expect("testbench event subscription lowers");
+    verify::verify_program(&program).expect("testbench event subscription verifies");
+    let handler = program
+        .functions
+        .iter()
+        .find(|function| matches!(function.kind, ir::FunctionKind::TestHook { .. }))
+        .expect("event subscriber body");
+    assert!(
+        handler.blocks.iter().any(|block| {
+            block.stmts.iter().any(|stmt| {
+                matches!(
+                    stmt,
+                    ir::Stmt::TbFieldWrite {
+                        field,
+                        value: ir::Expr::WidthCast { inner, .. },
+                    } if field == "seen" && matches!(
+                        &**inner,
+                        ir::Expr::Binary(_, _, rhs)
+                            if matches!(&**rhs, ir::Expr::Local(local) if local.0 == 0)
+                    )
+                )
+            })
+        }),
+        "event payload must shadow the same-named testbench field: {handler:#?}"
+    );
+    let cpp = emit_cpp_src(src);
+    assert!(cpp.contains("observed.push_back"), "{cpp}");
+    assert!(cpp.contains("seen ="), "{cpp}");
+}
+
+#[test]
+fn const_ternary_folds_only_the_selected_arm() {
+    let src = r#"const Lazy : uint<8> = true ? 7 : (1 / 0)
+const Selected : uint<8> = true ? (7 as uint<8>) : (1 as uint<8>)
+
+test T
+    let dut : Top
+    run
+        assert Lazy == 7 else fail("lazy ternary const")
+        assert Selected == 7 else fail("mixed-signedness ternary const")
+        wait 1 cycle
+    end run
+end test T"#;
+    let program = lower_src(src).expect("constant ternary lowers");
+    verify::verify_program(&program).expect("constant ternary verifies");
+    tbir::emit(&program, &merged_src(src), &cpp_tb::EmitOpts::default())
+        .expect("constant ternary emits");
+
+    // Arms of different declared signedness are a compile-time error in
+    // a constant too (owner decision, R16 review), even when one arm is
+    // never selected.
+    let mixed = src.replace("(7 as uint<8>)", "(7 as sint<8>)");
+    let err = lower_src(&mixed).expect_err("mixed-signedness ternary arms are rejected");
+    assert!(
+        matches!(err, lower::LowerError::Invalid(_))
+            && err.to_string().contains("arms of a conditional"),
+        "{err}"
+    );
+
+    let unresolved = src.replace("(1 as uint<8>)", "(MISSING as uint<8>)");
+    let err = lower_src(&unresolved).expect_err("unselected casts are still type-checked");
+    assert!(
+        matches!(err, lower::LowerError::Invalid(_)) && err.to_string().contains("MISSING"),
+        "{err}"
+    );
+
+    let helper_prefix = r#"function Pick(first: uint<8>, second: uint<8>) -> uint<8>
+    return first
+end function Pick
+
+"#;
+    for (bad_call, expected) in [
+        ("Pick()", "takes 2 argument"),
+        ("Pick(no_such = 1, second = 2)", "no parameter"),
+        ("Pick(second = 1, first = 2)", "written in position"),
+    ] {
+        let bad = format!(
+            "{helper_prefix}const Bad : uint<8> = true ? 7 : {bad_call}\ntest T{}",
+            src.split_once("test T").expect("test suffix").1
+        );
+        let err = lower_src(&bad).expect_err("unselected helper calls are contract-checked");
+        assert!(err.to_string().contains(expected), "{bad_call}: {err}");
+    }
+}
+
+/// Wrapping arithmetic has an unsigned result even when its operands are
+/// signed literals. A ternary pairing it with a negative literal arm is a
+/// mixed-signedness conditional (owner decision, R16 review) in either arm
+/// order, selected or not; the ordinary signed control still folds.
+#[test]
+fn const_ternary_inline_wraps_are_unsigned_in_both_arm_orders() {
+    let src = r#"
+const AddThen : bool = (false ? (7 +% 1) : -1) < 0
+const AddElse : bool = (false ? -1 : (7 +% 1)) < 0
+const SubThen : bool = (false ? (7 -% 1) : -1) < 0
+const SubElse : bool = (false ? -1 : (7 -% 1)) < 0
+const MulThen : bool = (false ? (7 *% 1) : -1) < 0
+const MulElse : bool = (false ? -1 : (7 *% 1)) < 0
+const Nested : bool = (false ? ((7 +% (1 + 0))) : -1) < 0
+const Ordinary : bool = (false ? (7 + 1) : -1) < 0
+
+test T
+    let dut : Top
+    run
+        assert AddThen == false else fail("add then")
+        assert AddElse == false else fail("add else")
+        assert SubThen == false else fail("sub then")
+        assert SubElse == false else fail("sub else")
+        assert MulThen == false else fail("mul then")
+        assert MulElse == false else fail("mul else")
+        assert Nested == false else fail("nested")
+        assert Ordinary == true else fail("ordinary control")
+    end run
+end test T
+"#;
+    for name in [
+        "AddThen", "AddElse", "SubThen", "SubElse", "MulThen", "MulElse", "Nested",
+    ] {
+        let line = src
+            .lines()
+            .find(|l| l.starts_with(&format!("const {name} ")))
+            .expect("const line");
+        let one = format!(
+            "{line}\n\ntest T\n    let dut : Top\n    run\n        assert {name} == false else fail(\"x\")\n    end run\nend test T\n"
+        );
+        let err = lower_src(&one).expect_err("a wrap arm against a negative literal arm is a mix");
+        assert!(
+            err.to_string().contains("arms of a conditional"),
+            "{name}: {err}"
+        );
+    }
+    let control = "const Ordinary : bool = (false ? (7 + 1) : -1) < 0\n\ntest T\n    let dut : Top\n    run\n        assert Ordinary == true else fail(\"ordinary control\")\n    end run\nend test T\n";
+    let program = lower_src(control).expect("ordinary signed ternary lowers");
+    verify::verify_program(&program).expect("ordinary signed ternary verifies");
+    assert_eq!(
+        format!("{program}").matches("(1 == 1)").count(),
+        1,
+        "ordinary signed control must stay true"
+    );
+    tbir::emit(&program, &merged_src(control), &cpp_tb::EmitOpts::default())
+        .expect("ordinary signed ternary emits");
+
+    let lazy = r#"const LazyWrap : bool = (false ? (1 / 0) : -1) < 0
+
+test T
+    let dut : Top
+    run
+        assert LazyWrap == true else fail("lazy wrap")
+    end run
+end test T"#;
+    lower_src(lazy).expect("unselected invalid arm remains lazy");
+
+    let selected = lazy.replace("false ?", "true ?");
+    let err = lower_src(&selected).expect_err("selected invalid arm must still fail");
+    assert!(assert_invalid(&err).contains("division by zero"));
+}
+
+#[test]
+fn const_logical_folds_only_the_reachable_rhs() {
+    let src = r#"const A : bool = false && (1 / 0 == 1)
+const B : bool = true || (1 % 0 == 1)
+const C : bool = false and (1 << 64 == 1)
+const D : bool = true or (1 / 0 == 1)
+
+test T
+    let dut : Top
+    run
+        assert A == false else fail("false &&")
+        assert B == true else fail("true ||")
+        assert C == false else fail("false and")
+        assert D == true else fail("true or")
+    end run
+end test T"#;
+    let program = lower_src(src).expect("unreachable logical RHS lowers");
+    verify::verify_program(&program).expect("unreachable logical RHS verifies");
+
+    for (bad, expected) in [
+        ("true && (1 / 0 == 1)", "division by zero"),
+        ("false || (1 % 0 == 1)", "modulo by zero"),
+        ("false && MISSING", "MISSING"),
+    ] {
+        let bad_src = format!("const Bad : bool = {bad}\n\ntest T\n    let dut : Top\nend test T");
+        let err = lower_src(&bad_src).expect_err("reachable or invalid logical RHS must fail");
+        assert!(err.to_string().contains(expected), "{bad}: {err}");
+    }
+}
+
+#[test]
+fn target_responder_wall_clock_wait_uses_the_test_scheduler() {
+    let src = fixture("tlm_target_thread_test.harc").replace("wait 1 cycle", "wait 1ns");
+    let program = lower_src(&src).expect("target responder wall-clock wait lowers");
+    verify::verify_program(&program).expect("target responder wall-clock wait verifies");
+    let cpp = tbir::emit(&program, &merged_src(&src), &cpp_tb::EmitOpts::default())
+        .expect("target responder wall-clock wait emits");
+    assert!(cpp.contains("eval_clocks_until(now_ps + 1000);"), "{cpp}");
+}
+
+#[test]
+fn tseq_wall_clock_wait_uses_the_test_scheduler() {
+    let src = r#"tseq Delayed() -> TSeq<uint<8>>
+    wait 1ns
+    yield 7
+end tseq Delayed
+
+test T
+    let dut : Top
+    clock clk = 10ns
+    run
+        let values = Delayed()
+        wait 1 cycle
+    end run
+end test T"#;
+    let program = lower_src(src).expect("tseq wall-clock wait lowers");
+    verify::verify_program(&program).expect("tseq wall-clock wait verifies");
+    let cpp = tbir::emit(&program, &merged_src(src), &cpp_tb::EmitOpts::default())
+        .expect("tseq wall-clock wait emits");
+    assert!(cpp.contains("eval_clocks_until(now_ps + 1000);"), "{cpp}");
+}
+
+#[test]
+fn handleless_state_transactor_uses_component_storage() {
+    let src = r#"transactor HostState
+    count : uint<32> default 1
+end transactor HostState
+
+testbench Tb
+    dut : Top
+    state : HostState passive
+end testbench Tb
+
+impl T for Tb
+    run
+        state.count = (state.count + 1).resize<32>()
+        assert state.count == 2 else fail("state")
+    end run
+end impl T"#;
+    let program = lower_src(src).expect("handle-less state transactor lowers as a component");
+    verify::verify_program(&program).expect("handle-less state transactor verifies");
+    assert!(
+        program.components.iter().any(|component| component.name == "HostState"),
+        "state-only transactor must be represented by component IR"
+    );
+}
+
+#[test]
+fn untyped_promoted_composed_runtime_initializer_uses_host_scalar_storage() {
+    let src = r#"testbench Tb
+    dut : Top
+end testbench Tb
+
+impl T for Tb
+    let shared = dut.value + 1
+    run
+        wait 1 cycle
+    end run
+    check
+        assert shared >= 0 else fail("shared")
+    end check
+end impl T"#;
+    let program = lower_src(src).expect("composed promoted initializer lowers");
+    verify::verify_program(&program).expect("composed promoted initializer verifies");
+    assert!(
+        program.testbenches[0]
+            .state_fields
+            .iter()
+            .any(|field| matches!(field, ir::TbStateFieldSchema::Scalar(field) if field.name == "shared" && field.ty == ir::IrType::UInt(None))),
+        "untyped promoted runtime storage must use the widthless host scalar ABI"
+    );
 }
 
 /// A bare read or write of a `queue` state field in a bound-to target
@@ -51950,7 +53813,7 @@ end struct Beat
         b.p = x
         {body}
         assert got.p == x else fail("record vector read/write failed")
-        n = n + 1
+        n = (n + 1).resize<32>()
     end put
 end {kind} Sb
 testbench Tb
@@ -52028,7 +53891,7 @@ fn fixed_vector_event_payloads_lower_verify_and_emit() {
 
     on incoming(values)
         emit forwarded(values)
-        seen = seen + 1
+        seen = (seen + 1).resize<32>()
     end on
 end agent Sink
 
@@ -52238,6 +54101,78 @@ end impl CT"#;
     verify::verify_program(&nested_connected).expect("nested vector event connect verifies");
 }
 
+/// Record-field vector selectors use two separate IR slots: `mid_indices`
+/// for selections before the leaf and `index` for the leaf selection. A
+/// value-returning transactor call in either slot must cross the same
+/// statement-level call seam as a testbench-field vector selector.
+#[test]
+fn transactor_calls_in_record_field_indices_hoist_in_source_order() {
+    let src = r#"
+struct Bundle
+    data : Vec<uint<8>, 2>
+    matrix : Vec<Vec<uint<8>, 2>, 2>
+end struct Bundle
+
+transactor Xt
+    dut : Top
+    when active
+        hookable first() -> uint<8>
+            return 0
+        end first
+        hookable second() -> uint<8>
+            return 1
+        end second
+    end when
+end transactor Xt
+
+test RecordIndex
+    let dut : Top
+    let xt : Xt active
+    run
+        xt.dut = dut
+        let b : Bundle
+        b.data[0] = 7
+        assert b.data[xt.first()] == 7 else fail("bad leaf")
+        b.matrix[0][1] = 7
+        assert b.matrix[xt.first()][xt.second()] == 7 else fail("bad chain")
+    end run
+end test RecordIndex
+"#;
+    let prog = lower_src(src).expect("record-field selectors lower");
+    verify::verify_program(&prog).expect("record-field selectors verify");
+
+    let run = prog.function(prog.tests[0].run);
+    let calls: Vec<&ir::Stmt> = run
+        .blocks
+        .iter()
+        .flat_map(|block| &block.stmts)
+        .filter(|stmt| matches!(stmt, ir::Stmt::TransactorCall { .. }))
+        .collect();
+    let methods: Vec<&str> = calls
+        .iter()
+        .map(|stmt| match stmt {
+            ir::Stmt::TransactorCall {
+                call: ir::Expr::Call(ir::CallTarget::TransactorMethod { method, .. }, _),
+                ..
+            } => method.as_str(),
+            other => panic!("unexpected transactor call payload: {other:?}"),
+        })
+        .collect();
+    assert_eq!(methods, ["first", "first", "second"]);
+
+    let mut seen_calls = 0;
+    for stmt in run.blocks.iter().flat_map(|block| &block.stmts) {
+        match stmt {
+            ir::Stmt::TransactorCall { .. } => seen_calls += 1,
+            ir::Stmt::AssertCheck { .. } => {
+                assert!(seen_calls > 0, "assertion call must precede its check")
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(seen_calls, 3, "all record-field index calls must be hoisted");
+}
+
 #[test]
 fn record_fixed_vector_event_payloads_lower_verify_and_emit() {
     let src = r#"transaction Beat
@@ -52256,7 +54191,7 @@ agent Sink
 
     on incoming(payload)
         emit forwarded(payload)
-        seen = seen + 1
+        seen = (seen + 1).resize<32>()
     end on
 end agent Sink
 
@@ -52616,13 +54551,19 @@ fn a_le64_component_field_write_is_checked_without_manufactured_widths() {
 
     // Lowers: a payload param carries its declared width, so
     // `seen(uint<32>) + t(uint<8>)` is 32-bit — no narrowing.
-    lower_src(&src("    seen : uint<32> default 0", "seen = seen + t"))
-        .expect("`seen = seen + t` on a payload param must lower");
+    lower_src(&src(
+        "    seen : uint<32> default 0",
+        "seen = (seen + t).resize<32>()",
+    ))
+    .expect("`seen = (seen + t` on a payload param must lower).resize<32>()");
 
     // Lowers: a widthless `const` manufactures a 64-bit width, which the
     // check must NOT treat as a real narrowing.
-    lower_src(&src("    seen : uint<32> default 0", "seen = seen + N"))
-        .expect("`seen = seen + N` for a widthless const must lower");
+    lower_src(&src(
+        "    seen : uint<32> default 0",
+        "seen = (seen + N).resize<32>()",
+    ))
+    .expect("`seen = (seen + N` for a widthless const must lower).resize<32>()");
 
     // Refuses: a DECLARED wider width into a narrower ≤64-bit field is a
     // genuine narrowing. This is the case the >64 bound used to let
@@ -52696,7 +54637,7 @@ end impl T
     // arithmetic shift.
     let v1_cpp = cpp_tb::emit(&merged_src(src)).expect("v1 emits");
     assert!(
-        v1_cpp.contains("(~(harc_rt::harc_read(dut->count_out) & 0x00)) >> 2"),
+        v1_cpp.contains("(~((harc_rt::harc_read(dut->count_out) & 0x00))) >> 2"),
         "v1 renders the same unmasked host bit-not, shifted logically:\n{v1_cpp}"
     );
 }
@@ -52884,7 +54825,7 @@ fn passive_unbound_transactors_keep_state_and_hide_active_only_methods() {
     count : uint<32> default 7
     when active
         hookable poke()
-            count = count + 1
+            count = (count + 1).resize<32>()
         end poke
     end when
 end transactor Poker
@@ -52932,7 +54873,7 @@ end test T"#
     count : uint<32> default 7
     when active
         hookable poke()
-            count = count + 1
+            count = (count + 1).resize<32>()
         end poke
     end when
 end transactor Plain
@@ -53061,7 +55002,7 @@ end testbench Tb
 impl T for Tb
     run
         let r : EmptyRecord
-        let i = 0
+        let i : uint<64> = 0
         let x = r.data[i]
         wait 1 cycle
     end run
@@ -53078,7 +55019,7 @@ end testbench Tb
 impl T for Tb
     run
         empty.dut = dut
-        let i = 0
+        let i : uint<64> = 0
         let x = empty.data[i]
         wait 1 cycle
     end run
@@ -53087,7 +55028,7 @@ end impl T"#;
     let component = r#"scoreboard Empty
     data : Vec<uint<8>, 0>
     hookable put(x: uint<8>)
-        let i = 0
+        let i : uint<64> = 0
         let y = data[i]
     end put
 end scoreboard Empty
@@ -53478,12 +55419,12 @@ fn unsupported_string_operations_and_numeric_contexts_are_rejected() {
         ("let same = s == \"text\"", "binary operator"),
         ("let n = !s", "unary operators"),
         (
-            "if s\n            let n = 1\n        end if",
+            "if s\n            let n : uint<64> = 1\n        end if",
             "numeric or boolean",
         ),
         ("wait s cycles", "wait cycle count"),
         (
-            "repeat s\n            let n = 1\n        end repeat",
+            "repeat s\n            let n : uint<64> = 1\n        end repeat",
             "repeat count",
         ),
         ("let lane = dut.count_out[s]", "DUT lane index"),
@@ -53586,7 +55527,7 @@ end test T"#;
     let string_sequence_param = string_param.replace("value: String", "value: TSeq<String>");
     let err =
         lower_src(&string_sequence_param).expect_err("TSeq<String> parameters must fail closed");
-    let message = assert_unsupported(&err);
+    let message = assert_not_implemented(&err, lower::V1Status::SilentlyMisLowers);
     assert!(message.contains("type contains `String`"), "{message}");
 
     let mut mutated_yield =
@@ -53658,37 +55599,51 @@ test T
     end run
 end test T
 "#;
-    for ty in [
-        "queue<String>",
-        "event<String>",
-        "Vec<String, 2>",
-        "TSeq<String>",
-        "queue<Vec<String, 2>>",
-    ] {
-        let source = format!(
-            "function bad(values: {ty}) -> uint<1>\n    return 1\nend function bad\n{test}"
-        );
-        let err = lower_src(&source).expect_err("a String container parameter must fail closed");
-        let message = assert_unsupported(&err);
-        assert!(
-            message.contains("function `bad` parameter `values`")
-                && message.contains("type contains `String`"),
-            "{ty}: {message}"
-        );
-    }
-
-    let cases = [
+    // Declaration landings that used to return `Unsupported`, promising v1 as
+    // an escape hatch. At each landing v1 has a reachable aggregate spelling
+    // that recursively erases String to `uint64_t`; pin the emitted ABI before
+    // classifying the whole landing by its worst behavior.
+    let erased = [
+        (
+            "helper parameter",
+            format!(
+                "function bad(values: Vec<String, 2>) -> uint<1>\n    return 1\nend function bad\n{test}"
+            ),
+            "std::array<uint64_t, 2> values",
+        ),
         (
             "helper return",
-            format!("function bad() -> TSeq<String>\n    return 0\nend function bad\n{test}"),
+            format!("function bad() -> queue<String>\n    return 0\nend function bad\n{test}"),
+            "HarcQueue<uint64_t>&",
+        ),
+        (
+            "tseq parameter",
+            format!(
+                "tseq Bad(values: queue<String>) -> TSeq<uint<8>>\n    yield 1\nend tseq Bad\n{test}"
+            ),
+            "HarcQueue<uint64_t>& values",
+        ),
+        (
+            "tseq return",
+            format!(
+                "tseq Bad() -> TSeq<Vec<String, 2>>\n    yield 0\nend tseq Bad\n{test}"
+            ),
+            "std::vector<std::array<uint64_t, 2>>",
         ),
         (
             "extern parameter",
             format!("extern function bad(values: queue<String>) -> uint<1>\n{test}"),
+            "HarcQueue<uint64_t>& values",
         ),
         (
             "extern return",
-            format!("extern function bad() -> event<String>\n{test}"),
+            format!("extern function bad() -> queue<String>\n{test}"),
+            "HarcQueue<uint64_t>& bad()",
+        ),
+        (
+            "component field",
+            format!("agent Bad\n    values : Vec<String, 2>\nend agent Bad\n{test}"),
+            "std::array<uint64_t, 2> values",
         ),
         (
             "component method parameter",
@@ -53706,14 +55661,33 @@ test T
 end test T
 "#
             .to_string(),
+            "std::array<uint64_t, 2> values",
         ),
         (
-            "transactor method return",
+            "component method return",
+            r#"agent Bad
+    function f() -> queue<String>
+        return 0
+    end function f
+end agent Bad
+test T
+    let dut : Top
+    let bad : Bad
+    run
+        wait 1 cycle
+    end run
+end test T
+"#
+            .to_string(),
+            "HarcQueue<uint64_t>&",
+        ),
+        (
+            "transactor state field",
             r#"transactor Bad
     dut : Top
+    values : queue<String>
     when active
-        hookable f() -> queue<String>
-            return 0
+        hookable f()
         end f
     end when
 end transactor Bad
@@ -53727,13 +55701,67 @@ test T
 end test T
 "#
             .to_string(),
+            "HarcQueue<uint64_t> values",
         ),
         (
-            "testbench method return",
+            "transactor method parameter",
+            r#"transactor Bad
+    dut : Top
+    hookable f(values: Vec<String, 2>)
+    end f
+end transactor Bad
+test T
+    let dut : Top
+    let bad : Bad passive
+    run
+        bad.dut = dut
+        wait 1 cycle
+    end run
+end test T
+"#
+            .to_string(),
+            "std::array<uint64_t, 2> values",
+        ),
+        (
+            "transactor method return",
+            r#"transactor Bad
+    dut : Top
+    hookable f(values: queue<uint<8>>) -> queue<String>
+        return values
+    end f
+end transactor Bad
+test T
+    let dut : Top
+    let bad : Bad passive
+    run
+        bad.dut = dut
+        wait 1 cycle
+    end run
+end test T
+"#
+            .to_string(),
+            "HarcQueue<uint64_t>&",
+        ),
+        (
+            "testbench field",
             r#"testbench Tb
     dut : Top
-    function f() -> TSeq<String>
-        return 0
+    values : Vec<String, 2>
+end testbench Tb
+impl T for Tb
+    run
+        wait 1 cycle
+    end run
+end impl T
+"#
+            .to_string(),
+            "std::array<uint64_t, 2> values",
+        ),
+        (
+            "testbench method parameter",
+            r#"testbench Tb
+    dut : Top
+    function f(values: Vec<String, 2>)
     end function f
 end testbench Tb
 impl T for Tb
@@ -53743,37 +55771,324 @@ impl T for Tb
 end impl T
 "#
             .to_string(),
+            "std::array<uint64_t, 2> values",
         ),
         (
-            "local",
+            "testbench method return",
+            r#"testbench Tb
+    dut : Top
+    function f(values: queue<uint<8>>) -> queue<String>
+        return values
+    end function f
+end testbench Tb
+impl T for Tb
+    run
+        wait 1 cycle
+    end run
+end impl T
+"#
+            .to_string(),
+            "HarcQueue<uint64_t>&",
+        ),
+        (
+            "ephemeral local",
             r#"test T
     let dut : Top
     run
-        let values : event<String>
+        let values : queue<String>
         wait 1 cycle
     end run
 end test T
 "#
             .to_string(),
+            "int64_t values",
         ),
         (
             "record field",
             format!("struct Bad\n    values : Vec<String, 2>\nend struct Bad\n{test}"),
+            "std::array<uint64_t, 2> values",
         ),
         (
-            "component field",
-            format!("scoreboard Bad\n    values : queue<String>\nend scoreboard Bad\n{test}"),
+            "scoreboard field",
+            r#"scoreboard Bad
+    values : Vec<String, 2>
+end scoreboard Bad
+test T
+    let dut : Top
+    let bad : Bad
+    run
+        wait 1 cycle
+    end run
+end test T
+"#
+            .to_string(),
+            "std::array<uint64_t, 2> values",
         ),
     ];
-    for (case, source) in cases {
+    for (case, source, erased_abi) in erased {
+        let v1 = cpp_tb::emit(&merged_src(&source)).expect("v1 emits nested String probe");
+        assert!(
+            v1.contains(erased_abi),
+            "{case}: v1 did not emit `{erased_abi}`:\n{v1}"
+        );
+        if matches!(case, "transactor method return" | "testbench method return") {
+            assert_cpp_typechecks(&format!("nested_string_{}", case.replace(' ', "_")), &v1);
+        }
         let err = lower_src(&source).expect_err("a nested String type must fail closed");
-        let message = assert_unsupported(&err);
+        let message = assert_not_implemented(&err, lower::V1Status::SilentlyMisLowers);
         assert!(
             message.contains("type contains `String`")
                 || message.contains("type containing `String`"),
             "{case}: {message}"
         );
     }
+}
+
+#[test]
+fn non_scalar_tlm_signatures_do_not_advertise_v1_type_erasure() {
+    let target = r#"bus B
+    tlm_method read(value: stream<uint<8>>) -> uint<8>: blocking;
+end bus B
+transactor Bad bound to B
+    thread bus.read(value: stream<uint<8>>)
+        return 0
+    end thread
+end transactor Bad
+testbench Tb
+    dut : Top
+end testbench Tb
+impl T for Tb
+    let bus : B = bind dut
+    let bad : Bad passive = bind bus
+    run
+        wait 1 cycle
+    end run
+end impl T
+"#;
+
+    let v1 = cpp_tb::emit(&merged_src(target)).expect("v1 emits non-scalar signature probe");
+    assert!(
+        v1.contains("uint64_t value"),
+        "v1 did not erase the stream payload to `uint64_t`:\n{v1}"
+    );
+    let err = lower_src(target).expect_err("a non-scalar signature must fail closed");
+    let message = assert_not_implemented(&err, lower::V1Status::SilentlyMisLowers);
+    assert!(message.contains("non-scalar type"), "{message}");
+}
+
+#[test]
+fn declaration_type_erasure_gates_do_not_advertise_v1() {
+    let cases = [
+        (
+            "component scalar field",
+            r#"agent A
+    payload : stream<uint<8>>
+end agent A
+testbench Tb
+    dut : Top
+    a : A
+end testbench Tb
+impl T for Tb
+    run
+        wait 1 cycle
+    end run
+end impl T"#,
+        ),
+        (
+            "component vector element",
+            r#"agent A
+    payloads : Vec<stream<uint<8>>, 2>
+end agent A
+testbench Tb
+    dut : Top
+    a : A
+end testbench Tb
+impl T for Tb
+    run
+        wait 1 cycle
+    end run
+end impl T"#,
+        ),
+        (
+            "testbench field",
+            r#"testbench Tb
+    dut : Top
+    payload : stream<uint<8>>
+end testbench Tb
+impl T for Tb
+    run
+        wait 1 cycle
+    end run
+end impl T"#,
+        ),
+    ];
+    for (case, source) in cases {
+        let err = lower_src(source).unwrap_err();
+        let msg = assert_not_implemented(&err, lower::V1Status::SilentlyMisLowers);
+        assert!(msg.contains("field"), "{case}: {msg}");
+        let v1 = cpp_tb::emit(&merged_src(source)).expect("v1 emits erased field type");
+        assert!(v1.contains("uint64_t"), "{case}: {v1}");
+    }
+}
+
+#[test]
+fn unselected_testbench_declaration_is_inert() {
+    let src = r#"
+testbench UnusedTb
+    dut : Top
+end testbench UnusedTb
+
+test Selected
+    let dut : Top
+    run
+        wait 1 cycle
+    end run
+end test Selected
+"#;
+    let prog = lower_src(src).expect("an unselected testbench declaration is inert");
+    assert_eq!(prog.tests.len(), 1);
+    assert_eq!(prog.tests[0].name, "Selected");
+}
+
+#[test]
+fn transactor_instance_initializer_does_not_advertise_v1() {
+    let source = r#"transactor Driver
+    dut : Top
+    when active
+        hookable drive()
+            wait 1 cycle
+        end drive
+    end when
+end transactor Driver
+test T
+    let dut : Top
+    let driver : Driver active = 0
+    run
+        wait 1 cycle
+    end run
+end test T"#;
+    let err = lower_src(source).expect_err("transactor initializer is not representable");
+    let msg = assert_not_implemented(&err, lower::V1Status::Rejects);
+    assert!(msg.contains("initializer"), "{msg}");
+    let v1 = cpp_tb::emit(&merged_src(source)).expect_err("v1 rejects an initializer too");
+    assert!(v1.to_string().contains("has no value form"), "{v1}");
+}
+
+#[test]
+fn structural_binding_diagnostics_do_not_advertise_broken_v1() {
+    let unbound_handshake = r#"agent Monitor
+    seen : uint<32> default 0
+    on bus.req.handshake(value)
+        seen = (seen + 1).resize<32>()
+    end on
+end agent Monitor
+testbench Tb
+    dut : Top
+    monitor : Monitor
+end testbench Tb
+impl T for Tb
+    run
+        wait 1 cycle
+    end run
+end impl T"#;
+    let err = lower_src(unbound_handshake).unwrap_err();
+    let msg = assert_not_implemented(&err, lower::V1Status::EmitsUncompilable);
+    assert!(
+        msg.contains("no bound bus") || msg.contains("non-bound component"),
+        "{msg}"
+    );
+
+    let bad_connect_root = r#"transactor Source
+    observed : out event<uint<8>>
+    hookable publish(value: uint<8>)
+        emit observed(value)
+    end publish
+end transactor Source
+scoreboard Sink
+    seen : uint<32> default 0
+    hookable take(value: uint<8>)
+        seen = (seen + 1).resize<32>()
+    end take
+end scoreboard Sink
+testbench Tb
+    dut : Top
+    source : Source passive
+    sink : Sink
+    connect
+        missing.observed -> sink.take
+    end connect
+end testbench Tb
+impl T for Tb
+    run
+        wait 1 cycle
+    end run
+end impl T"#;
+    let err = lower_src(bad_connect_root).unwrap_err();
+    let msg = assert_not_implemented(&err, lower::V1Status::EmitsUncompilable);
+    assert!(msg.contains("root `missing`"), "{msg}");
+}
+
+#[test]
+fn overwide_target_tlm_scalars_use_exact_wide_carriers() {
+    let source = r#"bus B
+    tlm_method echo(value: uint<2048>) -> uint<2048>: blocking;
+    tlm_method echo_ooo(value: uint<2048>) -> uint<2048>: out_of_order tags 2;
+end bus B
+transactor WideTarget bound to B
+    thread bus.echo(value: uint<2048>)
+        return value
+    end thread
+    thread bus.echo_ooo(value: uint<2048>)
+        return value
+    end thread
+end transactor WideTarget
+testbench Tb
+    dut : Top
+end testbench Tb
+impl T for Tb
+    let bus : B = bind dut
+    let target : WideTarget passive = bind bus
+    run
+        wait 1 cycle
+    end run
+end impl T
+"#;
+
+    let prog = lower_src(source).expect("2048-bit target TLM scalars lower");
+    verify::verify_program(&prog).expect("2048-bit target TLM scalars verify");
+    let methods = &prog.transactors[0].target_methods;
+    assert_eq!(methods.len(), 2);
+    for method in methods {
+        assert_eq!(method.param_tys, vec![ir::IrType::UInt(Some(2048))]);
+        assert_eq!(method.ret_ty, Some(ir::IrType::UInt(Some(2048))));
+    }
+    assert_eq!(methods[0].ooo_tags, None);
+    assert_eq!(methods[1].ooo_tags, Some(2));
+
+    let cpp = emit_cpp_src(source);
+    assert!(
+        cpp.contains("harc_rt::HarcWide<64>"),
+        "2048-bit responder values must retain all 64 words:\n{cpp}"
+    );
+    assert!(
+        cpp.contains("harc_rt::harc_wide_trunc<64>(harc_rt::harc_read(dut->bus_echo_value), 2048)"),
+        "blocking request capture must use the exact-width carrier:\n{cpp}"
+    );
+    assert!(
+        cpp.contains("std::array<harc_rt::HarcWide<64>, 2> _target_echo_ooo_target_ooo_arg_value"),
+        "tagged responder request lanes must use the exact-width carrier:\n{cpp}"
+    );
+    assert!(
+        cpp.contains(
+            "std::array<harc_rt::HarcWide<64>, 2> _target_echo_ooo_target_ooo_lane_rsp_data"
+        ),
+        "tagged responder response lanes must use the exact-width carrier:\n{cpp}"
+    );
+    assert!(
+        cpp.contains("harc_rt::harc_assign(dut->bus_echo_rsp_data")
+            && cpp.contains("harc_rt::harc_assign(dut->bus_echo_ooo_rsp_data"),
+        "both responder modes must drive wide response wires through `harc_assign`:\n{cpp}"
+    );
 }
 
 #[test]
@@ -54053,7 +56368,7 @@ end impl T
             name: "stored".into(),
             kind: ir::StateFieldKind::Scalar {
                 ty: ir::IrType::String,
-                default: 0,
+                default: ir::ScalarDefault::Narrow(0),
             },
         });
     let errors = verify::verify_program(&transactor)
@@ -54140,5 +56455,271 @@ end impl ResultTest
             Err(err) => panic!("{call}: expected acceptance, got {err:?}"),
             Ok(_) => panic!("{call}: expected rejection"),
         }
+    }
+}
+
+
+#[test]
+fn blocking_randomize_captures_lexical_scalar_identity() {
+    let src = r#"
+transaction Req
+    x : sint<8>
+end transaction Req
+
+test CaptureTest
+    let dut : Top
+    run
+        let px : sint<64> = 1
+        for i in 0..1
+            let px : sint<64> = -2
+            let ctx : sint<64> = -3
+            let request : Req
+            blocking randomize(request) with
+                request.x == px
+                request.x > ctx
+            end randomize
+        end for
+    end run
+end test CaptureTest
+"#;
+    let merged = merged_src(src);
+    let prog = lower::lower_program(&merged).expect("lowers captures");
+    verify::verify_program(&prog).expect("verifies captures");
+    let site = &prog.constraint_sites[0];
+    let (_, px, _) = site.scalar_bindings.iter().find(|(name, _, _)| name == "px").unwrap();
+    let function = prog.functions.iter().find(|f| f.blocks.iter().any(|b|
+        matches!(b.terminator, ir::Terminator::Randomize { .. }))).unwrap();
+    assert_ne!(function.locals[px.index()].name, "px", "inner binding must be renamed");
+    let cpp = tbir::emit(&prog, &merged, &cpp_tb::EmitOpts::default()).expect("emits captures");
+    assert!(cpp.contains(&format!("(uint64_t)({})", function.locals[px.index()].name)), "{cpp}");
+    assert!(cpp.contains("(uint64_t)(_u_ctx)"), "reserved C++ name must use backend mapping: {cpp}");
+    assert!(!cpp.contains('\u{1e}'), "capture sentinel leaked");
+}
+
+#[test]
+fn blocking_randomize_does_not_capture_callers_scalar() {
+    let src = r#"
+transaction Req
+    x : uint<8>
+end transaction Req
+
+function solve(dut: Top)
+    let request : Req
+    blocking randomize(request) with
+        request.x == caller_only
+    end randomize
+end function solve
+
+test CaptureFenceTest
+    let dut : Top
+    run
+        let caller_only : uint<64> = 2
+        solve(dut)
+    end run
+end test CaptureFenceTest
+"#;
+    let merged = merged_src(src);
+    let prog = lower::lower_program(&merged).expect("constraint names checked at emission");
+    let error = tbir::emit(&prog, &merged, &cpp_tb::EmitOpts::default()).expect_err("caller local is hidden");
+    assert!(error.0.contains("unknown name `caller_only`"), "{error}");
+}
+
+#[test]
+fn blocking_randomize_constant_precedence_matches_signedness() {
+    // The file-scope `LIMIT : uint<8>` wins over the `sint<64>` local of the
+    // same name, so the clause mixes a `sint<8>` field with a `uint<8>`
+    // constant: a compile-time error under owner decision D1 (R16). The
+    // "right is unsigned" half proves the constant, not the local, won.
+    let src = r#"
+const LIMIT : uint<8> = 128
+transaction Req
+    x : sint<8>
+end transaction Req
+
+test CaptureConstTest
+    let dut : Top
+    run
+        let LIMIT : sint<64> = -1
+        let request : Req
+        blocking randomize(request) with
+            request.x < LIMIT
+        end randomize
+    end run
+end test CaptureConstTest
+"#;
+    let error = lower::lower_program(&merged_src(src)).expect_err("mixed constraint rejected");
+    let text = error.to_string();
+    assert!(
+        text.contains("mixes signed and unsigned operands"),
+        "{text}"
+    );
+    assert!(
+        text.contains("right is unsigned"),
+        "constant wins over the local: {text}"
+    );
+}
+
+
+#[test]
+fn blocking_randomize_mixed_rank_comparison_is_rejected() {
+    // These pairs used to pick a signed or unsigned Z3 comparison by
+    // declared width; every sint/uint mix is now a compile-time error.
+    for (field, binding) in [
+        ("uint<32>", "sint<64>"),
+        ("sint<32>", "uint<8>"),
+        ("sint<8>", "uint<32>"),
+    ] {
+        let src = format!(
+            r#"
+transaction Req
+    x : {field}
+end transaction Req
+
+test RankTest
+    let dut : Top
+    run
+        let lim : {binding} = 1
+        let request : Req
+        blocking randomize(request) with
+            request.x < lim
+        end randomize
+    end run
+end test RankTest
+"#);
+        let error = lower::lower_program(&merged_src(&src)).expect_err("mixed constraint rejected");
+        assert!(
+            error
+                .to_string()
+                .contains("mixes signed and unsigned operands"),
+            "{field}/{binding}: {error}"
+        );
+    }
+}
+
+
+#[test]
+fn blocking_randomize_wide_scalar_capture_fails_closed() {
+    let src = r#"
+transaction Req
+    x : uint<8>
+end transaction Req
+
+test WideCaptureTest
+    let dut : Top
+    run
+        let lim : uint<128> = 1 << 64
+        let request : Req
+        blocking randomize(request) with
+            request.x == lim
+        end randomize
+    end run
+end test WideCaptureTest
+"#;
+    let merged = merged_src(src);
+    let prog = lower::lower_program(&merged).unwrap();
+    let error = tbir::emit(&prog, &merged, &cpp_tb::EmitOpts::default()).expect_err("wide captures must not truncate");
+    assert!(error.0.contains("wide runtime scalar captures are not supported"), "{error}");
+}
+
+
+#[test]
+fn blocking_randomize_scalar_condition_requires_flag() {
+    for (ty, init, succeeds) in [
+        ("bool", "1", true),
+        ("uint<1>", "1", true),
+        ("uint<8>", "1", false),
+        // `1` does not fit `sint<1>` (range -1..=0, strict fit).
+        ("sint<1>", "-1", false),
+    ] {
+        let src = format!(r#"
+transaction Req
+    x : uint<8>
+end transaction Req
+
+test CaptureConditionTest
+    let dut : Top
+    run
+        let flag : {ty} = {init}
+        let request : Req
+        blocking randomize(request) with
+            flag
+            !flag == (request.x == 0)
+        end randomize
+    end run
+end test CaptureConditionTest
+"#);
+        let merged = merged_src(&src);
+        let prog = lower::lower_program(&merged).unwrap();
+        let result = tbir::emit(&prog, &merged, &cpp_tb::EmitOpts::default());
+        if succeeds {
+            let cpp = result.expect("flag capture emits Boolean solver expression");
+            assert!(cpp.contains("_ctx.bool_val((flag) != 0)"), "{cpp}");
+        } else {
+            let error = result.expect_err("numeric constraint must fail before Z3 sort error");
+            assert!(error.0.contains("value, not a condition"), "{error}");
+        }
+    }
+}
+
+#[test]
+fn blocking_randomize_captured_field_condition_uses_record_metadata() {
+    let source = r#"
+transaction Capture
+    flag : bool
+    value : uint<8>
+end transaction Capture
+
+transaction Req
+    x : uint<8>
+end transaction Req
+
+test CapturedFieldConditionTest
+    let dut : Top
+    run
+        let c : Capture
+        let request : Req
+        blocking randomize(request) with
+            c.flag
+            request.x == 3
+        end randomize
+    end run
+end test CapturedFieldConditionTest
+"#;
+    let merged = merged_src(source);
+    let program = lower::lower_program(&merged).unwrap();
+    let cpp = tbir::emit(&program, &merged, &cpp_tb::EmitOpts::default()).unwrap();
+    assert!(cpp.contains("_ctx.bool_val((bool)(c.flag))"), "{cpp}");
+    assert!(cpp.contains("_z_x == _ctx.bv_val"), "{cpp}");
+
+    let numeric = source.replace("c.flag\n            request.x", "c.value\n            request.x");
+    let merged = merged_src(&numeric);
+    let program = lower::lower_program(&merged).unwrap();
+    let error = tbir::emit(&program, &merged, &cpp_tb::EmitOpts::default())
+        .expect_err("captured numeric fields cannot be bare conditions");
+    assert!(error.0.contains("value, not a condition"), "{error}");
+}
+
+/// Covergroup cast targets accept the capitalised `UInt<N>` / `SInt<N>`
+/// spellings exactly like `uint<N>` / `sint<N>`: both the cast-width and
+/// the literal-width helpers used to match only the lowercase builtins,
+/// so `cover (dut.count_out as UInt<4>)` was refused as an unsupported
+/// target expression.
+#[test]
+fn coverpoint_casts_accept_capitalised_integer_types() {
+    let cov = fixture("cov_expr_targets_test.harc");
+    const CP: &str = "cover dut.count_out[3:0]\n";
+    assert!(cov.contains(CP), "cov fixture shape changed");
+    let point = |t: &str| cov.replacen(CP, &format!("cover {t}\n"), 1);
+    for (lower, upper) in [
+        ("(dut.count_out as uint<4>)", "(dut.count_out as UInt<4>)"),
+        ("(dut.count_out as sint<4>)", "(dut.count_out as SInt<4>)"),
+        (
+            "(dut.count_out[3:0] as uint<4>) +% (1 as uint<4>)",
+            "(dut.count_out[3:0] as UInt<4>) +% (1 as UInt<4>)",
+        ),
+    ] {
+        let want = emit_cpp_src(&point(lower));
+        let got = emit_cpp_src(&point(upper));
+        assert_eq!(got, want, "`{upper}` must lower like `{lower}`");
     }
 }

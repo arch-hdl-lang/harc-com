@@ -25,6 +25,8 @@ pub struct TypedSolverProblemTable {
 
 #[derive(Debug, Clone)]
 pub struct TypedSolverProblemEntry {
+    /// Assigned before lowering so compatibility-rendered sites retain semantic identity.
+    pub problem_id: ConstraintProblemId,
     pub source: TypedSolverProblemSource,
     pub build: TypedSolverProblemBuild,
 }
@@ -130,7 +132,11 @@ pub fn build_typed_solver_problem_table(file: &SourceFile) -> TypedSolverProblem
             },
             Err(errors) => TypedSolverProblemBuild::LowerError(errors),
         };
-        entries.push(TypedSolverProblemEntry { source, build });
+        entries.push(TypedSolverProblemEntry {
+            problem_id: ConstraintProblemId(next_problem_id),
+            source,
+            build,
+        });
         next_problem_id += 1;
     }
 
@@ -149,11 +155,11 @@ pub fn build_typed_solver_problem_table(file: &SourceFile) -> TypedSolverProblem
 /// does **not** collect: those in component method bodies, `on`
 /// handlers, lifecycle phases, transactor bodies and free functions.
 ///
-/// This is a **validation-only** table and deliberately a separate
+/// This is a component validation and semantic site-identity table, deliberately separate
 /// function rather than more arms in `collect_randomize_sites`. The
 /// main table assigns stable semantic `problem_id`s that both backends
 /// bake into emitted symbol names. These entries are built purely to be
-/// read for their `LowerError`s and never reach emission.
+/// checked for `LowerError`s; valid IDs also seed component randomization.
 pub fn build_component_scope_problem_table(file: &SourceFile) -> TypedSolverProblemTable {
     let sites = collect_component_randomize_sites(file);
     // Collect first, and return before `elaborate_constraints` when
@@ -184,12 +190,7 @@ fn push_site_entries(
     let mut occurrence_by_site = BTreeMap::<(String, String, String), u32>::new();
     let mut used_ids = entries
         .iter()
-        .filter_map(|entry| match &entry.build {
-            TypedSolverProblemBuild::Z3 { typed, .. } => Some(typed.problem_id.0),
-            TypedSolverProblemBuild::LowerError(_) | TypedSolverProblemBuild::BackendError(_) => {
-                None
-            }
-        })
+        .map(|entry| entry.problem_id.0)
         .collect::<std::collections::BTreeSet<_>>();
     for site in sites {
         let Some(txn) = elab
@@ -243,7 +244,11 @@ fn push_site_entries(
             },
             Err(errors) => TypedSolverProblemBuild::LowerError(errors),
         };
-        entries.push(TypedSolverProblemEntry { source, build });
+        entries.push(TypedSolverProblemEntry {
+            problem_id: ConstraintProblemId(problem_id),
+            source,
+            build,
+        });
     }
 }
 
@@ -290,7 +295,8 @@ fn collect_component_randomize_sites(file: &SourceFile) -> Vec<RandomizeSite> {
         match item {
             Item::Agent(c) | Item::Env(c) | Item::Scoreboard(c) | Item::Sequencer(c) => {
                 let scope = component_field_scope([&c.items[..]]);
-                collect_component_items(&c.items, &scope, &c.name.name, source_id, &mut out);
+                let owner = crate::component_namespace::source_component_name(&c.name.name);
+                collect_component_items(&c.items, &scope, &owner, source_id, &mut out);
             }
             Item::Transactor(t) => {
                 // ONE scope across both halves, not one per half.
@@ -303,8 +309,9 @@ fn collect_component_randomize_sites(file: &SourceFile) -> Vec<RandomizeSite> {
                 // to close.
                 let active = t.when_active.as_deref().unwrap_or(&[]);
                 let scope = component_field_scope([&t.items[..], active]);
-                collect_component_items(&t.items, &scope, &t.name.name, source_id, &mut out);
-                collect_component_items(active, &scope, &t.name.name, source_id, &mut out);
+                let owner = crate::component_namespace::source_component_name(&t.name.name);
+                collect_component_items(&t.items, &scope, &owner, source_id, &mut out);
+                collect_component_items(active, &scope, &owner, source_id, &mut out);
             }
             Item::Function(f) => {
                 let mut env = BTreeMap::new();
@@ -320,6 +327,20 @@ fn collect_component_randomize_sites(file: &SourceFile) -> Vec<RandomizeSite> {
             _ => {}
         }
     }
+    // A scoped aspect can clone the same method into multiple variants. A
+    // randomize statement keeps its source site and must consume one occurrence
+    // in the identity table, regardless of which other tests apply aspects.
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|site| {
+        seen.insert((
+            site.source_id,
+            site.span.start,
+            site.span.end,
+            site.context.clone(),
+            site.target.clone(),
+            site.txn_name.clone(),
+        ))
+    });
     out
 }
 
@@ -384,15 +405,18 @@ fn collect_component_items(
                         }
                     }
                 }
-                collect_block(&h.body, &mut env, owner, source_id, out);
+                let mut trigger = String::new();
+                crate::pretty::print_expr(&mut trigger, &h.event);
+                collect_block(&h.body, &mut env, &format!("{owner} on {trigger}"), source_id, out);
             }
             ComponentItem::Hookable(h) => {
                 extend_env_with_params(&mut env, &h.params);
-                collect_block(&h.body, &mut env, owner, source_id, out);
+                collect_block(&h.body, &mut env, &format!("{owner} method {}", h.name.name), source_id, out);
             }
             ComponentItem::TargetTlmThread(t) => {
                 extend_env_with_params(&mut env, &t.params);
-                collect_block(&t.body, &mut env, owner, source_id, out);
+                let method = t.method.segments.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(".");
+                collect_block(&t.body, &mut env, &format!("{owner} thread {method}"), source_id, out);
             }
             // Reached only from a `testbench`, and a `testbench` is
             // either bound by `impl ... for` — in which case
@@ -405,8 +429,8 @@ fn collect_component_items(
             // property of the desugarer, not of this walk, and a
             // duplicate diagnostic costs a caller nothing: both tables
             // produce the same error and the first one wins.
-            ComponentItem::Lifecycle(_, block) => {
-                collect_block(block, &mut env, owner, source_id, out);
+            ComponentItem::Lifecycle(phase, block) => {
+                collect_block(block, &mut env, &format!("{owner} lifecycle {phase:?}"), source_id, out);
             }
             // `watchdog disabled` suppresses all codegen for the
             // block, body included, so nothing written there can reach
@@ -418,7 +442,7 @@ fn collect_component_items(
             // way. It stays so that allowing a body later cannot
             // silently start refusing a suppressed block.
             ComponentItem::Watchdog(w) if !w.disabled => {
-                collect_block(&w.body, &mut env, owner, source_id, out);
+                collect_block(&w.body, &mut env, &format!("{owner} watchdog"), source_id, out);
             }
             ComponentItem::Field(_)
             | ComponentItem::Connect(_)
@@ -729,6 +753,7 @@ fn collect_expr(
                 collect_call_arg(arg, env, context, source_id, out);
             }
         }
+        ExprKind::Ref(inner) => collect_expr(inner, env, context, source_id, out),
         ExprKind::Field { target, .. }
         | ExprKind::Cast { expr: target, .. }
         | ExprKind::Unary { expr: target, .. }
@@ -763,7 +788,7 @@ fn collect_expr(
             collect_expr(then_branch, env, context, source_id, out);
             collect_expr(else_branch, env, context, source_id, out);
         }
-        ExprKind::RangeLit { lo, hi } => {
+        ExprKind::RangeLit { lo, hi, .. } => {
             if let Some(lo) = lo {
                 collect_expr(lo, env, context, source_id, out);
             }

@@ -13,10 +13,16 @@ pub struct Parser {
     pos: usize,
     /// When true, `>` is not treated as a binary operator (inside type angle brackets).
     no_angle: bool,
+    in_bin_spec: bool,
+    in_constraint: bool,
+    // Only the direct list argument of the constraint builtin accepts range subscripts.
+    sum_argument_start: Option<usize>,
+    sum_range_warnings: Vec<Span>,
     /// Source text — kept so that newline-aware disambiguation (e.g.
     /// `property foo\n(body)` vs `property foo(args) body`) can check for
     /// newlines between tokens.
     source: Arc<str>,
+    pub bare_range_warnings: Vec<Span>,
     source_id: SourceId,
     source_name: Arc<str>,
 }
@@ -43,6 +49,22 @@ fn lex_error(err: crate::lexer::LexError) -> CompileError {
 /// through `emit_expr` so pointer-deref / field rewrites apply correctly.
 pub fn parse_expr_fragment(source: &str) -> Result<Expr, CompileError> {
     let tokens = crate::lexer::tokenize(source).map_err(lex_error)?;
+    let mut p = Parser::new(tokens, source);
+    p.parse_expr()
+}
+
+/// `parse_expr_fragment` for a fragment cut out of a larger file (a
+/// `${expr}` capture inside a message string) whose position in that file
+/// the caller does not know. Every span in the result is empty: a span
+/// relative to the fragment would be read as an offset into the FILE, and a
+/// lowering error inside `${z.v}` was reported at line 1, column 1. An empty
+/// span carries no location, so the diagnostic falls back to the enclosing
+/// statement instead.
+pub fn parse_expr_fragment_unanchored(source: &str) -> Result<Expr, CompileError> {
+    let mut tokens = crate::lexer::tokenize(source).map_err(lex_error)?;
+    for token in &mut tokens {
+        token.span = Span::new(0, 0);
+    }
     let mut p = Parser::new(tokens, source);
     p.parse_expr()
 }
@@ -83,6 +105,28 @@ pub fn parse_type_expr_fragment(source: &str) -> Result<TypeExpr, CompileError> 
     p.parse_type_expr()
 }
 
+/// Parse with source spans for the configurable bare-loop-range warning.
+pub fn parse_source_with_warnings(source: &str) -> Result<(SourceFile, Vec<Span>), CompileError> {
+    parse_source_named_with_warnings("<input>", source)
+}
+
+pub fn parse_source_named_with_warnings(name: impl Into<String>, source: &str) -> Result<(SourceFile, Vec<Span>), CompileError> {
+    let (file, loops, _) = parse_source_with_range_diagnostics(name, source)?;
+    Ok((file, loops))
+}
+
+/// Operator spans for bare numeric-loop and constraint-sum ranges, respectively.
+pub fn parse_source_with_range_diagnostics(
+    name: impl Into<String>,
+    source: &str,
+) -> Result<(SourceFile, Vec<Span>, Vec<Span>), CompileError> {
+    let tokens = crate::lexer::tokenize(source).map_err(lex_error)?;
+    let source_id = SourceId(NEXT_SOURCE_ID.fetch_add(1, Ordering::Relaxed));
+    let mut p = Parser::new_named(tokens, source, source_id, Arc::from(name.into()));
+    let file = p.parse_source_file()?;
+    Ok((file, p.bare_range_warnings, p.sum_range_warnings))
+}
+
 pub fn parse_source(source: &str) -> Result<SourceFile, CompileError> {
     parse_source_named("<input>", source)
 }
@@ -92,6 +136,9 @@ pub fn parse_source_named(
     source: &str,
 ) -> Result<SourceFile, CompileError> {
     let tokens = crate::lexer::tokenize(source).map_err(lex_error)?;
+    if let Some(token) = tokens.iter().find(|t| matches!(&t.kind, TokenKind::Ident(s) if s.starts_with(crate::component_namespace::PREFIX))) {
+        return Err(CompileError::general("identifier prefix __harc_pkg_ is reserved for package components", token.span));
+    }
     let source_id = SourceId(NEXT_SOURCE_ID.fetch_add(1, Ordering::Relaxed));
     let mut p = Parser::new_named(tokens, source, source_id, Arc::from(name.into()));
     p.parse_source_file()
@@ -112,7 +159,12 @@ impl Parser {
             tokens,
             pos: 0,
             no_angle: false,
+            in_bin_spec: false,
+            in_constraint: false,
+            sum_argument_start: None,
+            sum_range_warnings: Vec::new(),
             source: Arc::from(source),
+            bare_range_warnings: Vec::new(),
             source_id,
             source_name,
         }
@@ -154,6 +206,23 @@ impl Parser {
     }
 
     fn peek2_kind(&self) -> Option<&TokenKind> {
+        self.peek2().map(|t| &t.kind)
+    }
+
+    fn peek3_kind(&self) -> Option<&TokenKind> {
+        self.peek3().map(|t| &t.kind)
+    }
+
+    fn starts_readonly_field(&self) -> bool {
+        self.check_ident("readonly")
+            && self.peek2_kind().is_some_and(|kind| {
+                matches!(kind, TokenKind::Ident(_)) || soft_keyword_to_ident(kind).is_some()
+            })
+            && self.peek3_kind() == Some(&TokenKind::Colon)
+    }
+
+    /// The token after `peek()`, skipping doc tokens.
+    fn peek2(&self) -> Option<&Token> {
         let mut i = self.pos;
         let mut seen = 0;
         while let Some(t) = self.tokens.get(i) {
@@ -162,9 +231,24 @@ impl Parser {
                 continue;
             }
             if seen == 1 {
-                return Some(&t.kind);
+                return Some(t);
             }
             seen += 1;
+            i += 1;
+        }
+        None
+    }
+
+    fn peek3(&self) -> Option<&Token> {
+        let mut i = self.pos;
+        let mut seen = 0;
+        while let Some(t) = self.tokens.get(i) {
+            if matches!(t.kind, TokenKind::DocOuter(_) | TokenKind::DocInner(_)) {
+                i += 1;
+                continue;
+            }
+            seen += 1;
+            if seen == 3 { return Some(t); }
             i += 1;
         }
         None
@@ -289,8 +373,12 @@ impl Parser {
                 kw_tok.span,
             ));
         }
-        // Optional closing name (named-end form). When present, must match.
-        if let Some(TokenKind::Ident(_)) = self.peek_kind() {
+        // Optional closing name (named-end form). It is part of the same
+        // line as `end <kw>`; otherwise an identifier-led declaration after
+        // an unnamed closer would be consumed as the closing name.
+        if matches!(self.peek_kind(), Some(TokenKind::Ident(_)))
+            && !self.newline_before_peek(kw_tok.span.end_usize())
+        {
             let id = self.expect_ident()?;
             if id.name != name {
                 return Err(CompileError::mismatched_closing(name, &id.name, id.span));
@@ -298,6 +386,38 @@ impl Parser {
             Ok(end_tok.span.merge(id.span))
         } else {
             Ok(end_tok.span.merge(kw_tok.span))
+        }
+    }
+
+    /// `end [<name>]` — the `hookable name(...) … end name` closer
+    /// (spec.md, hookable methods). The optional closing name must be
+    /// the hookable's own name and on the same line as `end`; an
+    /// identifier on the next line starts the next item. Any other
+    /// same-line token (`end hookable`, `end function name`) is an error.
+    fn expect_hookable_end(&mut self, name: &str) -> Result<Span, CompileError> {
+        let end_tok = self.expect(TokenKind::End)?;
+        if self.peek().is_none() || self.newline_before_peek(end_tok.span.end_usize()) {
+            return Ok(end_tok.span);
+        }
+        match self.peek_kind() {
+            Some(TokenKind::Ident(_)) => {
+                let id = self.expect_ident()?;
+                if id.name != name {
+                    return Err(CompileError::mismatched_closing(name, &id.name, id.span));
+                }
+                Ok(end_tok.span.merge(id.span))
+            }
+            other => {
+                let found = other.map(|k| k.to_string()).unwrap_or_default();
+                Err(CompileError::unsupported_syntax(
+                    &format!(
+                        "hookable `{name}` must close with `end` or `end {name}`, \
+                         not `end {found}`"
+                    ),
+                    &format!("write `end {name}`"),
+                    end_tok.span.merge(self.peek_span()),
+                ))
+            }
         }
     }
 
@@ -794,13 +914,13 @@ impl Parser {
         // Spec §4.2: `relation AxiAlignedBurst(t) = AxiBurstLegal(t) && t.addr % 64 == 0`
         let (body, end_span) = if self.check(TokenKind::Eq) {
             self.advance();
-            let e = self.parse_expr()?;
+            let e = self.parse_constraint_expr()?;
             let s = e.span;
             (RelationBody::Alias(e), s)
         } else {
             let mut block = Vec::new();
             while !self.check_end_keyword() {
-                let e = self.parse_expr()?;
+                let e = self.parse_constraint_expr()?;
                 block.push(e);
             }
             let end = self.expect_end(TokenKind::Relation, &name.name)?;
@@ -901,7 +1021,15 @@ impl Parser {
         existing_items: &[ComponentItem],
     ) -> Result<ComponentItem, CompileError> {
         let doc = self.consume_outer_doc();
-        match self.peek_kind() {
+        let visibility = if self.check_ident("private")
+            && !self.peek2().is_some_and(|t| t.kind == TokenKind::Colon)
+        {
+            self.advance();
+            MemberVisibility::Private
+        } else {
+            MemberVisibility::Public
+        };
+        let mut item = match self.peek_kind() {
             Some(TokenKind::Setup | TokenKind::Check | TokenKind::Teardown)
                 if component_kind == ComponentKind::Testbench =>
             {
@@ -940,12 +1068,30 @@ impl Parser {
             // hook-vector machinery for it. Docs/test-ergonomics.md
             // §3.2 covers the surface.
             Some(TokenKind::Function) => {
-                Ok(ComponentItem::Hookable(self.parse_component_function()?))
+                Ok(ComponentItem::Hookable(self.parse_component_function(false)?))
+            }
+            Some(TokenKind::Ident(word)) if word == "readonly"
+                && matches!(self.peek2_kind(), Some(TokenKind::Function)) =>
+            {
+                self.advance();
+                Ok(ComponentItem::Hookable(self.parse_component_function(true)?))
             }
             Some(TokenKind::Apply) => Ok(ComponentItem::Apply(self.parse_apply()?)),
             Some(TokenKind::Watchdog) => Ok(ComponentItem::Watchdog(self.parse_watchdog()?)),
-            _ => Ok(ComponentItem::Field(self.parse_component_field(doc)?)),
+            _ if self.starts_readonly_field() => {
+                self.advance();
+                Ok(ComponentItem::Field(self.parse_component_field(doc, true)?))
+            }
+            _ => Ok(ComponentItem::Field(self.parse_component_field(doc, false)?)),
+        }?;
+        match &mut item {
+            ComponentItem::Field(f) => f.visibility = visibility,
+            ComponentItem::Hookable(m) => m.visibility = visibility,
+            _ if visibility != MemberVisibility::Public => return Err(CompileError::general(
+                "visibility applies only to component fields and methods".into(), self.peek_span())),
+            _ => {}
         }
+        Ok(item)
     }
 
     fn parse_testbench_let_field(
@@ -966,9 +1112,13 @@ impl Parser {
             ));
         }
         Ok(ComponentField {
+            visibility: MemberVisibility::Public,
+            is_readonly: false,
             name: l.name,
             direction: None,
             ty: l.ty.expect("checked above"),
+            is_ref: false,
+            is_const: false,
             bound_to: None,
             default: None,
             probes: l.probes,
@@ -1158,6 +1308,7 @@ impl Parser {
     fn parse_component_field(
         &mut self,
         doc: Option<String>,
+        is_readonly: bool,
     ) -> Result<ComponentField, CompileError> {
         let start = self.peek_span();
         let name = self.expect_field_name()?;
@@ -1178,6 +1329,27 @@ impl Parser {
             }
             _ => None,
         };
+        // Optional `ref` / `const ref` for shared references (issue #329).
+        // `const ref` must appear as two tokens; bare `const` is not a type.
+        let is_const = if self.check(TokenKind::Const) {
+            self.advance();
+            true
+        } else {
+            false
+        };
+        let is_ref = if self.check(TokenKind::Ref) {
+            self.advance();
+            true
+        } else {
+            false
+        };
+        if is_const && !is_ref {
+            return Err(CompileError::general(
+                "`const` without `ref` is not a valid field type; write `const ref Type` for a read-only reference"
+                    .into(),
+                self.peek_span(),
+            ));
+        }
         let mut ty = self.parse_type_expr()?;
         // Optional transactor mode annotation on a component field
         // (env / agent / sequencer body):
@@ -1235,9 +1407,13 @@ impl Parser {
             .or(bound_to.as_ref().map(|t| t.span()))
             .unwrap_or(ty.span());
         Ok(ComponentField {
+            visibility: MemberVisibility::Public,
+            is_readonly,
             name,
             direction,
             ty,
+            is_ref,
+            is_const,
             bound_to,
             default,
             probes: Vec::new(),
@@ -1351,17 +1527,16 @@ impl Parser {
         };
         let body_start = self.peek_span();
         let stmts = self.parse_stmt_list_until_end()?;
-        let end = self.expect_end(TokenKind::End, &name.name).or_else(|_| {
-            // Allow `end <ident>` form (no specific keyword) — rare.
-            Ok::<Span, CompileError>(body_start)
-        })?;
+        let end = self.expect_hookable_end(&name.name)?;
         Ok(HookableMethod {
+            visibility: MemberVisibility::Public,
             name,
             params,
             return_ty,
             body: self.block(stmts, body_start.merge(end)),
             span: start.merge(end),
             is_hookable: true,
+            is_readonly: false,
         })
     }
 
@@ -1372,10 +1547,10 @@ impl Parser {
     /// hook-vector emission and the corresponding fan-out in the
     /// method body. See docs/test-ergonomics.md §3.2.
     ///
-    /// The `end` form accepts both `end function` and `end function
-    /// <name>` (matching the open form), with the same lenient
-    /// fallback as `parse_hookable`.
-    fn parse_component_function(&mut self) -> Result<HookableMethod, CompileError> {
+    /// The `end` form is `end function [<name>]` (spec.md §1, block
+    /// syntax): an optional closing name must match and sit on the same
+    /// line as `end function`, exactly like a top-level function.
+    fn parse_component_function(&mut self, is_readonly: bool) -> Result<HookableMethod, CompileError> {
         let start = self.expect(TokenKind::Function)?.span;
         let name = self.expect_ident()?;
         let params = self.parse_paren_params()?;
@@ -1387,16 +1562,40 @@ impl Parser {
         };
         let body_start = self.peek_span();
         let stmts = self.parse_stmt_list_until_end()?;
-        let end = self
-            .expect_end(TokenKind::Function, &name.name)
-            .or_else(|_| Ok::<Span, CompileError>(body_start))?;
+        // `end <name>` is the hookable closer, not a function's: say so
+        // rather than reporting `<name>` as a mismatched block kind.
+        if self.check(TokenKind::End) {
+            let end_span = self.peek_span();
+            if let Some(Token {
+                kind: TokenKind::Ident(found),
+                span,
+            }) = self.peek2()
+            {
+                if *found == name.name
+                    && !self.source[end_span.end_usize()..span.start_usize()].contains('\n')
+                {
+                    return Err(CompileError::unsupported_syntax(
+                        &format!(
+                            "component function `{0}` must close with `end function` \
+                             or `end function {0}`, not `end {0}`",
+                            name.name
+                        ),
+                        &format!("write `end function {}`", name.name),
+                        end_span.merge(*span),
+                    ));
+                }
+            }
+        }
+        let end = self.expect_end(TokenKind::Function, &name.name)?;
         Ok(HookableMethod {
+            visibility: MemberVisibility::Public,
             name,
             params,
             return_ty,
             body: self.block(stmts, body_start.merge(end)),
             span: start.merge(end),
             is_hookable: false,
+            is_readonly,
         })
     }
 
@@ -1536,7 +1735,11 @@ impl Parser {
         let start = self.expect(TokenKind::Impl)?.span;
         let name = self.expect_ident()?;
         self.expect(TokenKind::For)?;
-        let tb_ty = self.expect_ident()?;
+        let tb_path = self.parse_dotted_path()?;
+        let tb_ty = Ident {
+            name: tb_path.segments.iter().map(|i| i.name.as_str()).collect::<Vec<_>>().join("."),
+            span: tb_path.span,
+        };
         let inner_doc = self.consume_inner_doc();
 
         // Body — same shape as `parse_test`. Bare statements +
@@ -1780,7 +1983,7 @@ impl Parser {
             // `On` would be reachable here too, but the test-body arm above
             // already claims it (the dispatcher disambiguates structurally,
             // not by target-kind lookup). Keep the component-only tokens.
-            Some(TokenKind::Connect) | Some(TokenKind::Hookable) => {
+            Some(TokenKind::Connect) | Some(TokenKind::Hookable) | Some(TokenKind::Function) => {
                 let mut items = Vec::new();
                 while !self.check_end_keyword() {
                     items.push(self.parse_component_item(
@@ -1788,6 +1991,16 @@ impl Parser {
                         "<extend>",
                         &items,
                     )?);
+                }
+                ExtendBody::Component(items)
+            }
+            _ if self.check_ident("private") || self.starts_readonly_field()
+                || (self.check_ident("readonly")
+                    && matches!(self.peek2_kind(), Some(TokenKind::Function))) =>
+            {
+                let mut items = Vec::new();
+                while !self.check_end_keyword() {
+                    items.push(self.parse_component_item(ComponentKind::Env, "<extend>", &items)?);
                 }
                 ExtendBody::Component(items)
             }
@@ -1809,7 +2022,24 @@ impl Parser {
                 kw_tok.span,
             ));
         }
-        let _close_path = self.parse_dotted_path()?;
+        // The closer must repeat the opener's full dotted path (spec §1:
+        // "A closing name that is present must match the opening name").
+        let close_path = self.parse_dotted_path()?;
+        let dotted = |p: &Path| {
+            p.segments
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>()
+                .join(".")
+        };
+        let (open_name, close_name) = (dotted(&target), dotted(&close_path));
+        if open_name != close_name {
+            return Err(CompileError::mismatched_closing(
+                &open_name,
+                &close_name,
+                close_path.span,
+            ));
+        }
         let span = start.merge(end_tok.span);
         Ok(ExtendDecl {
             target,
@@ -1868,8 +2098,26 @@ impl Parser {
         };
         let inner_doc = self.consume_inner_doc();
         let mut items = Vec::new();
+        // A coverpoint name is the member a sampler, a report line and a
+        // `cov.<point>.<bin>` query all address it by; two points with one
+        // name are not two coverpoints but one ambiguous name (the C++
+        // backend used to emit a duplicate member and fail to build).
+        let mut seen_points: Vec<String> = Vec::new();
         while !self.check_end_keyword() {
-            items.push(self.parse_cover_item()?);
+            let item = self.parse_cover_item()?;
+            if let CoverItem::Point(point) = &item {
+                if seen_points.contains(&point.name.name) {
+                    return Err(CompileError::general(
+                        &format!(
+                            "duplicate coverpoint `{}` in covergroup `{}`",
+                            point.name.name, name.name
+                        ),
+                        point.name.span,
+                    ));
+                }
+                seen_points.push(point.name.name.clone());
+            }
+            items.push(item);
         }
         let end = self.expect_end(TokenKind::Covergroup, &name.name)?;
         Ok(CovergroupDecl {
@@ -1906,6 +2154,61 @@ impl Parser {
         Ok(())
     }
 
+    fn bin_bracket_has_explicit_range(&self) -> bool {
+        let mut depth = 0usize;
+        for token in self.tokens.iter().skip(self.pos + 1) {
+            match token.kind {
+                TokenKind::LBracket | TokenKind::LParen | TokenKind::LBrace => depth += 1,
+                TokenKind::RBracket if depth == 0 => return false,
+                TokenKind::RBracket | TokenKind::RParen | TokenKind::RBrace => {
+                    depth = depth.saturating_sub(1)
+                }
+                TokenKind::DotDotLt | TokenKind::DotDotEq if depth == 0 => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn parse_bin_range(&mut self) -> Result<Expr, CompileError> {
+        let start = self.expect(TokenKind::LBracket)?.span;
+        self.in_bin_spec = false;
+        let parsed = (|| {
+            let lo = if matches!(
+                self.peek_kind(),
+                Some(TokenKind::DotDot | TokenKind::DotDotLt | TokenKind::DotDotEq)
+            ) {
+                None
+            } else {
+                Some(self.parse_expr_bp(9)?)
+            };
+            let end = match self.peek_kind() {
+                Some(TokenKind::DotDot) => None,
+                Some(TokenKind::DotDotLt) => Some(RangeEnd::Exclusive),
+                Some(TokenKind::DotDotEq) => Some(RangeEnd::Inclusive),
+                _ => {
+                    let close = self.expect(TokenKind::RBracket)?.span;
+                    let mut value = lo.expect("a non-range bracket has a value");
+                    value.span = start.merge(close);
+                    return Ok(value);
+                }
+            };
+            self.advance();
+            let hi = if self.check(TokenKind::RBracket) {
+                None
+            } else {
+                Some(self.parse_expr_bp(9)?)
+            };
+            let close = self.expect(TokenKind::RBracket)?.span;
+            Ok(Expr::new(
+                ExprKind::RangeLit { lo, hi, end },
+                start.merge(close),
+            ))
+        })();
+        self.in_bin_spec = true;
+        parsed
+    }
+
     fn parse_cover_item(&mut self) -> Result<CoverItem, CompileError> {
         if self.check(TokenKind::Cross) {
             let start = self.advance().unwrap().span;
@@ -1937,8 +2240,20 @@ impl Parser {
                     // as a bin name verbatim — its source form becomes the
                     // string identifier.
                     let bn = self.expect_bin_name()?;
+                    // Bin names are the coverpoint's members (`cov.cp.bin`,
+                    // report lines); a repeated one is ambiguous, and the
+                    // C++ backend used to emit a duplicate member for it.
+                    if bins.iter().any(|b: &CoverBin| b.name.name == bn.name) {
+                        return Err(CompileError::general(
+                            &format!("duplicate bin `{}` in coverpoint `{}`", bn.name, name.name),
+                            bn.span,
+                        ));
+                    }
                     self.expect(TokenKind::Eq)?;
-                    let spec = self.parse_expr()?;
+                    self.in_bin_spec = true;
+                    let spec = self.parse_expr();
+                    self.in_bin_spec = false;
+                    let spec = spec?;
                     let span = bn.span.merge(spec.span);
                     bins.push(CoverBin {
                         name: bn,
@@ -2155,12 +2470,35 @@ impl Parser {
                         span,
                     });
                 }
-                self.expect(TokenKind::End)?;
-                if self.check_ident("handshake_channel") {
-                    self.advance();
+                // `end handshake_channel [<name>]` (spec.md, bus): the
+                // keyword is required, and an optional closing name must
+                // match and sit on the same line — a signal named on the
+                // next line is the bus's next item, not the closer.
+                let end_tok = self.expect(TokenKind::End)?;
+                let kw_same_line = !self.newline_before_peek(end_tok.span.end_usize());
+                if !(kw_same_line && self.check_ident("handshake_channel")) {
+                    return Err(CompileError::unsupported_syntax(
+                        &format!(
+                            "handshake_channel `{0}` must close with `end handshake_channel` \
+                             or `end handshake_channel {0}`",
+                            h_name.name
+                        ),
+                        &format!("write `end handshake_channel {}`", h_name.name),
+                        end_tok.span,
+                    ));
                 }
-                if self.check_ident(&h_name.name) {
-                    self.advance();
+                let kw_end = self.advance().expect("checked above").span.end_usize();
+                if matches!(self.peek_kind(), Some(TokenKind::Ident(_)))
+                    && !self.newline_before_peek(kw_end)
+                {
+                    let id = self.expect_ident()?;
+                    if id.name != h_name.name {
+                        return Err(CompileError::mismatched_closing(
+                            &h_name.name,
+                            &id.name,
+                            id.span,
+                        ));
+                    }
                 }
                 let span = h_name.span;
                 handshakes.push(HandshakeChannel {
@@ -2897,6 +3235,27 @@ impl Parser {
             Vec::new()
         };
         let end = args.last().map(arg_span).unwrap_or(start);
+        // A scalar integer type has exactly one parameter, its width.
+        // Every consumer reads `args.first()`, so `uint<8, 9>` was accepted
+        // and the trailing argument silently ignored.
+        if matches!(
+            name,
+            BuiltinTy::UInt
+                | BuiltinTy::SInt
+                | BuiltinTy::Bits
+                | BuiltinTy::UIntCap
+                | BuiltinTy::SIntCap
+        ) && args.len() > 1
+        {
+            return Err(CompileError::general(
+                &format!(
+                    "`{}` takes exactly one type argument, its width, but {} were given",
+                    builtin_scalar_spelling(name),
+                    args.len()
+                ),
+                start.merge(end),
+            ));
+        }
         Ok(TypeExpr::Builtin {
             name,
             args,
@@ -2922,26 +3281,32 @@ impl Parser {
         Ok(args)
     }
 
-    /// True if the next token closes a generic — either a plain `>` or the
-    /// first half of a `>>` (lexed as a single `Shr` token from nested
-    /// generics like `queue<uint<32>>`).
+    /// True if the next token closes a generic — either a plain `>`, the
+    /// first half of `>>` (lexed as a single `Shr` token from nested
+    /// generics like `queue<uint<32>>`), or the first half of `>=` at a
+    /// declaration boundary such as `uint<8>=1`.
     fn is_close_angle(&self) -> bool {
-        matches!(self.peek_kind(), Some(TokenKind::Gt) | Some(TokenKind::Shr))
+        matches!(
+            self.peek_kind(),
+            Some(TokenKind::Gt | TokenKind::Shr | TokenKind::Ashr | TokenKind::GtEq)
+        )
     }
 
-    /// Consume a closing `>`. If the next token is `>>` (Shr — produced by
-    /// the lexer when two `>`s sit adjacent), split it: take the first
-    /// `>` and rewrite the remaining position to a fresh `Gt` so the
-    /// outer generic can consume it next.
+    /// Consume one generic close from `>`, `>>`, `>>>`, or `>=`.
+    /// Split off the first character and leave any remainder for the caller.
     fn expect_close_angle(&mut self) -> Result<Span, CompileError> {
         match self.peek_kind() {
             Some(TokenKind::Gt) => Ok(self.advance().unwrap().span),
-            Some(TokenKind::Shr) => {
+            Some(kind @ (TokenKind::Shr | TokenKind::Ashr | TokenKind::GtEq)) => {
                 let span = self.peek_span();
                 let half = Span::new(span.start_usize(), span.start_usize() + 1);
-                // Rewrite this token in place to be a single `>` whose span
-                // covers the second char; do NOT advance past it.
-                self.tokens[self.pos].kind = TokenKind::Gt;
+                // Leave the remaining closing characters for the enclosing
+                // generic (or the initializer after a trailing `=`).
+                self.tokens[self.pos].kind = match kind {
+                    TokenKind::Ashr => TokenKind::Shr,
+                    TokenKind::Shr => TokenKind::Gt,
+                    _ => TokenKind::Eq,
+                };
                 self.tokens[self.pos].span = Span::new(span.start_usize() + 1, span.end_usize());
                 Ok(half)
             }
@@ -3036,7 +3401,37 @@ impl Parser {
         }
     }
 
+    /// End offset of the most recently consumed non-doc token.
+    fn prev_token_end(&self) -> Option<usize> {
+        self.tokens[..self.pos.min(self.tokens.len())]
+            .iter()
+            .rev()
+            .find(|t| !matches!(t.kind, TokenKind::DocOuter(_) | TokenKind::DocInner(_)))
+            .map(|t| t.span.end_usize())
+    }
+
+    /// One statement, which must end at a newline or at the enclosing
+    /// block's `end` / `else` / `elsif` (spec §1 "Statement separation"):
+    /// `let a = 1 let b = 2` on one line is an error, not two statements.
     fn parse_stmt(&mut self) -> Result<Stmt, CompileError> {
+        let stmt = self.parse_stmt_inner()?;
+        let ends_line = match self.prev_token_end() {
+            Some(end) => self.newline_before_peek(end),
+            None => true,
+        };
+        // A same-line `;` gets its own, more specific diagnostic from the
+        // expression parser when the next statement is parsed.
+        if !ends_line && !self.is_block_terminator() && !self.check(TokenKind::Semi) {
+            return Err(CompileError::general(
+                "a statement must end at a newline (or the block's `end`); start the next \
+                 statement on its own line",
+                self.peek_span(),
+            ));
+        }
+        Ok(stmt)
+    }
+
+    fn parse_stmt_inner(&mut self) -> Result<Stmt, CompileError> {
         // Skip stray doc — statements don't carry doc strings here.
         let _ = self.consume_outer_doc();
         let start = self.peek_span();
@@ -3217,8 +3612,15 @@ impl Parser {
                 })
             }
             Some(TokenKind::Return) => {
-                self.advance();
-                if self.is_block_terminator() {
+                let return_span = self.expect(TokenKind::Return)?.span;
+                // Statements are separated by newlines. A bare `return` must
+                // therefore stop at the next line instead of consuming the
+                // following statement as its value. An opening parenthesis
+                // on the same line remains part of a value expression, so
+                // `return (\n    expr\n)` remains valid.
+                let bare =
+                    self.is_block_terminator() || self.newline_before_peek(return_span.end_usize());
+                if bare {
                     Ok(Stmt {
                         kind: StmtKind::Return(None),
                         span: start,
@@ -3530,6 +3932,20 @@ impl Parser {
                         span,
                     })
                 } else {
+                    // An expression statement must do something (spec §1
+                    // "Statement separation"): a pure expression's value is
+                    // discarded, so a stray `[1]` or `(x)` line — e.g. one
+                    // the newline rule split off the previous line — would
+                    // otherwise vanish silently.
+                    if !expr_stmt_has_effect(&lhs) {
+                        return Err(CompileError::general(
+                            "expression statement has no effect: its value is discarded; \
+                             only a call, assignment, send (`<-`) or randomize can stand \
+                             alone as a statement (a call's `(` and an index's `[` must \
+                             start on the same line as the callee)",
+                            lhs.span,
+                        ));
+                    }
                     let span = lhs.span;
                     Ok(Stmt {
                         kind: StmtKind::Expr(lhs),
@@ -3771,11 +4187,38 @@ impl Parser {
             self.expect_ident()?
         };
         self.expect(TokenKind::In)?;
-        let iter = self.parse_expr()?;
+        let first_token = self.pos;
+        let mut iter = self.parse_expr()?;
+        let range_end = match self.peek_kind() {
+            Some(TokenKind::DotDotLt) => Some(RangeEnd::Exclusive),
+            Some(TokenKind::DotDotEq) => Some(RangeEnd::Inclusive),
+            _ => None,
+        };
+        if range_end.is_some() {
+            self.advance();
+            let hi = self.parse_expr_bp(9)?;
+            let span = iter.span.merge(hi.span);
+            iter = Expr::new(
+                ExprKind::RangeLit {
+                    end: None,
+                    lo: Some(iter),
+                    hi: Some(hi),
+                },
+                span,
+            );
+        } else if matches!(&*iter.kind, ExprKind::RangeLit { .. }) {
+            if let Some(token) = self.tokens[first_token..self.pos]
+                .iter()
+                .find(|t| t.kind == TokenKind::DotDot)
+            {
+                self.bare_range_warnings.push(token.span);
+            }
+        }
         let body_start = self.peek_span();
         let stmts = self.parse_stmt_list_until_end()?;
         let end = self.expect_end_anon(TokenKind::For)?;
         Ok(ForStmt {
+            range_end,
             var,
             iter,
             body: self.block(stmts, body_start.merge(end)),
@@ -3784,10 +4227,14 @@ impl Parser {
     }
 
     fn parse_constraint_expr(&mut self) -> Result<Expr, CompileError> {
-        if self.check(TokenKind::For) {
-            return self.parse_foreach_constraint_expr();
-        }
-        self.parse_expr()
+        let previous = std::mem::replace(&mut self.in_constraint, true);
+        let result = if self.check(TokenKind::For) {
+            self.parse_foreach_constraint_expr()
+        } else {
+            self.parse_expr()
+        };
+        self.in_constraint = previous;
+        result
     }
 
     fn parse_randomize_constraint_expr(&mut self) -> Result<Expr, CompileError> {
@@ -4009,6 +4456,42 @@ impl Parser {
     }
 
     fn parse_expr_bp(&mut self, min_bp: u8) -> Result<Expr, CompileError> {
+        self.parse_infix(min_bp, false)
+    }
+
+    /// Older formatter output wrapped the range inside a second pair of brackets.
+    fn parse_sum_index(&mut self) -> Result<Expr, CompileError> {
+        if self.check(TokenKind::LBracket) {
+            self.advance();
+            let index = self.parse_sum_index()?;
+            self.expect(TokenKind::RBracket)?;
+            return Ok(index);
+        }
+        if matches!(
+            self.peek_kind(),
+            Some(TokenKind::DotDot | TokenKind::DotDotEq | TokenKind::DotDotLt)
+        ) {
+            let token = self.advance().unwrap();
+            let end = match token.kind {
+                TokenKind::DotDotEq => Some(RangeEnd::Inclusive),
+                TokenKind::DotDotLt => Some(RangeEnd::Exclusive),
+                _ => {
+                    self.sum_range_warnings.push(token.span);
+                    None
+                }
+            };
+            let hi = if self.check(TokenKind::RBracket) {
+                None
+            } else {
+                Some(self.parse_expr()?)
+            };
+            let span = hi.as_ref().map_or(token.span, |h| token.span.merge(h.span));
+            return Ok(Expr::new(ExprKind::RangeLit { lo: None, hi, end }, span));
+        }
+        self.parse_infix(0, true)
+    }
+
+    fn parse_infix(&mut self, min_bp: u8, sum_index: bool) -> Result<Expr, CompileError> {
         let mut lhs = self.parse_unary()?;
         loop {
             // Treat `>` specially when inside type-arg list context.
@@ -4037,12 +4520,26 @@ impl Parser {
             ) {
                 break;
             }
-            if self.no_angle && matches!(op, TokenKind::Gt | TokenKind::GtEq | TokenKind::Shr) {
+            if self.no_angle && matches!(op, TokenKind::Gt | TokenKind::GtEq | TokenKind::Shr | TokenKind::Ashr) {
                 break;
             }
             // Postfix: `(`, `[`, `.`, `as`, `<-` — handled in parse_postfix already.
             // Here we handle infix operators only.
-            let (l_bp, r_bp, op_kind) = match infix_bp(&op) {
+            let explicit_sum_end = if sum_index {
+                match op {
+                    TokenKind::DotDotLt => Some(RangeEnd::Exclusive),
+                    TokenKind::DotDotEq => Some(RangeEnd::Inclusive),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let precedence = if explicit_sum_end.is_some() {
+                &TokenKind::DotDot
+            } else {
+                &op
+            };
+            let (l_bp, r_bp, op_kind) = match infix_bp(precedence) {
                 Some(x) => x,
                 None => break,
             };
@@ -4050,14 +4547,22 @@ impl Parser {
                 break;
             }
             // `..` produces a range literal rather than a normal binary node.
-            if op == TokenKind::DotDot {
-                self.advance();
-                let rhs = self.parse_expr_bp(r_bp)?;
-                let span = lhs.span.merge(rhs.span);
+            if op == TokenKind::DotDot || explicit_sum_end.is_some() {
+                let span = self.advance().unwrap().span;
+                if sum_index && explicit_sum_end.is_none() {
+                    self.sum_range_warnings.push(span);
+                }
+                let rhs = if sum_index && self.check(TokenKind::RBracket) {
+                    None
+                } else {
+                    Some(self.parse_expr_bp(r_bp)?)
+                };
+                let span = lhs.span.merge(rhs.as_ref().map_or(span, |r| r.span));
                 lhs = Expr::new(
                     ExprKind::RangeLit {
+                        end: explicit_sum_end,
                         lo: Some(lhs),
-                        hi: Some(rhs),
+                        hi: rhs,
                     },
                     span,
                 );
@@ -4193,6 +4698,12 @@ impl Parser {
                 let s = span0.merge(call.span);
                 Ok(Expr::new(ExprKind::ForkCall { call }, s))
             }
+            Some(TokenKind::Ref) => {
+                self.advance();
+                let inner = self.parse_unary()?;
+                let s = span0.merge(inner.span);
+                Ok(Expr::new(ExprKind::Ref(inner), s))
+            }
             _ => self.parse_postfix(),
         }
     }
@@ -4222,6 +4733,7 @@ impl Parser {
     }
 
     fn parse_postfix(&mut self) -> Result<Expr, CompileError> {
+        let start_pos = self.pos;
         let mut e = self.parse_primary()?;
         loop {
             match self.peek_kind() {
@@ -4278,7 +4790,18 @@ impl Parser {
                     if !callable {
                         break;
                     }
+                    // A newline ends the expression before a postfix `(`
+                    // (spec §1 "Statement separation"): the call's `(` must
+                    // sit on the callee's line, so a paren-led statement on
+                    // the next line is never glued on as a call.
+                    if self.newline_before_peek(e.span.end_usize()) {
+                        break;
+                    }
                     self.advance();
+                    let previous = self.sum_argument_start;
+                    let sum = self.in_constraint
+                        && matches!(&*e.kind, ExprKind::Ident(id) if id.name == "sum");
+                    self.sum_argument_start = sum.then_some(self.pos);
                     let mut args = Vec::new();
                     while !self.check(TokenKind::RParen) {
                         args.push(self.parse_call_arg()?);
@@ -4288,14 +4811,26 @@ impl Parser {
                             break;
                         }
                     }
+                    self.sum_argument_start = previous;
                     let close = self.expect(TokenKind::RParen)?.span;
                     let span = e.span.merge(close);
                     e = Expr::new(ExprKind::Call { callee: e, args }, span);
                 }
                 Some(TokenKind::LBracket) => {
+                    // Same rule as the call postfix: an index/slice `[`
+                    // must sit on the indexed expression's line.
+                    if self.newline_before_peek(e.span.end_usize()) {
+                        break;
+                    }
                     self.advance();
                     // Could be `[i]`, `[m:n]`, `[m..n]`. Parse the first expression and check.
-                    let first = self.parse_expr()?;
+                    let sum_index = self.sum_argument_start == Some(start_pos)
+                        && matches!(&*e.kind, ExprKind::Ident(_) | ExprKind::Field { .. });
+                    let first = if sum_index {
+                        self.parse_sum_index()?
+                    } else {
+                        self.parse_expr()?
+                    };
                     if self.check(TokenKind::Colon) {
                         self.advance();
                         let lo = self.parse_expr()?;
@@ -4316,6 +4851,7 @@ impl Parser {
                         let range_span = first.span.merge(hi.span);
                         let range = Expr::new(
                             ExprKind::RangeLit {
+                                end: None,
                                 lo: Some(first),
                                 hi: Some(hi),
                             },
@@ -4412,6 +4948,11 @@ impl Parser {
                 let close = self.expect(TokenKind::RBrace)?.span;
                 Ok(Expr::new(ExprKind::SetLit(items), span0.merge(close)))
             }
+            Some(TokenKind::LBracket)
+                if self.in_bin_spec && self.bin_bracket_has_explicit_range() =>
+            {
+                self.parse_bin_range()
+            }
             Some(TokenKind::LBracket) => {
                 // Bracket-enclosed range literal: `[a..b]`, `[..b]`, `[a..]`,
                 // or `[..]`. The body is parsed via the normal expression path
@@ -4427,7 +4968,11 @@ impl Parser {
                     };
                     let close = self.expect(TokenKind::RBracket)?.span;
                     return Ok(Expr::new(
-                        ExprKind::RangeLit { lo: None, hi },
+                        ExprKind::RangeLit {
+                            end: None,
+                            lo: None,
+                            hi,
+                        },
                         span0.merge(close),
                     ));
                 }
@@ -4577,6 +5122,27 @@ impl Parser {
 /// Longest sized DECIMAL literal that gets sized exactly. Bounds the
 /// quadratic fallback in `significant_bits`; see the check that uses it.
 const MAX_EXACT_DECIMAL_DIGITS: usize = 4096;
+
+/// Whether an expression may stand alone as a statement: a call (including
+/// `fork` calls and `$system` calls), a send, a `randomize(...)`, or such a
+/// form under parentheses or as a ternary arm. Everything else only
+/// computes a value the statement would discard.
+fn expr_stmt_has_effect(e: &Expr) -> bool {
+    match &*e.kind {
+        ExprKind::Call { .. }
+        | ExprKind::ForkCall { .. }
+        | ExprKind::Send { .. }
+        | ExprKind::SystemCall { .. }
+        | ExprKind::Randomize { .. } => true,
+        ExprKind::Paren(inner) => expr_stmt_has_effect(inner),
+        ExprKind::Ternary {
+            then_branch,
+            else_branch,
+            ..
+        } => expr_stmt_has_effect(then_branch) || expr_stmt_has_effect(else_branch),
+        _ => false,
+    }
+}
 
 fn check_decimal_literal(text: &str, span: Span) -> Result<(), CompileError> {
     let digits = text.bytes().filter(|byte| *byte != b'_').count();
@@ -5057,6 +5623,7 @@ fn infix_bp(t: &TokenKind) -> Option<(u8, u8, InfixOp)> {
         // Shifts
         TokenKind::Shl => (26, 27, B(Shl)),
         TokenKind::Shr => (26, 27, B(Shr)),
+        TokenKind::Ashr => (26, 27, B(Ashr)),
         // Additive
         TokenKind::PlusPercent => (28, 29, B(AddWrap)),
         TokenKind::Plus => (28, 29, B(Add)),
@@ -5085,6 +5652,42 @@ mod tests {
     fn empty_file() {
         let f = parse("").unwrap();
         assert!(f.items.is_empty());
+    }
+
+    #[test]
+    fn generic_close_splits_adjacent_assignment() {
+        let src = "const X: uint<8>=1\n";
+        let f = parse(src).expect("compact typed const should parse");
+        let Item::Const(c) = &f.items[0] else {
+            panic!("expected const");
+        };
+        assert_eq!(c.ty.as_ref().unwrap().span(), Span::new(9, 15));
+        assert_eq!(c.value.span, Span::new(17, 18));
+
+        let f = parse(
+            "function make() -> uint<8>\n    let x: uint<8>=1\n    return x\nend function make",
+        )
+        .expect("compact typed let should parse");
+        let Item::Function(function) = &f.items[0] else {
+            panic!("expected function");
+        };
+        let StmtKind::Let(stmt) = &function.body.stmts[0].kind else {
+            panic!("expected let");
+        };
+        assert_eq!(stmt.ty.as_ref().unwrap().span(), Span::new(38, 44));
+        assert_eq!(stmt.value.as_ref().unwrap().span, Span::new(46, 47));
+
+        assert!(parse("const C: bool = 8>=1").is_ok());
+        assert!(parse_type_expr_fragment("queue<uint<32>>").is_ok());
+    }
+
+    #[test]
+    fn block_comments_preserve_following_top_level_item() {
+        for comment in ["/***/", "/* normal **/", "/* first\n second *****/"] {
+            let f = parse(&format!("{comment} const A = 1")).unwrap();
+            assert_eq!(f.items.len(), 1);
+            assert!(matches!(f.items[0], Item::Const(_)));
+        }
     }
 
     #[test]
@@ -5336,5 +5939,272 @@ end bus BusGated"#;
         let p1: Vec<&str> = b1.params.iter().map(|p| p.name.name.as_str()).collect();
         let p2: Vec<&str> = b2.params.iter().map(|p| p.name.name.as_str()).collect();
         assert_eq!(p1, p2, "params must survive round-trip");
+    }
+
+    #[test]
+    fn return_ends_at_newline_but_parenthesized_value_can_continue() {
+        let bare_src =
+            "test T\n    phase p\n        return\n        g()\n    end phase p\nend test T";
+        let bare = parse(bare_src).unwrap();
+        let Item::Test(test) = &bare.items[0] else {
+            panic!("expected test");
+        };
+        let TestItem::Phase(_, phase) = &test.items[0] else {
+            panic!("expected phase");
+        };
+        assert!(matches!(phase.stmts[0].kind, StmtKind::Return(None)));
+        assert!(matches!(phase.stmts[1].kind, StmtKind::Expr(_)));
+
+        for next_stmt in ["(g())", "log(info, \"next\")"] {
+            let source = format!(
+                "test T\n    phase p\n        return\n        {next_stmt}\n    end phase p\nend test T"
+            );
+            let parsed = parse(&source).unwrap();
+            let Item::Test(test) = &parsed.items[0] else {
+                panic!("expected next-statement test");
+            };
+            let TestItem::Phase(_, phase) = &test.items[0] else {
+                panic!("expected next-statement phase");
+            };
+            assert!(matches!(phase.stmts[0].kind, StmtKind::Return(None)));
+            assert_eq!(phase.stmts.len(), 2);
+        }
+
+        let commented = parse(
+            "test T\n    phase p\n        return // keep this bare\n        log(info, \"next\")\n    end phase p\nend test T",
+        )
+        .unwrap();
+        let Item::Test(test) = &commented.items[0] else {
+            panic!("expected commented test");
+        };
+        let TestItem::Phase(_, phase) = &test.items[0] else {
+            panic!("expected commented phase");
+        };
+        assert!(matches!(phase.stmts[0].kind, StmtKind::Return(None)));
+        assert_eq!(phase.stmts.len(), 2);
+
+        let printed = crate::pretty::print(&bare);
+        assert!(printed.contains("        return\n        g()"));
+        let reparsed = parse(&printed).unwrap();
+        let Item::Test(test) = &reparsed.items[0] else {
+            panic!("expected reparsed test");
+        };
+        let TestItem::Phase(_, phase) = &test.items[0] else {
+            panic!("expected reparsed phase");
+        };
+        assert!(matches!(phase.stmts[0].kind, StmtKind::Return(None)));
+        assert!(matches!(phase.stmts[1].kind, StmtKind::Expr(_)));
+
+        let same_line =
+            parse("test T\n    phase p\n        return g()\n    end phase p\nend test T").unwrap();
+        let Item::Test(test) = &same_line.items[0] else {
+            panic!("expected same-line test");
+        };
+        let TestItem::Phase(_, phase) = &test.items[0] else {
+            panic!("expected same-line phase");
+        };
+        assert!(matches!(phase.stmts[0].kind, StmtKind::Return(Some(_))));
+
+        let explicit = parse(
+            "test T\n    phase p\n        return (\n            g()\n        )\n    end phase p\nend test T",
+        )
+        .unwrap();
+        let Item::Test(test) = &explicit.items[0] else {
+            panic!("expected explicit test");
+        };
+        let TestItem::Phase(_, phase) = &test.items[0] else {
+            panic!("expected explicit phase");
+        };
+        assert!(matches!(phase.stmts[0].kind, StmtKind::Return(Some(_))));
+    }
+
+    #[test]
+    fn unnamed_component_function_closer_does_not_consume_following_items() {
+        let src = r#"testbench Tb
+    function first() -> uint<8>
+        return 1
+    end function // the next line starts a field
+    count : uint<8> = 0
+    function second()
+    end function
+end testbench Tb"#;
+        let f = parse(src).expect("unnamed component function closer should end at its line");
+        let Item::Env(component) = &f.items[0] else {
+            panic!("expected testbench component");
+        };
+        let names: Vec<&str> = component
+            .items
+            .iter()
+            .map(|item| match item {
+                ComponentItem::Field(field) => field.name.name.as_str(),
+                ComponentItem::Hookable(method) => method.name.name.as_str(),
+                other => panic!("unexpected component item: {other:?}"),
+            })
+            .collect();
+        assert_eq!(names, ["first", "count", "second"]);
+    }
+
+    #[test]
+    fn named_end_closers_remain_same_line_and_mismatches_are_diagnosed() {
+        let named = parse("function named() -> uint<8>\n    return 1\nend function named")
+            .expect("same-line named closer should remain valid");
+        assert!(matches!(named.items[0], Item::Function(_)));
+
+        let mismatch = parse("function named() -> uint<8>\n    return 1\nend function other")
+            .expect_err("same-line mismatched closer must remain an error");
+        assert!(format!("{mismatch:?}").contains("MismatchedClosing"));
+    }
+
+    #[test]
+    fn shared_named_end_boundary_preserves_following_top_level_function() {
+        let src = r#"function first() -> uint<8>
+    return 1
+end function
+function second() -> uint<8>
+    return 2
+end function second"#;
+        let f = parse(src).expect("both top-level functions should parse");
+        assert_eq!(f.items.len(), 2);
+        assert!(matches!(f.items[0], Item::Function(_)));
+        assert!(matches!(f.items[1], Item::Function(_)));
+    }
+
+    fn component_member_names(src: &str) -> Vec<String> {
+        let f = parse(src).unwrap_or_else(|e| panic!("should parse: {e:?}\n{src}"));
+        let Item::Agent(component) = &f.items[0] else {
+            panic!("expected agent component");
+        };
+        component
+            .items
+            .iter()
+            .map(|item| match item {
+                ComponentItem::Field(field) => field.name.name.clone(),
+                ComponentItem::Hookable(method) => method.name.name.clone(),
+                other => panic!("unexpected component item: {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn component_function_closer_name_must_match() {
+        let ok = "agent Model\n    value : uint<32> = 0\n    function peek() -> uint<32>\n        return value\n    end function peek\n    function poke() -> uint<32>\n        return value\n    end function\nend agent Model";
+        assert_eq!(component_member_names(ok), ["value", "peek", "poke"]);
+
+        let mismatch = parse(&ok.replace("end function peek", "end function other"))
+            .expect_err("a mismatched component function closer must be rejected");
+        assert!(
+            matches!(mismatch, CompileError::MismatchedClosingName { ref expected, ref found, .. }
+                if expected == "peek" && found == "other"),
+            "{mismatch:?}"
+        );
+
+        let wrong_kind = parse(&ok.replace("end function peek", "end agent peek"))
+            .expect_err("a component function closed by another kind must be rejected");
+        assert!(
+            matches!(wrong_kind, CompileError::MismatchedClosingKind { .. }),
+            "{wrong_kind:?}"
+        );
+
+        let bare_name = parse(&ok.replace("end function peek", "end peek"))
+            .expect_err("`end <name>` is the hookable closer, not a function's");
+        let msg = format!("{bare_name}");
+        assert!(
+            msg.contains("component function `peek` must close with `end function`"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn hookable_closer_name_must_match_and_stay_on_its_line() {
+        let ok = "agent Model\n    value : uint<32> = 0\n    hookable a(x: uint<8>)\n        value = 1\n    end\n    hookable b(x: uint<8>)\n        value = 2\n    end b\nend agent Model";
+        // A bare `end` closes `a`; `hookable b` on the next line is the
+        // next member, not swallowed as a closing name.
+        assert_eq!(component_member_names(ok), ["value", "a", "b"]);
+
+        // A bare `end` followed on the next line by a field: the field
+        // name is not the closer.
+        let field_next = "agent Model\n    hookable a(x: uint<8>)\n        x = 1\n    end\n    count : uint<8> = 0\nend agent Model";
+        assert_eq!(component_member_names(field_next), ["a", "count"]);
+
+        let mismatch = parse(&ok.replace("end b\n", "end some_other_name\n"))
+            .expect_err("a mismatched hookable closer must be rejected");
+        assert!(
+            matches!(mismatch, CompileError::MismatchedClosingName { ref expected, ref found, .. }
+                if expected == "b" && found == "some_other_name"),
+            "{mismatch:?}"
+        );
+
+        for closer in ["end function b", "end hookable", "end hookable b"] {
+            let err = parse(&ok.replace("end b\n", &format!("{closer}\n")))
+                .expect_err("only `end` / `end <name>` close a hookable");
+            let msg = format!("{err}");
+            assert!(
+                msg.contains("hookable `b` must close with `end` or `end b`"),
+                "{closer}: {msg}"
+            );
+        }
+    }
+
+    fn bus_items(src: &str) -> (Vec<String>, Vec<String>) {
+        let f = parse(src).unwrap_or_else(|e| panic!("should parse: {e:?}\n{src}"));
+        let Item::Bus(bus) = &f.items[0] else {
+            panic!("expected bus");
+        };
+        (
+            bus.handshakes.iter().map(|h| h.name.name.clone()).collect(),
+            bus.signals.iter().map(|s| s.name.name.clone()).collect(),
+        )
+    }
+
+    #[test]
+    fn handshake_channel_closer_requires_keyword_and_matching_name() {
+        let named = "bus B\n  handshake_channel s: receive kind: valid_ready\n    data: UInt<8>;\n  end handshake_channel s\n  t: in Bool;\nend bus B";
+        assert_eq!(bus_items(named), (vec!["s".into()], vec!["t".into()]));
+
+        // Unnamed closer: a signal on the next line that happens to share
+        // the channel's name is the bus's next item, not the closer.
+        let unnamed_then_s = named.replace(
+            "end handshake_channel s\n  t:",
+            "end handshake_channel\n  s:",
+        );
+        assert_eq!(
+            bus_items(&unnamed_then_s),
+            (vec!["s".into()], vec!["s".into()])
+        );
+
+        for wrong in [
+            "end handshake_channel zz\n  t: in Bool;",
+            "end handshake_channel zz: in Bool;",
+        ] {
+            let src = named.replace("end handshake_channel s\n  t: in Bool;", wrong);
+            let err = parse(&src).expect_err("a mismatched channel closer must be rejected");
+            assert!(
+                matches!(err, CompileError::MismatchedClosingName { ref expected, ref found, .. }
+                    if expected == "s" && found == "zz"),
+                "{wrong}: {err:?}"
+            );
+        }
+
+        for bare in ["end\n  t: in Bool;", "end s\n  t: in Bool;"] {
+            let src = named.replace("end handshake_channel s\n  t: in Bool;", bare);
+            let err = parse(&src).expect_err("the `handshake_channel` keyword is required");
+            let msg = format!("{err}");
+            assert!(
+                msg.contains("handshake_channel `s` must close with `end handshake_channel`"),
+                "{bare}: {msg}"
+            );
+        }
+    }
+}
+
+/// The source keyword of a scalar integer builtin type, for diagnostics.
+fn builtin_scalar_spelling(name: BuiltinTy) -> &'static str {
+    match name {
+        BuiltinTy::UInt => "uint",
+        BuiltinTy::SInt => "sint",
+        BuiltinTy::Bits => "bits",
+        BuiltinTy::UIntCap => "UInt",
+        BuiltinTy::SIntCap => "SInt",
+        _ => "type",
     }
 }

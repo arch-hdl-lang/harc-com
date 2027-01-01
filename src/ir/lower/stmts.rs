@@ -1,7 +1,7 @@
 //! Statement lowering — one IR form per AST construct (design doc
 //! §"Statements within a run / check / transactor body").
 
-use super::{not_implemented, unsupported, FuncBuilder, LowerError, V1Status};
+use super::{not_implemented, FuncBuilder, LowerError, V1Status};
 use crate::ast::{
     BuiltinTy, CallArg, Expr as AstExpr, ExprKind, Ident, Stmt as AstStmt, StmtKind, TypeArg,
     TypeExpr,
@@ -20,17 +20,19 @@ fn resolve_statement_method_hook_target(
     let Some(raw) = super::strict_method_hook_path(&h.event) else {
         return Ok(None);
     };
-    let segs: &[String] = if raw.len() >= 2
+    let explicit_tb = raw.len() >= 2
         && Some(raw[0].as_str()) == b.ctx.tb_field.as_deref()
         && (b.ctx.transactor_fields.contains_key(&raw[1])
-            || b.ctx.component_fields.contains_key(&raw[1]))
-    {
-        &raw[1..]
-    } else {
-        &raw
-    };
+            || b.ctx.component_fields.contains_key(&raw[1]));
+    let segs = if explicit_tb { &raw[1..] } else { &raw };
     if segs.len() < 2 {
         return Ok(None);
+    }
+    if !explicit_tb && b.lookup(&segs[0]).is_some() {
+        return Err(LowerError::Invalid(format!(
+            "method-hook registration through local `{}` is not supported; the receiver must be test-owned",
+            segs[0]
+        )));
     }
     let receiver = &segs[..segs.len() - 1];
     let method = segs.last().expect("hook path has method").clone();
@@ -152,9 +154,187 @@ fn is_non_positive_period_literal(e: &AstExpr) -> bool {
     }
 }
 
+/// Name resolution scope for the randomize-site signedness walk.
+#[derive(Clone)]
+struct ConstraintScope<'a> {
+    record_id: crate::ir::RecordId,
+    /// The randomize target's name (`""` for record-level `keep`s).
+    target_name: &'a str,
+    /// `foreach` variables in scope, with their element type.
+    bound: Vec<(String, Option<IrType>)>,
+    /// Whether visible locals resolve (a `with` body), or only the record.
+    locals: bool,
+}
+
 impl FuncBuilder<'_> {
+    pub(crate) fn source_bindings(
+        &self,
+        expression: &AstExpr,
+    ) -> std::collections::BTreeMap<String, crate::ir::LocalId> {
+        // Only the scalar syntax accepted by the sizing adapter needs name
+        // bindings. Unsupported syntax remains unresolved, not guessed. Walk
+        // the expression rather than copying an ever-growing local scope.
+        fn names(e: &crate::ast::Expr, out: &mut Vec<String>) {
+            match &*e.kind {
+                ExprKind::Ident(id) => out.push(id.name.clone()),
+                ExprKind::Paren(e)
+                | ExprKind::Unary { expr: e, .. }
+                | ExprKind::Cast { expr: e, .. } => names(e, out),
+                ExprKind::Binary { lhs, rhs, .. } => {
+                    names(lhs, out);
+                    names(rhs, out);
+                }
+                ExprKind::Ternary {
+                    cond,
+                    then_branch,
+                    else_branch,
+                } => {
+                    names(cond, out);
+                    names(then_branch, out);
+                    names(else_branch, out);
+                }
+                ExprKind::Call { callee, args } => {
+                    names(callee, out);
+                    for arg in args { if let crate::ast::CallArg::Expr(e) = arg { names(e, out); } }
+                }
+                ExprKind::Field { target, .. } => names(target, out),
+                ExprKind::Index { target, index } => { names(target,out); names(index,out); }
+                _ => {}
+            }
+        }
+        let mut referenced = Vec::new();
+        names(expression, &mut referenced);
+        referenced
+            .into_iter()
+            .filter_map(|name| self.lookup(&name).map(|id| (name, id)))
+            .collect()
+    }
+
+    pub(crate) fn source_ports(&self, expression: &AstExpr) -> std::collections::BTreeMap<String, crate::ir::PortRef> {
+        fn walk(b: &FuncBuilder<'_>, e: &AstExpr, out: &mut std::collections::BTreeMap<String, crate::ir::PortRef>) {
+            if let ExprKind::Index { target, index } = e.kind.as_ref() {
+                if let Ok(Some(mut port)) = b.as_port_ref(target) {
+                    if let Some(key) = crate::ir::integer_source::port_key(target) {
+                        port.lane = Some(crate::ir::LaneIndex::Const(0));
+                        out.insert(format!("{key}[]"), port);
+                    }
+                    walk(b, index, out);
+                    return;
+                }
+            }
+            if let Ok(Some(port)) = b.as_port_ref(e) {
+                if let Some(key) = crate::ir::integer_source::port_key(e) { out.insert(key, port); }
+                return;
+            }
+            match e.kind.as_ref() {
+                ExprKind::Paren(e) | ExprKind::Unary { expr:e, .. } | ExprKind::Cast { expr:e, .. } => walk(b,e,out),
+                ExprKind::Binary { lhs,rhs,.. } => { walk(b,lhs,out); walk(b,rhs,out); }
+                ExprKind::Ternary { cond,then_branch,else_branch } => { walk(b,cond,out); walk(b,then_branch,out); walk(b,else_branch,out); }
+                ExprKind::Call { callee,args } => {
+                    if let ExprKind::Field { target,.. } = callee.kind.as_ref() { walk(b,target,out); }
+                    for arg in args { if let crate::ast::CallArg::Expr(e) = arg { walk(b,e,out); } }
+                }
+                _ => {}
+            }
+        }
+        let mut out = std::collections::BTreeMap::new();
+        walk(self, expression, &mut out);
+        out
+    }
+
     pub(crate) fn lower_stmt(&mut self, s: &AstStmt) -> Result<(), LowerError> {
+        // Capture source names before lowering introduces temporaries or a
+        // declaration shadows an existing name. lookup enforces inline fences.
+        let source = match &s.kind {
+            StmtKind::Let(l) => Some((
+                l.value.clone(),
+                Some(l.name.name.clone()),
+                None,
+                Some(l.ty.is_some()),
+            )),
+            StmtKind::Assign { target, value } => match &*target.kind {
+                ExprKind::Ident(name) => self
+                    .lookup(&name.name)
+                    .map(|id| (Some(value.clone()), None, Some(id), None)),
+                _ => None,
+            },
+            StmtKind::Return(Some(value)) if self.inline_frames.is_empty() => self
+                .helper_ret
+                .map(|id| (Some(value.clone()), None, Some(id), None)),
+            _ => None,
+        };
+        let write_source = match &s.kind {
+            StmtKind::Assign { target, value } if self.as_port_ref(target)?.is_some()
+                || matches!(target.kind.as_ref(), ExprKind::Index { target, .. } if self.as_port_ref(target)?.is_some()) =>
+                Some((value.clone(), self.source_bindings(value), self.source_ports(value))),
+            _ => None,
+        };
+        let ports = source.as_ref().and_then(|(e,..)| e.as_ref()).map(|e| self.source_ports(e)).unwrap_or_default();
+        let bindings = source.as_ref().map(|(expression, ..)| {
+            expression
+                .as_ref()
+                .map(|e| self.source_bindings(e))
+                .unwrap_or_default()
+        });
+        let old_lengths: Vec<_> = if source.is_some() || write_source.is_some() {
+            self.blocks.iter().map(|b| b.stmts.len()).collect()
+        } else {
+            Vec::new()
+        };
         let result = self.lower_stmt_inner(s);
+        if result.is_ok() {
+            if let Some((expression, declared_name, existing, declaration)) = source {
+                let destination = declared_name
+                    .as_deref()
+                    .and_then(|name| self.lookup(name))
+                    .or(existing);
+                if let Some(destination) = destination {
+                    let mut sites = Vec::new();
+                    for (block, body) in self.blocks.iter().enumerate() {
+                        for (statement, stmt) in body
+                            .stmts
+                            .iter()
+                            .enumerate()
+                            .skip(old_lengths.get(block).copied().unwrap_or(0))
+                        {
+                            if matches!(stmt, Stmt::Assign(id, _) | Stmt::DutRead(id, _) if *id == destination) {
+                                sites.push((block, statement));
+                            }
+                        }
+                    }
+                    // Multiple stores can arise from expanded constructs; do
+                    // not guess which one corresponds to the source expression.
+                    if let [(block, statement)] = sites.as_slice() {
+                        self.assignment_sources.push(crate::ir::AssignmentSource {
+                            source_id: self.current_source_id,
+                            ports,
+                            block: crate::ir::BlockId(*block as u32),
+                            statement: *statement,
+                            destination,
+                            expression,
+                            bindings: bindings.unwrap_or_default(),
+                            declaration,
+                        });
+                    }
+                }
+            }
+        }
+        if result.is_ok() {
+            if let Some((expression, bindings, ports)) = write_source {
+                let mut sites = Vec::new();
+                for (block, body) in self.blocks.iter().enumerate() {
+                    for (statement, stmt) in body.stmts.iter().enumerate().skip(old_lengths.get(block).copied().unwrap_or(0)) {
+                        if matches!(stmt, Stmt::DutWrite(..)) { sites.push((block,statement)); }
+                    }
+                }
+                if let [(block,statement)] = sites.as_slice() {
+                    self.write_sources.push(crate::ir::ConditionSource {
+                        source_id: self.current_source_id,
+                        block: crate::ir::BlockId(*block as u32), statement:Some(*statement), expression, bindings, ports,
+                    });
+                }
+            }
+        }
         if result.is_err() {
             self.record_error_span(s.span);
         }
@@ -208,10 +388,9 @@ impl FuncBuilder<'_> {
                         ));
                     }
                     if !self.ctx.allow_scheduler_time_waits {
-                        return Err(unsupported(
-                            "wall-clock `wait <time>` in this context",
-                            "only test-scoped run/check, hook, component, and \
-                             transactor method bodies can capture scheduler time",
+                        return Err(LowerError::Invalid(
+                            "internal error: a scheduler-time wait reached a non-runtime lowering context"
+                                .to_string(),
                         ));
                     }
                     let ps = super::time_literal_to_ps(s).map_err(LowerError::Invalid)?;
@@ -293,7 +472,10 @@ impl FuncBuilder<'_> {
             // v1's `after` emit never special-cased a time literal).
             StmtKind::After { duration, body, .. } => {
                 self.lower_wait_cycles(duration, None)?;
-                self.lower_block_stmts(body)
+                self.push_scope();
+                let result = self.lower_block_stmts(body);
+                self.pop_scope();
+                result
             }
             // ── Explicit unsupported stubs (MVP) ────────────────────
             StmtKind::Randomize {
@@ -391,7 +573,7 @@ impl FuncBuilder<'_> {
                 if let ExprKind::Call { callee, args } = &*e.kind {
                     if let ExprKind::Ident(id) = &*callee.kind {
                         if let Some(phase) =
-                            crate::codegen::cpp_tb::tb_lifecycle_marker_phase(&id.name)
+                            crate::codegen::source_transform::tb_lifecycle_marker_phase(&id.name)
                         {
                             if !args.is_empty() {
                                 return Err(LowerError::Invalid(format!(
@@ -860,7 +1042,15 @@ impl FuncBuilder<'_> {
                                 // (already evaluated); pure calls keep
                                 // the `Expr::Call` in a discard temp so
                                 // the C++ call survives, mirroring v1.
+                                let void_pure = self
+                                    .helpers
+                                    .get(&id.name)
+                                    .is_some_and(|entry| entry.pure && entry.decl.return_ty.is_none());
                                 let val = self.lower_helper_call(&id.name, args)?;
+                                if void_pure {
+                                    self.push(Stmt::HelperCall { call: val });
+                                    return Ok(());
+                                }
                                 if !matches!(val, crate::ir::Expr::Local(_)) {
                                     let val = self.hoist_ports(val);
                                     let t = self.fresh_temp();
@@ -868,7 +1058,18 @@ impl FuncBuilder<'_> {
                                 }
                                 return Ok(());
                             }
-                            format!("helper call `{}(...)`", id.name)
+                            // A bare unresolved call is not a TB-IR-only gap:
+                            // v1 passes the name straight through to C++,
+                            // where an omitted cross-file helper or an illegal
+                            // attempt to capture a sibling testbench method is
+                            // undeclared. Keep field calls on the ordinary
+                            // Unsupported path below because several of those
+                            // still have working v1 implementations.
+                            return Err(not_implemented(
+                                &format!("unresolved helper call `{}(...)`", id.name),
+                                "v1 accepts the source but emits a call to an undeclared C++ function",
+                                V1Status::EmitsUncompilable,
+                            ));
                         }
                         ExprKind::Field { name, .. } => {
                             format!("method call `.{}(...)`", name.name)
@@ -889,7 +1090,12 @@ impl FuncBuilder<'_> {
                         return Ok(());
                     }
                 };
-                Err(unsupported(&what, ""))
+                Err(not_implemented(
+                    &what,
+                    "v1 emits the unresolved statement expression verbatim; the generated C++ \
+                     either names no callable member or discards a source construct it cannot type",
+                    V1Status::EmitsUncompilable,
+                ))
             }
         }
     }
@@ -906,9 +1112,11 @@ impl FuncBuilder<'_> {
         clock: Option<&crate::ast::Ident>,
     ) -> Result<(), LowerError> {
         if self.in_transactor_method && clock.is_some() {
-            return Err(unsupported(
+            return Err(not_implemented(
                 "`wait N cycles on <clock>` inside a transactor method",
-                "method bodies run synchronously and know no test clocks",
+                "method bodies run synchronously and know no test clocks; v1 emits a named-clock \
+                 suspension from the synchronous method lambda and the generated C++ cannot compile",
+                V1Status::EmitsUncompilable,
             ));
         }
         let clock = match clock {
@@ -934,8 +1142,11 @@ impl FuncBuilder<'_> {
         };
         let n = self.lower_expr_no_ports(duration)?;
         self.validate_numeric_expr(&n, "wait cycle count")?;
-        // A wide cycle count lowers: the emitter narrows it to the
-        // `uint32_t` the terminator takes.
+        if matches!(n, Expr::Literal { value: 0, .. }) {
+            return Ok(());
+        }
+        // A wide cycle count lowers: the emitter saturates it to the
+        // `uint32_t` limit the terminator takes.
         //
         // This USED to be refused, on the grounds that a wide operand
         // reaches the count through `HarcWide`'s two implicit
@@ -944,10 +1155,8 @@ impl FuncBuilder<'_> {
         // and harc#647's `wait sb.wide cycles` runs. Refusing it made
         // TB-IR lower LESS than v1, the wrong direction (harc#662).
         //
-        // The count IS narrowed, so a value past 2^32 cycles does not
-        // mean what it says. That is worth a diagnostic one day, but a
-        // `not_implemented` refusal is not it: `wait 2 cycles` and
-        // `wait n cycles` must not differ in whether they compile.
+        // Counts past the runtime carrier are saturated rather than
+        // modulo-cast: a 2^32-cycle wait must not silently become zero.
         let next = self.new_block();
         // Plain waits inside an inlined helper / testbench-method body
         // take v1's synchronous lambda path (no coroutine yield) — see
@@ -988,15 +1197,17 @@ impl FuncBuilder<'_> {
     }
 
     fn lower_let(&mut self, l: &crate::ast::LetStmt) -> Result<(), LowerError> {
+        super::exprs::reject_untyped_literal_let(l, &self.ctx.consts)?;
         if super::helpers::is_nested_string_type(l.ty.as_ref()) {
             if let Some(ty) = &l.ty {
                 self.record_error_span(match ty {
                     TypeExpr::Named { span, .. } | TypeExpr::Builtin { span, .. } => *span,
                 });
             }
-            return Err(unsupported(
+            return Err(super::not_implemented(
                 &format!("local `{}` whose type contains `String`", l.name.name),
-                "String containers and aggregates are not supported; use exact top-level `String` for an ephemeral local",
+                "String containers and aggregates are not supported; v1 erases nested String leaves to `uint64_t` in ephemeral storage",
+                super::V1Status::SilentlyMisLowers,
             ));
         }
         if !l.probes.is_empty() {
@@ -1246,6 +1457,10 @@ impl FuncBuilder<'_> {
                     .position(|candidate| candidate.name == name)
                     .map(|index| crate::ir::ComponentId(index as u32))
             }) {
+                super::components::reject_component_generic_args(
+                    l.ty.as_ref(),
+                    &format!("`let {}`", l.name.name),
+                )?;
                 if let Some(value) = &l.value {
                     if mode.is_some() {
                         return Err(LowerError::Invalid(format!(
@@ -1269,6 +1484,17 @@ impl FuncBuilder<'_> {
                     }
                     let id = self.declare(&l.name.name);
                     self.set_local_type(id, IrType::Component(component));
+                    // Component assignment copies user state only; runtime
+                    // callback vectors belong to the destination instance.
+                    // Install that destination graph before applying the
+                    // source snapshot whenever this component's local
+                    // runtime surface is supported.
+                    self.component_local_modes.insert(id, None);
+                    self.push(Stmt::ComponentInit {
+                        local: id,
+                        component,
+                        mode: None,
+                    });
                     self.push(Stmt::Assign(id, Expr::ComponentValue { base }));
                     return Ok(());
                 }
@@ -1290,19 +1516,6 @@ impl FuncBuilder<'_> {
                         l.name.name
                     ))
                 })?;
-                if let Some(detail) =
-                    crate::ir::component_local_runtime_requirement(&self.ctx.components, component)
-                {
-                    return Err(unsupported(
-                        &format!(
-                            "default-constructed component local `{}` of type `{}`",
-                            l.name.name, self.ctx.components[component.index()].name
-                        ),
-                        format!(
-                            "v1 installs per-instance runtime infrastructure for {detail}; TB-IR component locals currently support state and method-only component trees"
-                        ),
-                    ));
-                }
                 let id = self.declare(&l.name.name);
                 self.set_local_type(id, IrType::Component(component));
                 self.component_local_modes.insert(id, instance_mode);
@@ -1386,13 +1599,16 @@ impl FuncBuilder<'_> {
             // A typed declaration that did not match any supported type
             // above is not an inert placeholder. Keep the subset boundary:
             // dropping it could also drop semantic registration (for
-            // example, a covergroup-typed local).
-            return Err(unsupported(
+            // example, an unknown aggregate-typed local).
+            return Err(not_implemented(
                 &format!(
                     "uninitialized `let {}` without a supported scalar, record, event, or fixed-vector type",
                     l.name.name
                 ),
-                "use a supported explicit type or give the declaration an initializer",
+                "use a supported explicit type or give the declaration an initializer; v1 \
+                 erases unsupported local types to a scalar carrier, so the declaration does \
+                 not retain the source type",
+                V1Status::SilentlyMisLowers,
             ));
         };
         // Explicit scalar bit-width of the declaration, tracked on
@@ -1505,20 +1721,27 @@ impl FuncBuilder<'_> {
                 return Ok(());
             }
         }
+        // RAL reads type their local like any typed `let`: the annotation,
+        // checked against the read's value type, or that value type.
+        let ral_dest = super::regblock::RalLetDest {
+            name: &l.name.name,
+            declared: declared_scalar_ty.clone(),
+            declared_width,
+        };
         // RAL passive record read: `let v = regs.record_read(addr)`.
-        if self.try_lower_record_read_let(&l.name.name, value)? {
+        if self.try_lower_record_read_let(&ral_dest, value)? {
             return Ok(());
         }
         // RAL frontdoor register-level read: `let v = regs.NAME`.
-        if self.try_lower_regblock_read_let(&l.name.name, value)? {
+        if self.try_lower_regblock_read_let(&ral_dest, value)? {
             return Ok(());
         }
         // RAL frontdoor field-level read: `let v = regs.REG.FIELD`.
-        if self.try_lower_regblock_subfield_read_let(&l.name.name, value)? {
+        if self.try_lower_regblock_subfield_read_let(&ral_dest, value)? {
             return Ok(());
         }
         // RAL addrmap read: `let v = chip.inst.REG[.FIELD]`.
-        if self.try_lower_addrmap_read_let(&l.name.name, value)? {
+        if self.try_lower_addrmap_read_let(&ral_dest, value)? {
             return Ok(());
         }
         // Any other regblock-binding access in `let`-RHS position
@@ -1638,9 +1861,20 @@ impl FuncBuilder<'_> {
             };
             if let Some(declared) = declared_fixed {
                 if &declared != ret {
+                    // Name what the value actually comes from: this path
+                    // also sees a plain vector local, not only a helper.
+                    let (what, source) = if matches!(
+                        &*super::exprs::unparen_expr(value).kind,
+                        ExprKind::Call { .. }
+                    ) {
+                        ("the helper return", "the helper returns a value that")
+                    } else {
+                        ("its initializer", "the initializer")
+                    };
                     return Err(LowerError::Invalid(format!(
-                        "`let {}` fixed-vector annotation does not match the helper return",
-                        l.name.name
+                        "`let {}` fixed-vector annotation does not match {what}: {}",
+                        l.name.name,
+                        super::exprs::fixed_vec_mismatch_detail(&declared, ret, source)
                     )));
                 }
             } else if l.ty.is_some() {
@@ -1733,6 +1967,13 @@ impl FuncBuilder<'_> {
         let wide_scalar_ty = self
             .host_state_scalar_type(&e)
             .filter(|t| matches!(t, IrType::UInt(Some(w)) | IrType::SInt(Some(w)) if *w > 64));
+        // Owner decision D2: an untyped `let` of a composed expression
+        // infers the ARCH result type (`let c = a + 1` is `uint<9>`).
+        let arch_scalar_ty = if l.ty.is_none() {
+            self.arch_inferred_type(&e)
+        } else {
+            None
+        };
         // v1 declares a non-call untyped let as `int64_t`, even when a
         // newly admitted sized literal makes the RHS wider than 64 bits.
         // TBIR would otherwise infer the wide carrier and preserve bits that
@@ -1802,6 +2043,7 @@ impl FuncBuilder<'_> {
             .or(helper_seq_ty)
             .or(sequence_ty)
             .or(declared_scalar_ty)
+            .or(arch_scalar_ty)
             .or(queue_query_ty)
             .or(wide_scalar_ty)
             .or(signed_scalar_ty)
@@ -1818,7 +2060,9 @@ impl FuncBuilder<'_> {
             self.record_error_span(value.span);
             return Err(error);
         }
-        self.check_scalar_assign_width(id, &e, &l.name.name)?;
+        // An untyped `let` has no declared slot: its type is inferred, so
+        // the D2 result-width rule does not judge its initializer.
+        self.check_scalar_assign_width(id, &e, &l.name.name, l.ty.is_some())?;
         self.push(Stmt::Assign(id, e));
         Ok(())
     }
@@ -1849,7 +2093,7 @@ impl FuncBuilder<'_> {
 
         if let (Some(expected), Some(actual)) = (declared_ty.as_ref(), source_ty.as_ref()) {
             if !queue_scalar_assignment_compatible(expected, actual) {
-                self.check_scalar_assign_width(id, &Expr::Port(port.clone()), name)?;
+                self.check_scalar_assign_width(id, &Expr::Port(port.clone()), name, true)?;
                 return Err(LowerError::Invalid(format!(
                     "`let {name}` is declared {expected:?}, but the DUT signal has type {actual:?}"
                 )));
@@ -2070,6 +2314,7 @@ impl FuncBuilder<'_> {
         dest: crate::ir::LocalId,
         e: &Expr,
         name: &str,
+        judge_result_width: bool,
     ) -> Result<(), LowerError> {
         // Signedness, not just width: invariant 15's `assign_compatible`
         // also requires the two to agree, so `let s : sint<8> = a +% b`
@@ -2080,17 +2325,55 @@ impl FuncBuilder<'_> {
             IrType::SInt(Some(w)) => (*w, true),
             _ => return Ok(()),
         };
+        // Experimental SV uses source-typed context sizing and explicit store
+        // conversions. Only supported scalar local storage is deferred; fields,
+        // containers and nonintegral assignments retain their existing checks.
+        if self.ctx.sv_semantics
+            && dw <= 128
+            && (super::exprs::expr_is_untyped_literal(e)
+                || matches!(
+                    self.scalar_assignment_type(e),
+                    Some(IrType::UInt(_) | IrType::SInt(_) | IrType::Bool)
+                ))
+        {
+            return Ok(());
+        }
+        // An untyped literal value (a wide literal or untyped constant
+        // included) is judged only by strict fit, not by a manufactured
+        // `uint<bits>` signedness.
+        if super::exprs::expr_is_untyped_literal(e) {
+            return self.check_literal_store_fits(
+                e,
+                &self.local_type(dest).clone(),
+                &format!("`{name}`"),
+            );
+        }
         // `scalar_assignment_type` bottoms out on
         // `host_state_scalar_type`, so this now sees a FIELD source
         // too. `expr_type` answered `None` for those, and while a field
         // could not exceed 64 bits both sides were `uint64_t` anyway;
         // once they could, `a : uint<160> = b : uint<256>` lowered into
         // `HarcWide<5> = HarcWide<8>`, which has no `operator=`.
-        let (aw, a_signed) = match self.scalar_assignment_type(e) {
-            Some(IrType::UInt(Some(w))) => (w, false),
-            Some(IrType::SInt(Some(w))) => (w, true),
-            _ => return Ok(()),
-        };
+        if judge_result_width {
+            self.check_arch_result_width(e, dw, &format!("`{name}`"))?;
+        }
+        let (aw, a_signed) =
+            match self
+                .arch_composed_type(e)
+                .or(match self.scalar_assignment_type(e) {
+                    Some(IrType::UInt(Some(w))) => Some((w, false)),
+                    Some(IrType::SInt(Some(w))) => Some((w, true)),
+                    _ => None,
+                }) {
+                Some(shape) => shape,
+                None => {
+                    return self.check_literal_store_fits(
+                        e,
+                        &self.local_type(dest).clone(),
+                        &format!("`{name}`"),
+                    )
+                }
+            };
         if a_signed != d_signed {
             let (article, from, to) = if a_signed {
                 ("a", "signed", "unsigned")
@@ -2112,7 +2395,71 @@ impl FuncBuilder<'_> {
                  declaration to {aw} bits."
             )));
         }
-        Ok(())
+        self.check_literal_store_fits(e, &self.local_type(dest).clone(), &format!("`{name}`"))
+    }
+
+    /// Owner decision D2 (R16 hunt 1): an arithmetic result carries its
+    /// ARCH-style static width (`uint<8> + 1` is 9 bits), and storing it
+    /// into a narrower typed slot is the ordinary narrowing error.
+    /// `what` names the destination as it should read in the message.
+    /// Strict fit (owner decision, R16 review): an untyped literal value
+    /// stored into a typed slot must fit it exactly — `let x : uint<8> =
+    /// -1`, `let s : sint<8> = 0xFF` and `let u : uint<32> = ~0` are errors,
+    /// exactly as the same `const` declarations are.
+    pub(super) fn check_literal_store_fits(
+        &self,
+        e: &Expr,
+        dest: &IrType,
+        what: &str,
+    ) -> Result<(), LowerError> {
+        let (IrType::UInt(Some(w)) | IrType::SInt(Some(w))) = dest else {
+            return Ok(());
+        };
+        let signed = matches!(dest, IrType::SInt(_));
+        match super::exprs::untyped_literal_misfit(e, *w, signed)
+            .map_err(|detail| LowerError::Invalid(format!("{what}: {detail}")))?
+        {
+            Some(v) => Err(LowerError::Invalid(format!(
+                "the untyped literal value {v} ({}) does not fit {what}, declared \
+                 {}. An untyped literal must fit its destination exactly — write the intended \
+                 value (e.g. a hex literal), or convert explicitly with `as {}<{w}>`.",
+                super::exprs::literal_width_spelling(&v),
+                super::exprs::scalar_range_spelling(*w, signed),
+                if signed { "sint" } else { "uint" },
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    pub(super) fn check_arch_result_width(
+        &self,
+        e: &Expr,
+        dest_width: u32,
+        what: &str,
+    ) -> Result<(), LowerError> {
+        // Only a composed result can widen; a plain leaf's width is its
+        // declared one, which the ordinary narrowing check already judges
+        // with its own wording.
+        if !matches!(e, Expr::Binary(..) | Expr::Unary(..) | Expr::Ternary(..)) {
+            return Ok(());
+        }
+        let Some(rw) = self.arch_result_width(e) else {
+            return Ok(());
+        };
+        if rw <= dest_width {
+            return Ok(());
+        }
+        let wrap = if dest_width <= 64 {
+            "a wrapping operator (`+%`, `-%`, `*%`), "
+        } else {
+            ""
+        };
+        Err(LowerError::Invalid(format!(
+            "assignment to {what}, declared {dest_width} bits, narrows: the result \
+                 widens to {rw} bits (`+`/`-` add one bit to the wider operand, `*` sums \
+                 the operand widths). Widths must not shrink implicitly — use {wrap}\
+                 `.trunc<{dest_width}>()`, or widen the declaration to {rw} bits."
+        )))
     }
 
     /// Refuse a WIDE value assigned into a narrower wide slot.
@@ -2444,6 +2791,12 @@ impl FuncBuilder<'_> {
         let crate::ir::QueueElem::Scalar { ty: expected } = elem else {
             return Ok(());
         };
+        if super::exprs::expr_is_untyped_literal(value) {
+            return self.check_literal_store_fits(value, expected, what);
+        }
+        if let IrType::UInt(Some(dest_width)) | IrType::SInt(Some(dest_width)) = expected {
+            self.check_arch_result_width(value, *dest_width, what)?;
+        }
         let actual = match value {
             crate::ir::Expr::Literal {
                 value,
@@ -2452,10 +2805,10 @@ impl FuncBuilder<'_> {
             _ => self.scalar_assignment_type(value),
         };
         let Some(actual) = actual else {
-            return Ok(());
+            return self.check_literal_store_fits(value, expected, what);
         };
         if queue_scalar_assignment_compatible(expected, &actual) {
-            return Ok(());
+            return self.check_literal_store_fits(value, expected, what);
         }
 
         let scalar_shape = |ty: &IrType| match ty {
@@ -2509,18 +2862,86 @@ impl FuncBuilder<'_> {
     ///
     /// `what` is rendered verbatim and names the destination
     /// ("scoreboard field `narrow`", "component field `state.value`").
-    fn check_owner_scalar_field_write(
+    pub(super) fn check_owner_scalar_field_write(
         &self,
         value: &crate::ir::Expr,
         expected: &IrType,
         what: &str,
     ) -> Result<(), LowerError> {
+        if super::exprs::expr_is_untyped_literal(value) {
+            return self.check_literal_store_fits(value, expected, what);
+        }
+        if let IrType::UInt(Some(dw)) | IrType::SInt(Some(dw)) = expected {
+            self.check_arch_result_width(value, *dw, what)?;
+        }
+        self.check_owner_scalar_field_write_declared(value, expected, what)?;
+        self.check_literal_store_fits(value, expected, what)
+    }
+
+    /// aggregates-1 (R16 hunt 1): a scalar write into a declared-type
+    /// slot of an aggregate — a record or transaction field, a `Vec`
+    /// element — gets the same signedness/narrowing rules as a typed
+    /// `let`. These slots used to accept `r.h = a` for a `uint<16>` `a`
+    /// into a `uint<8>` field, or a `sint` into a `uint` field, silently.
+    fn check_aggregate_scalar_slot_write(
+        &self,
+        value: &crate::ir::Expr,
+        slot: &IrType,
+        what: &str,
+    ) -> Result<(), LowerError> {
+        if !matches!(slot, IrType::UInt(_) | IrType::SInt(_)) {
+            return Ok(());
+        }
+        if super::exprs::expr_is_untyped_literal(value) {
+            return self.check_literal_store_fits(value, slot, what);
+        }
+        if let IrType::UInt(Some(dw)) | IrType::SInt(Some(dw)) = slot {
+            self.check_arch_result_width(value, *dw, what)?;
+        }
+        self.check_owner_scalar_field_write_declared(value, slot, what)?;
+        self.check_literal_store_fits(value, slot, what)
+    }
+
+    fn check_owner_scalar_field_write_declared(
+        &self,
+        value: &crate::ir::Expr,
+        expected: &IrType,
+        what: &str,
+    ) -> Result<(), LowerError> {
+        // A non-negative untyped literal into a SIGNED field takes the
+        // field's signedness, as it does for a typed `let`; it only has to
+        // fit the field's non-negative range. Typing it as `uint<bits>`
+        // refused every such write with a meaningless `as sint<bits>` hint
+        // (components-2).
+        if let (
+            crate::ir::Expr::Literal {
+                value: lit,
+                ty: IrType::Unknown,
+            },
+            IrType::SInt(Some(dw)),
+        ) = (value, expected)
+        {
+            let bits = 64 - lit.leading_zeros();
+            if bits < *dw {
+                return Ok(());
+            }
+            // `bits >= dw` with `bits <= 64`, so `dw <= 64` here.
+            return Err(LowerError::Invalid(format!(
+                "the literal {lit} does not fit {what}, declared `sint<{dw}>` (largest \
+                 positive value is {}).",
+                (1u64 << (dw - 1)) - 1
+            )));
+        }
         let actual = match value {
             crate::ir::Expr::Literal {
                 value,
                 ty: IrType::Unknown,
             } => Some(IrType::UInt(Some((64 - value.leading_zeros()).max(1)))),
-            _ => self.scalar_assignment_type(value),
+            _ => match self.arch_composed_type(value) {
+                Some((w, true)) => Some(IrType::SInt(Some(w))),
+                Some((w, false)) => Some(IrType::UInt(Some(w))),
+                None => self.scalar_assignment_type(value),
+            },
         };
         let Some(actual) = actual else {
             return Ok(());
@@ -2617,6 +3038,60 @@ impl FuncBuilder<'_> {
         value: &crate::ast::Expr,
     ) -> Result<(), LowerError> {
         self.reject_inactive_target_state_root(target)?;
+        if matches!(&*value.kind, ExprKind::Ref(_)) && self.lower_component_sub_assign(target, value)? {
+            return Ok(());
+        }
+        // Scoreboard value write. Resolve this before generic component
+        // paths: data-only scoreboard bindings are structural owners too,
+        // but their value schema lives in `ScoreboardSchema`.
+        if let ExprKind::Field { target: ft, name } = &*target.kind {
+            if let Some((sb, field, nested_path)) = self.scoreboard_root(ft) {
+                let scalar = self.scoreboard_scalar_field(sb, &name.name)?;
+                let expected = self.scoreboard_scalar_type(sb, &name.name)?;
+                let e = if let IrType::FixedVec { elem, len } = &expected {
+                    self.whole_vec_copy_rhs((*len, (**elem).clone()), value)?
+                        .ok_or_else(|| {
+                            LowerError::Invalid(format!(
+                                "scoreboard fixed-vector field `{}` requires a matching Vec value",
+                                name.name
+                            ))
+                        })?
+                } else {
+                    self.lower_expr_no_ports(value)?
+                };
+                match expected {
+                    IrType::Record(record) => {
+                        if self.record_id_of_expr(&e) != Some(record) {
+                            return Err(self.record_assign_mismatch(
+                                &e,
+                                record,
+                                format!("scoreboard record field `{}`", name.name),
+                                "assign a value of the same record type",
+                            ));
+                        }
+                    }
+                    IrType::FixedVec { .. } => {}
+                    _ => {
+                        self.reject_record_into_scalar(
+                            &e,
+                            &format!("scoreboard field `{}`", name.name),
+                        )?;
+                        self.check_owner_scalar_field_write(
+                            &e,
+                            &expected,
+                            &format!("scoreboard field `{}`", name.name),
+                        )?;
+                    }
+                }
+                self.push(Stmt::ScoreboardOp {
+                    sb,
+                    field,
+                    op: crate::ir::ScoreboardOp::ScalarWrite { scalar, value: e },
+                    nested_path,
+                });
+                return Ok(());
+            }
+        }
         if let Some(port) = self.as_port_ref(target)? {
             // Writing a read-only `probe` is a hard error: only a
             // `probe force` declaration opts into the SV procedural-force
@@ -2780,6 +3255,11 @@ impl FuncBuilder<'_> {
             let e = self.lower_expr_no_ports(value)?;
             self.reject_record_into_scalar(
                 &e,
+                &format!("`{}.{}`", chain.field, chain.path.join(".")),
+            )?;
+            self.check_aggregate_scalar_slot_write(
+                &e,
+                &chain.leaf_ty,
                 &format!("`{}.{}`", chain.field, chain.path.join(".")),
             )?;
             self.push(Stmt::TransactorStateRecordFieldWrite {
@@ -2948,6 +3428,11 @@ impl FuncBuilder<'_> {
                     &value,
                     &format!("indexed component record field `{}`", chain.field),
                 )?;
+                self.check_aggregate_scalar_slot_write(
+                    &value,
+                    &chain.leaf_ty,
+                    &format!("indexed component record field `{}`", chain.field),
+                )?;
             }
             self.push(Stmt::ComponentVecElementWrite {
                 base: chain.base,
@@ -3077,45 +3562,6 @@ impl FuncBuilder<'_> {
         // lowering resolves and schema-checks both bases.
         if self.lower_component_sub_assign(target, value)? {
             return Ok(());
-        }
-        // Scoreboard scalar/whole-record write: `sb.writes = sb.writes + 1`
-        // or `sb.last = item` (classic), plus `_tb.sb...` after impl desugar.
-        if let ExprKind::Field { target: ft, name } = &*target.kind {
-            if let Some((sb, field, nested_path)) = self.scoreboard_root(ft) {
-                let scalar = self.scoreboard_scalar_field(sb, &name.name)?;
-                let e = self.lower_expr_no_ports(value)?;
-                let expected = self.scoreboard_scalar_type(sb, &name.name)?;
-                match expected {
-                    IrType::Record(record) => {
-                        if self.record_id_of_expr(&e) != Some(record) {
-                            return Err(self.record_assign_mismatch(
-                                &e,
-                                record,
-                                format!("scoreboard record field `{}`", name.name),
-                                "assign a value of the same record type",
-                            ));
-                        }
-                    }
-                    _ => {
-                        self.reject_record_into_scalar(
-                            &e,
-                            &format!("scoreboard field `{}`", name.name),
-                        )?;
-                        self.check_owner_scalar_field_write(
-                            &e,
-                            &expected,
-                            &format!("scoreboard field `{}`", name.name),
-                        )?;
-                    }
-                }
-                self.push(Stmt::ScoreboardOp {
-                    sb,
-                    field,
-                    op: crate::ir::ScoreboardOp::ScalarWrite { scalar, value: e },
-                    nested_path,
-                });
-                return Ok(());
-            }
         }
         // RAL frontdoor register-level write: `regs.NAME = expr`.
         if self.try_lower_regblock_write(target, value)? {
@@ -3438,7 +3884,7 @@ impl FuncBuilder<'_> {
                     self.record_error_span(value.span);
                     return Err(error);
                 }
-                self.check_scalar_assign_width(local, &e, &id.name)?;
+                self.check_scalar_assign_width(local, &e, &id.name, true)?;
                 self.push(Stmt::Assign(local, e));
                 return Ok(());
             }
@@ -3532,12 +3978,10 @@ impl FuncBuilder<'_> {
                 }
             }
             if self.in_check && self.ctx.test_scope_lets.contains(&id.name) {
-                return Err(unsupported(
-                    &format!("test-scope `let {}` referenced in the check phase", id.name),
-                    "test-scope lets lower as run-function locals; run and check are \
-                     separate functions in the IR, so v1's shared-capture scoping is \
-                     not representable",
-                ));
+                return Err(LowerError::Invalid(format!(
+                    "internal error: promoted test-scope `let {}` escaped check-phase assignment lowering",
+                    id.name
+                )));
             }
             // Same as the read side: v1 emits `nosuchthing = 1;`
             // against an undeclared name.
@@ -3597,6 +4041,14 @@ impl FuncBuilder<'_> {
                                                 id.name
                                             ),
                                         )?;
+                                        self.check_aggregate_scalar_slot_write(
+                                            &value,
+                                            &inner_elem,
+                                            &format!(
+                                                "element of nested fixed-vector local `{}`",
+                                                id.name
+                                            ),
+                                        )?;
                                     }
                                     self.push(Stmt::LocalVecElementWrite {
                                         local,
@@ -3631,6 +4083,11 @@ impl FuncBuilder<'_> {
                         } else {
                             self.reject_record_into_scalar(
                                 &value,
+                                &format!("element of fixed-vector local `{}`", id.name),
+                            )?;
+                            self.check_aggregate_scalar_slot_write(
+                                &value,
+                                &elem,
                                 &format!("element of fixed-vector local `{}`", id.name),
                             )?;
                         }
@@ -3730,6 +4187,15 @@ impl FuncBuilder<'_> {
                             chain.path.join(".")
                         ),
                     )?;
+                    self.check_aggregate_scalar_slot_write(
+                        &value,
+                        &chain.leaf_ty,
+                        &format!(
+                            "element of responder record state `{}.{}`",
+                            chain.field,
+                            chain.path.join(".")
+                        ),
+                    )?;
                     chain.leaf_index = Some(idx);
                     self.push(Stmt::TransactorStateRecordFieldWrite {
                         instance: chain.instance,
@@ -3786,6 +4252,11 @@ impl FuncBuilder<'_> {
                                     &value,
                                     &format!("element of nested `Vec` field `{field}`"),
                                 )?;
+                                self.check_aggregate_scalar_slot_write(
+                                    &value,
+                                    inner_elem,
+                                    &format!("element of nested `Vec` field `{field}`"),
+                                )?;
                             }
                             self.push(Stmt::ComponentVecElementWrite {
                                 base,
@@ -3819,6 +4290,11 @@ impl FuncBuilder<'_> {
                 } else {
                     self.reject_record_into_scalar(
                         &value,
+                        &format!("element of component `Vec` field `{field}`"),
+                    )?;
+                    self.check_aggregate_scalar_slot_write(
+                        &value,
+                        &vec.elem,
                         &format!("element of component `Vec` field `{field}`"),
                     )?;
                 }
@@ -3862,6 +4338,11 @@ impl FuncBuilder<'_> {
                                 &value,
                                 &format!("element of nested testbench `Vec` field `{field}`"),
                             )?;
+                            self.check_aggregate_scalar_slot_write(
+                                &value,
+                                inner_elem,
+                                &format!("element of nested testbench `Vec` field `{field}`"),
+                            )?;
                             self.push(Stmt::TbFieldVecElementWrite {
                                 field,
                                 index: outer,
@@ -3875,13 +4356,18 @@ impl FuncBuilder<'_> {
             }
             // `mem[i] = v` — single fixed-vector testbench-field element
             // write (`_tb.mem[i] = v`).
-            if let Some((field, IrType::FixedVec { len, .. })) = self.as_tb_vec_field(it) {
+            if let Some((field, IrType::FixedVec { len, elem })) = self.as_tb_vec_field(it) {
                 let index = self.lower_expr_no_ports(index)?;
                 self.validate_numeric_expr(&index, "testbench `Vec` index")?;
                 super::exprs::check_literal_tb_vec_index_bounds(&field, &index, len)?;
                 let value = self.lower_expr_no_ports(value)?;
                 self.reject_record_into_scalar(
                     &value,
+                    &format!("element of testbench `Vec` field `{field}`"),
+                )?;
+                self.check_aggregate_scalar_slot_write(
+                    &value,
+                    &elem,
                     &format!("element of testbench `Vec` field `{field}`"),
                 )?;
                 self.push(Stmt::TbFieldVecElementWrite {
@@ -3936,6 +4422,11 @@ impl FuncBuilder<'_> {
                         &value,
                         &format!("element of component `Vec` field `{}`", rf.dotted),
                     )?;
+                    self.check_aggregate_scalar_slot_write(
+                        &value,
+                        &elem,
+                        &format!("element of component `Vec` field `{}`", rf.dotted),
+                    )?;
                     let index_pos = rf.field.split('.').count() - 1;
                     self.push(Stmt::ComponentVecElementWrite {
                         base: rf.base,
@@ -3982,6 +4473,11 @@ impl FuncBuilder<'_> {
                     // 'std::array<...>::value_type'".
                     self.reject_record_into_scalar(
                         &e,
+                        &format!("element of `Vec` field `{}`", chain.dotted),
+                    )?;
+                    self.check_aggregate_scalar_slot_write(
+                        &e,
+                        &chain.leaf_ty,
                         &format!("element of `Vec` field `{}`", chain.dotted),
                     )?;
                 }
@@ -4157,6 +4653,11 @@ impl FuncBuilder<'_> {
                 // be one. The mirror of the record-leaf check above.
                 let e = self.lower_expr_no_ports(value)?;
                 self.reject_record_into_scalar(&e, &format!("record field `{}`", chain.dotted))?;
+                self.check_aggregate_scalar_slot_write(
+                    &e,
+                    &chain.leaf_ty,
+                    &format!("record field `{}`", chain.dotted),
+                )?;
                 self.push(Stmt::RecordFieldWrite {
                     local: chain.local,
                     field: chain.field,
@@ -4392,6 +4893,9 @@ impl FuncBuilder<'_> {
                 }
             }
             ExprKind::Ident(root) => {
+                if self.lookup(&root.name).is_some() {
+                    return None;
+                }
                 if let Some(&sb) = self.ctx.scoreboard_fields.get(&root.name) {
                     return Some((sb, root.name.clone(), None));
                 }
@@ -4425,7 +4929,12 @@ impl FuncBuilder<'_> {
         // (`_tb.top.sb`) — strip it so both bindings resolve through
         // `component_fields` by the bare head name.
         let raw = super::components::dotted_path(e)?;
+        let explicit_tb = raw.len() >= 2 && Some(raw[0].as_str()) == self.ctx.tb_field.as_deref()
+            && self.ctx.component_fields.contains_key(&raw[1]);
         let path = self.strip_tb_prefix(&raw).to_vec();
+        if !explicit_tb && self.lookup(&path[0]).is_some() {
+            return None;
+        }
         if path.len() < 2 {
             return None;
         }
@@ -4492,7 +5001,7 @@ impl FuncBuilder<'_> {
     /// `ScoreboardSub` leaf. `segs` is the path after the head local;
     /// `acc` accumulates the full dotted access path (starting with the
     /// head local name). Returns the leaf scoreboard id + the full path.
-    fn resolve_scoreboard_sub(
+    pub(crate) fn resolve_scoreboard_sub(
         &self,
         head: crate::ir::ComponentId,
         segs: &[String],
@@ -4834,11 +5343,22 @@ impl FuncBuilder<'_> {
             crate::ir::CallTarget::TransactorMethod {
                 bus_field, method, ..
             } => {
-                let xid = self.ctx.transactor_fields.get(bus_field)?;
-                self.ctx.transactors[xid.index()]
-                    .method(method)?
-                    .ret_ty
-                    .clone()
+                if let Some(xid) = self.ctx.transactor_fields.get(bus_field) {
+                    self.ctx.transactors[xid.index()]
+                        .method(method)?
+                        .ret_ty
+                        .clone()
+                } else {
+                    let bus = self.ctx.bus_bindings.get(bus_field)?;
+                    let method = bus
+                        .tlm_methods
+                        .iter()
+                        .find(|candidate| candidate.name.name == *method)?;
+                    method
+                        .ret
+                        .as_ref()
+                        .map(|ty| super::helpers::ir_type_of(Some(ty)))
+                }
             }
             crate::ir::CallTarget::TransactorSelfMethod { method, .. } => {
                 self.self_transactor_methods.get(method)?.2.clone()
@@ -5144,6 +5664,41 @@ impl FuncBuilder<'_> {
             constraints.extend(keeps.iter().cloned());
         }
         constraints.extend(with_body.iter().cloned());
+        // Record-level `keep`s see only the record (and file constants);
+        // the `with` body also sees the site's locals.
+        let keeps = self
+            .ctx
+            .record_keeps
+            .get(&record)
+            .cloned()
+            .unwrap_or_default();
+        if self.ctx.sv_semantics {
+            if !crate::constraints::sv::scalar_record(&self.ctx.records[record_id.index()]) {
+                return Err(LowerError::Invalid(
+                    "SV randomize requires scalar fields of width 1..=128 without field attributes".into(),
+                ));
+            }
+        } else {
+            let record_scope = ConstraintScope {
+                record_id,
+                target_name: "",
+                bound: Vec::new(),
+                locals: false,
+            };
+            for clause in &keeps {
+                self.constraint_sign_walk(clause, &record_scope)?;
+            }
+            let with_scope = ConstraintScope {
+                record_id,
+                target_name: &id.name,
+                bound: Vec::new(),
+                locals: true,
+            };
+            for clause in with_body {
+                self.constraint_sign_walk(clause, &with_scope)?;
+            }
+
+        }
 
         // Problem-id handle (constraint-IR layer), keyed by target span
         // exactly like v1's `runtime_randomize_problem_id`.
@@ -5156,12 +5711,46 @@ impl FuncBuilder<'_> {
             ))
             .copied();
 
+        let mut visible = std::collections::BTreeMap::new();
+        let floor = self.inline_frames.last()
+            .map_or(0, |frame| frame.scope_floor.min(self.scopes.len()));
+        for scope in &self.scopes[floor..] {
+            for (name, local) in scope {
+                visible.insert(name.clone(), *local);
+            }
+        }
+        let scalar_bindings = visible
+            .iter()
+            .map(|(name, local)| (name.clone(), *local))
+            .filter_map(|(name, local)| {
+                let ty = &self.locals[local.index()].ty;
+                matches!(ty, IrType::UInt(_) | IrType::SInt(_) | IrType::Bool)
+                    .then(|| (name, local, ty.clone()))
+            })
+            .collect();
+        let sv_source = self.ctx.sv_semantics.then(|| crate::constraints::sv::SvConstraintSource {
+            keep_count: keeps.len(),
+            bindings: visible.clone(),
+        });
+        let record_bindings = visible
+            .into_iter()
+            .filter_map(|(name, local)| {
+                self.record_of_local(local).map(|record_id| {
+                    (name, self.ctx.records[record_id.index()].name.clone())
+                })
+            })
+            .collect();
+
         let constraints_ref = self.push_constraint_site(crate::ir::ConstraintSite {
+            sv_source,
+            sv_constraints: None,
             record,
             target: target.clone(),
             source_id: self.current_source_id,
             constraints,
             blocking,
+            scalar_bindings,
+            record_bindings,
             problem_id,
         });
 
@@ -5173,6 +5762,456 @@ impl FuncBuilder<'_> {
         });
         self.start_block(succ);
         Ok(())
+    }
+
+    /// Declared type of a leaf in a randomize constraint: a field of the
+    /// target record (bare or through the target's name), an element of a
+    /// `Vec`/list field (`v[0]`, `t.items[i]`), a `foreach` variable (its
+    /// list's element type), a visible scalar/record local (`with` bodies
+    /// only), a field of a visible record local, or a typed file-scope
+    /// constant. `None` for anything else (literals, untyped constants,
+    /// enum variants).
+    fn constraint_leaf_type(
+        &self,
+        e: &crate::ast::Expr,
+        scope: &ConstraintScope<'_>,
+    ) -> Option<IrType> {
+        match &*e.kind {
+            ExprKind::Paren(inner) => self.constraint_leaf_type(inner, scope),
+            ExprKind::Ident(id) => {
+                if let Some((_, ty)) = scope.bound.iter().rev().find(|(name, _)| *name == id.name) {
+                    return ty.clone();
+                }
+                if id.name == scope.target_name {
+                    return Some(IrType::Record(scope.record_id));
+                }
+                if let Some(field) = self.ctx.records[scope.record_id.index()].field(&id.name) {
+                    return field.vec_len.is_none().then(|| field.ty.clone());
+                }
+                // A file-scope constant wins over a same-named runtime
+                // capture in a constraint (the emitters' precedence).
+                if let Some(c) = self.ctx.consts.get(&id.name) {
+                    return match &c.provenance {
+                        super::ConstProvenance::Typed(ty) => Some(ty.clone()),
+                        _ => None,
+                    };
+                }
+                if !scope.locals {
+                    return None;
+                }
+                let local = self.lookup(&id.name)?;
+                if let Some(rid) = self.record_of_local(local) {
+                    return Some(IrType::Record(rid));
+                }
+                Some(self.local_type(local).clone())
+            }
+            ExprKind::Field { target, name } => {
+                let IrType::Record(rid) = self.constraint_leaf_type(target, scope)? else {
+                    return None;
+                };
+                let field = self.ctx.records.get(rid.index())?.field(&name.name)?;
+                field.vec_len.is_none().then(|| field.ty.clone())
+            }
+            ExprKind::Index { target, .. } => self.constraint_element_type(target, scope),
+            _ => None,
+        }
+    }
+
+    /// Element type of a `Vec`/list field named by `e` (`v`, `t.items`).
+    fn constraint_element_type(
+        &self,
+        e: &crate::ast::Expr,
+        scope: &ConstraintScope<'_>,
+    ) -> Option<IrType> {
+        let field = match &*e.kind {
+            ExprKind::Paren(inner) => return self.constraint_element_type(inner, scope),
+            ExprKind::Ident(id) => self.ctx.records[scope.record_id.index()].field(&id.name)?,
+            ExprKind::Field { target, name } => {
+                let IrType::Record(rid) = self.constraint_leaf_type(target, scope)? else {
+                    return None;
+                };
+                self.ctx.records.get(rid.index())?.field(&name.name)?
+            }
+            _ => return None,
+        };
+        match (&field.ty, field.vec_len) {
+            (IrType::Seq(elem), _) => Some((**elem).clone()),
+            (ty, Some(_)) => Some(ty.clone()),
+            _ => None,
+        }
+    }
+
+    /// The exact value of an untyped literal tree or untyped constant in a
+    /// constraint (`-`, `~`, arithmetic, bitwise and shifts over literals).
+    /// `Ok(None)` when `e` is not one; `Err` for an evaluation a constant
+    /// would reject (a zero divisor, a shift amount out of range).
+    fn constraint_literal_eval(
+        &self,
+        e: &crate::ast::Expr,
+    ) -> Result<Option<crate::exact_int::ExactInt>, String> {
+        use crate::ast::{BinaryOp, UnaryOp};
+        use crate::exact_int::ExactInt;
+        Ok(Some(match &*e.kind {
+            ExprKind::Paren(inner) => return self.constraint_literal_eval(inner),
+            ExprKind::Int(text) => match super::exprs::parse_int_literal(text) {
+                Some(v) => ExactInt::from_bits(v, v <= i64::MAX as u64),
+                None => match super::exprs::parse_wide_int_literal(text) {
+                    Some(w) => ExactInt::from_words(&w),
+                    None => return Ok(None),
+                },
+            },
+            ExprKind::Ident(id) => match self.ctx.consts.get(&id.name) {
+                Some(c) if matches!(c.provenance, super::ConstProvenance::Untyped) => {
+                    c.exact.clone()
+                }
+                _ => return Ok(None),
+            },
+            ExprKind::Unary {
+                op: UnaryOp::Neg,
+                expr,
+            } => match self.constraint_literal_eval(expr)? {
+                Some(v) => v.neg(),
+                None => return Ok(None),
+            },
+            ExprKind::Unary {
+                op: UnaryOp::BitNot,
+                expr,
+            } => match self.constraint_literal_eval(expr)? {
+                Some(v) => v.not(),
+                None => return Ok(None),
+            },
+            ExprKind::Binary { op, lhs, rhs } => {
+                let (Some(x), Some(y)) = (
+                    self.constraint_literal_eval(lhs)?,
+                    self.constraint_literal_eval(rhs)?,
+                ) else {
+                    return Ok(None);
+                };
+                let label = if matches!(op, BinaryOp::Div) {
+                    "division"
+                } else {
+                    "modulo"
+                };
+                let shift = |y: &ExactInt| {
+                    if y.is_negative() {
+                        return Err(format!("negative shift amount ({y})"));
+                    }
+                    y.to_u32()
+                        .filter(|n| *n <= crate::MAX_WIDTH_METHOD_BITS)
+                        .ok_or_else(|| {
+                            format!(
+                                "shift amount {y} is out of range (shift amounts must be 0..={})",
+                                crate::MAX_WIDTH_METHOD_BITS
+                            )
+                        })
+                };
+                match op {
+                    BinaryOp::Add => x.add(&y),
+                    BinaryOp::Sub => x.sub(&y),
+                    BinaryOp::Mul => x.mul(&y),
+                    BinaryOp::Div | BinaryOp::Mod => {
+                        let (q, r) = x.div_rem(&y).ok_or_else(|| format!("{label} by zero"))?;
+                        if matches!(op, BinaryOp::Div) {
+                            q
+                        } else {
+                            r
+                        }
+                    }
+                    BinaryOp::BitAnd => x.and(&y),
+                    BinaryOp::BitOr => x.or(&y),
+                    BinaryOp::BitXor => x.xor(&y),
+                    BinaryOp::Shl => x.shl(shift(&y)?),
+                    BinaryOp::Shr => x.shr(shift(&y)?),
+                    _ => return Ok(None),
+                }
+            }
+            _ => return Ok(None),
+        }))
+    }
+
+    fn constraint_literal_exact(&self, e: &crate::ast::Expr) -> Option<crate::exact_int::ExactInt> {
+        self.constraint_literal_eval(e).ok().flatten()
+    }
+
+    /// The declared signedness of an untyped literal tree or untyped
+    /// constant in a constraint: `Some(true)` when its exact value is
+    /// negative (owner decision, R16 review), else `None` (it adapts to its
+    /// peer).
+    fn constraint_negative_literal(&self, e: &crate::ast::Expr) -> Option<bool> {
+        self.constraint_literal_exact(e)
+            .filter(|v| v.is_negative())
+            .map(|_| true)
+    }
+
+    /// Strict fit in a constraint: an untyped literal compared or combined
+    /// with a typed leaf must fit the leaf's type.
+    fn constraint_literal_misfit(
+        &self,
+        what: &str,
+        l: &crate::ast::Expr,
+        r: &crate::ast::Expr,
+        scope: &ConstraintScope<'_>,
+    ) -> Result<(), LowerError> {
+        for (lit, peer) in [(l, r), (r, l)] {
+            // An untyped literal tree must be evaluable wherever it appears.
+            let v = self.constraint_literal_eval(lit).map_err(|detail| {
+                LowerError::Invalid(format!("in a randomize constraint: {what}: {detail}"))
+            })?;
+            let Some(v) = v else {
+                continue;
+            };
+            let leaf = match &*peer.kind {
+                ExprKind::Ident(_) | ExprKind::Field { .. } | ExprKind::Paren(_) => {
+                    self.constraint_leaf_type(peer, scope)
+                }
+                ExprKind::Index { target, .. } => self.constraint_element_type(target, scope),
+                _ => None,
+            };
+            let (w, signed) = match leaf {
+                Some(IrType::UInt(Some(w))) => (w, false),
+                Some(IrType::SInt(Some(w))) => (w, true),
+                _ => continue,
+            };
+            // `+ - *` widen per ARCH: the literal need only match the
+            // peer's signedness (D1).
+            if ["`+`", "`-`", "`*`"]
+                .iter()
+                .any(|op| what == format!("operator {op}"))
+            {
+                continue;
+            }
+            if !v.fits(w, signed) {
+                return Err(LowerError::Invalid(format!(
+                    "in a randomize constraint: {what}: the untyped literal value {v} does not \
+                     fit its operand's type {}. An untyped literal adapts to its peer only \
+                     when its value fits — write a value that fits, or convert explicitly \
+                     with `as sint<N>` / `as uint<N>`.",
+                    super::exprs::scalar_range_spelling(w, signed)
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Owner decision D1 (R16 hunt 1) at a `randomize` site: reject a
+    /// binary operator, or a conditional's arms, mixing operands of
+    /// declared, different signedness. Unlike the constraint-IR typing,
+    /// this sees the site's scope, so `t.s < lc` against an outer `uint`
+    /// local, `t.s < other.u` against another record, `t.v[0] > ls` and a
+    /// `foreach` variable are judged too. Returns the operand's declared
+    /// signedness, if any.
+    fn constraint_sign_walk(
+        &self,
+        e: &crate::ast::Expr,
+        scope: &ConstraintScope<'_>,
+    ) -> Result<Option<bool>, LowerError> {
+        use crate::ast::{BinaryOp, BuiltinTy, CallArg, TypeExpr, UnaryOp};
+        let walk = |x: &crate::ast::Expr| self.constraint_sign_walk(x, scope);
+        let mix = |what: String, ls: bool, rs: bool| {
+            let side = |signed: bool| if signed { "signed" } else { "unsigned" };
+            LowerError::Invalid(format!(
+                "in a randomize constraint: {what} mixes signed and unsigned operands \
+                 (left is {}, right is {}). Signed and unsigned values never combine \
+                 implicitly — convert one operand explicitly with `as sint<N>` or \
+                 `as uint<N>`.",
+                side(ls),
+                side(rs),
+            ))
+        };
+        if let Some(negative) = self.constraint_negative_literal(e) {
+            return Ok(Some(negative));
+        }
+        match &*e.kind {
+            ExprKind::Ident(_) | ExprKind::Field { .. } => {
+                Ok(match self.constraint_leaf_type(e, scope) {
+                    Some(IrType::UInt(Some(_))) => Some(false),
+                    Some(IrType::SInt(Some(_))) => Some(true),
+                    _ => None,
+                })
+            }
+            ExprKind::Paren(inner) => walk(inner),
+            ExprKind::Cast { expr, ty } => {
+                walk(expr)?;
+                Ok(match ty {
+                    TypeExpr::Builtin {
+                        name: BuiltinTy::SInt | BuiltinTy::SIntCap,
+                        ..
+                    } => Some(true),
+                    TypeExpr::Builtin {
+                        name: BuiltinTy::UInt | BuiltinTy::UIntCap | BuiltinTy::Bits,
+                        ..
+                    } => Some(false),
+                    _ => None,
+                })
+            }
+            ExprKind::Unary { op, expr } => {
+                let inner = walk(expr)?;
+                Ok(match op {
+                    UnaryOp::Neg | UnaryOp::BitNot => inner,
+                    _ => None,
+                })
+            }
+            ExprKind::Binary { op, lhs, rhs } => {
+                let (l, r) = (walk(lhs)?, walk(rhs)?);
+                match op {
+                    BinaryOp::Shl | BinaryOp::Shr => {
+                        // An untyped literal shifted by a non-constant
+                        // amount has no width (owner decision, R16 review).
+                        let lit = self.constraint_literal_eval(lhs).map_err(|detail| {
+                            LowerError::Invalid(format!("in a randomize constraint: {detail}"))
+                        })?;
+                        let count = self.constraint_literal_eval(rhs).map_err(|detail| {
+                            LowerError::Invalid(format!("in a randomize constraint: {detail}"))
+                        })?;
+                        if lit.is_some() && count.is_none() {
+                            let mut text = String::new();
+                            crate::pretty::print_expr(&mut text, lhs);
+                            return Err(LowerError::Invalid(format!(
+                                "in a randomize constraint: an untyped literal shifted by a \
+                                 non-constant amount has no width: give it one with a cast, \
+                                 e.g. `({text} as uint<16>) {} ...`.",
+                                if matches!(op, BinaryOp::Shl) {
+                                    "<<"
+                                } else {
+                                    ">>"
+                                }
+                            )));
+                        }
+                        Ok(l)
+                    }
+                    BinaryOp::AndAnd
+                    | BinaryOp::OrOr
+                    | BinaryOp::AndKw
+                    | BinaryOp::OrKw
+                    | BinaryOp::PipeImplies
+                    | BinaryOp::PipeImpliesNext
+                    | BinaryOp::Throughout
+                    | BinaryOp::Within
+                    | BinaryOp::Intersect
+                    | BinaryOp::In
+                    | BinaryOp::Inside => Ok(None),
+                    _ => {
+                        if let (Some(ls), Some(rs)) = (l, r) {
+                            if ls != rs {
+                                return Err(mix(
+                                    format!("operator `{}`", crate::pretty::binary_op_str(*op)),
+                                    ls,
+                                    rs,
+                                ));
+                            }
+                        }
+                        if !matches!(
+                            op,
+                            BinaryOp::AddWrap | BinaryOp::SubWrap | BinaryOp::MulWrap
+                        ) {
+                            self.constraint_literal_misfit(
+                                &format!("operator `{}`", crate::pretty::binary_op_str(*op)),
+                                lhs,
+                                rhs,
+                                scope,
+                            )?;
+                        }
+                        Ok(match op {
+                            BinaryOp::Eq
+                            | BinaryOp::Ne
+                            | BinaryOp::Lt
+                            | BinaryOp::Le
+                            | BinaryOp::Gt
+                            | BinaryOp::Ge => None,
+                            BinaryOp::AddWrap | BinaryOp::SubWrap | BinaryOp::MulWrap => {
+                                Some(false)
+                            }
+                            _ => l.or(r),
+                        })
+                    }
+                }
+            }
+            ExprKind::Ternary {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                walk(cond)?;
+                let (t, f) = (walk(then_branch)?, walk(else_branch)?);
+                if let (Some(ts), Some(fs)) = (t, f) {
+                    if ts != fs {
+                        return Err(mix("a conditional `? :`".to_string(), ts, fs));
+                    }
+                }
+                Ok(t.or(f))
+            }
+            ExprKind::Membership { expr, set } => {
+                walk(expr)?;
+                walk(set)?;
+                // Strict fit: each literal member or range bound is
+                // compared with `expr`, so it must fit `expr`'s type.
+                let mut members = Vec::new();
+                fn collect<'e>(e: &'e crate::ast::Expr, out: &mut Vec<&'e crate::ast::Expr>) {
+                    match &*e.kind {
+                        ExprKind::Paren(inner) => collect(inner, out),
+                        ExprKind::SetLit(items) => items.iter().for_each(|i| collect(i, out)),
+                        ExprKind::RangeLit { lo, hi, .. } => {
+                            lo.iter().chain(hi.iter()).for_each(|b| collect(b, out))
+                        }
+                        _ => out.push(e),
+                    }
+                }
+                collect(set, &mut members);
+                for member in members {
+                    self.constraint_literal_misfit("a membership test `in`", expr, member, scope)?;
+                }
+                Ok(None)
+            }
+            ExprKind::SetLit(items) => {
+                for item in items {
+                    walk(item)?;
+                }
+                Ok(None)
+            }
+            ExprKind::RangeLit { lo, hi, .. } => {
+                if let Some(lo) = lo {
+                    walk(lo)?;
+                }
+                if let Some(hi) = hi {
+                    walk(hi)?;
+                }
+                Ok(None)
+            }
+            ExprKind::Index { target, index } => {
+                walk(index)?;
+                Ok(match self.constraint_element_type(target, scope) {
+                    Some(IrType::UInt(Some(_))) => Some(false),
+                    Some(IrType::SInt(Some(_))) => Some(true),
+                    _ => None,
+                })
+            }
+            ExprKind::Call { args, .. } => {
+                for arg in args {
+                    match arg {
+                        CallArg::Expr(x) | CallArg::Named { value: x, .. } => {
+                            walk(x)?;
+                        }
+                    }
+                }
+                Ok(None)
+            }
+            ExprKind::SoftConstraint(soft) => {
+                walk(&soft.expr)?;
+                Ok(None)
+            }
+            ExprKind::ForEachConstraint { var, iter, body } => {
+                walk(iter)?;
+                let mut inner = scope.clone();
+                inner
+                    .bound
+                    .push((var.name.clone(), self.constraint_element_type(iter, scope)));
+                for clause in body {
+                    self.constraint_sign_walk(clause, &inner)?;
+                }
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
     }
 
     /// Lower a tseq generator call (`RandomTxns(5)`) into a
@@ -5363,11 +6402,21 @@ impl FuncBuilder<'_> {
     /// A registration statement installs something that outlives the
     /// statement — a `_checkers` closure, an event subscriber. That is
     /// only sound in a test's own `run`/`check` body, where the statement
-    /// runs exactly once. Anywhere else (a transactor method, a helper,
+    /// runs at most once (conditional registration is allowed). Loops
+    /// cannot register because each iteration would append a new closure.
+    /// Anywhere else (a transactor method, a helper,
     /// another handler's body) it would re-register on every call, and
     /// its `[&]` capture would outlive the parameters it captured.
     fn require_test_body(&self, what: &str) -> Result<(), LowerError> {
         if self.in_test_body {
+            if !self.loop_stack.is_empty() {
+                return Err(not_implemented(
+                    &format!("{what} inside a loop"),
+                    "a registration persists for the simulation and must execute at most once \
+                     per run/check invocation — move it outside the loop",
+                    V1Status::SilentlyMisLowers,
+                ));
+            }
             return Ok(());
         }
         // v1 is no escape hatch here: it emits the registration inline in
@@ -5485,6 +6534,14 @@ impl FuncBuilder<'_> {
                 )));
             }
             let head = path[0].clone();
+            let explicit_tb = raw.len() >= 2
+                && Some(raw[0].as_str()) == self.ctx.tb_field.as_deref()
+                && self.ctx.component_fields.contains_key(&raw[1]);
+            if !explicit_tb && self.lookup(&head).is_some() {
+                return Err(LowerError::Invalid(format!(
+                    "event subscription through local `{head}` is not supported; the receiver must be test-owned"
+                )));
+            }
             let Some(&head_cid) = self.ctx.component_fields.get(&head) else {
                 return Err(LowerError::Invalid(format!(
                     "`on {}(...)`: `{head}` is not a component binding",
@@ -5618,32 +6675,6 @@ impl FuncBuilder<'_> {
     /// hook vectors the component path owns, and event subscriptions
     /// (`on <ev>(arg)`) need a subscriber list on a component field.
     fn lower_on_handler(&mut self, h: &crate::ast::OnHandler) -> Result<(), LowerError> {
-        // Preserve the source/emission distinction that TBIR helper inlining
-        // otherwise erases. v1 emits a top-level wait written directly in a
-        // run-body handler under coroutine mode. A handler defined inside a
-        // helper, or a helper-mediated wait in the handler body, is emitted
-        // through an ordinary synchronous lambda instead.
-        let direct_coroutine_untimed_wait_until = self.inline_frames.is_empty()
-            && h.body
-                .stmts
-                .iter()
-                .any(|s| matches!(&s.kind, StmtKind::WaitUntil { timeout: None, .. }));
-        let direct_coroutine_timed_wait_until = self.inline_frames.is_empty()
-            && h.body.stmts.iter().any(|s| {
-                matches!(
-                    &s.kind,
-                    StmtKind::WaitUntil {
-                        timeout: Some(_),
-                        ..
-                    }
-                )
-            });
-        let nested_direct_coroutine_untimed_wait_until = self.inline_frames.is_empty()
-            && !direct_coroutine_untimed_wait_until
-            && block_contains_wait_until(&h.body, false);
-        let nested_direct_coroutine_timed_wait_until = self.inline_frames.is_empty()
-            && !direct_coroutine_timed_wait_until
-            && block_contains_wait_until(&h.body, true);
         use crate::ir::{CycleHandlerKind, CycleHandlerSchema};
         self.require_test_body("an `on ... end on` handler")?;
         if h.hook.is_some() {
@@ -5880,214 +6911,6 @@ impl FuncBuilder<'_> {
             self.ctx.owner,
         )?;
 
-        // The handler runs from a void per-cycle checker callback. v1 lowers
-        // an unqualified cycle wait to `co_await` inside that callback, which
-        // cannot be a coroutine under its void ABI and therefore does not
-        // compile. A named-clock wait takes a different broken path: v1 emits
-        // an explicit checker pass after the wait, recursively invoking this
-        // same handler while it is already running.
-        if f.blocks
-            .iter()
-            .any(|b| matches!(b.terminator, Terminator::WaitCycles(_, None, _)))
-        {
-            return Err(super::not_implemented(
-                "an unqualified cycle `wait` inside a statement-position `on` handler body",
-                "the body runs from a void per-cycle checker callback; v1 emits `co_await` \
-                     inside that callback and the generated C++ does not compile — move the \
-                     wait into the run body, or gate the run body on the same condition with \
-                     `wait until`",
-                super::V1Status::EmitsUncompilable,
-            ));
-        }
-        // This recursion proof is deliberately narrow. The entry terminator
-        // makes the named wait unconditional; a checker-phase boolean handler
-        // has not updated its edge state before running the body, so the
-        // nested checker pass fires the same handler again. Periodic handlers
-        // update their last-fired stamp first, and post-eval handlers live in
-        // a different service vector, so those shapes retain the fallback.
-        let guaranteed_reentrant_named_wait = !h.periodic
-            && matches!(h.phase, crate::ast::OnPhase::Checker)
-            && !direct_coroutine_untimed_wait_until
-            && !direct_coroutine_timed_wait_until
-            && !nested_direct_coroutine_untimed_wait_until
-            && !nested_direct_coroutine_timed_wait_until
-            && matches!(
-                &f.blocks[f.entry.index()].terminator,
-                Terminator::WaitCycles(_, Some(_), _)
-            );
-        if guaranteed_reentrant_named_wait {
-            return Err(super::not_implemented(
-                "a named-clock `wait` inside a statement-position `on` handler body",
-                "v1 runs the body from a per-cycle checker and emits another complete checker \
-                 pass after the named-clock wait, recursively re-entering the same handler — \
-                 move the wait into the run body, or gate the run body on the same condition \
-                 with `wait until`",
-                super::V1Status::SilentlyMisLowers,
-            ));
-        }
-        let guaranteed_reentrant_nested_named_wait = !h.periodic
-            && matches!(h.phase, crate::ast::OnPhase::Checker)
-            && !direct_coroutine_untimed_wait_until
-            && !direct_coroutine_timed_wait_until
-            && !nested_direct_coroutine_untimed_wait_until
-            && !nested_direct_coroutine_timed_wait_until
-            && matches!(h.edge, crate::ast::EdgeMode::Rising)
-            && literal_bool_value(&h.event) == Some(true)
-            && block_entry_guarantees_named_wait(&h.body);
-        if guaranteed_reentrant_nested_named_wait {
-            return Err(super::not_implemented(
-                "a guaranteed nested named-clock `wait` inside a statement-position `on` handler body",
-                "v1 reaches the named-clock wait through unconditional control flow, then runs \
-                 the checker list again before updating this constant-true rising handler's edge \
-                 state, recursively firing the same handler — move the wait into the run body",
-                super::V1Status::SilentlyMisLowers,
-            ));
-        }
-        if direct_coroutine_untimed_wait_until {
-            return Err(super::not_implemented(
-                "an untimed `wait until` inside a statement-position `on` handler body",
-                "the body runs from a void checker/service callback; v1 emits a coroutine \
-                 `co_await wait_until` inside that callback and the generated C++ does not \
-                 compile — move the wait into the run body, or gate the run body on the same \
-                 condition",
-                super::V1Status::EmitsUncompilable,
-            ));
-        }
-        if nested_direct_coroutine_untimed_wait_until {
-            return Err(super::not_implemented(
-                "an untimed `wait until` nested inside control flow in a statement-position `on` handler body",
-                "v1 still emits the nested coroutine `co_await wait_until` inside the handler's \
-                 void checker/service callback, so the generated C++ does not compile — move the \
-                 wait into the run body, or gate the run body on the same condition",
-                super::V1Status::EmitsUncompilable,
-            ));
-        }
-        if direct_coroutine_timed_wait_until {
-            return Err(super::not_implemented(
-                "a timed `wait until` inside a statement-position `on` handler body",
-                "the body runs from a void checker/service callback; v1 emits a coroutine \
-                 `co_await wait_until_timeout` inside that callback and the generated C++ \
-                 does not compile — move the wait into the run body, or gate the run body \
-                 on the same condition",
-                super::V1Status::EmitsUncompilable,
-            ));
-        }
-        if nested_direct_coroutine_timed_wait_until {
-            return Err(super::not_implemented(
-                "a timed `wait until` nested inside control flow in a statement-position `on` handler body",
-                "v1 still emits the nested coroutine `co_await wait_until_timeout` inside the \
-                 handler's void checker/service callback, so the generated C++ does not compile — \
-                 move the wait into the run body, or gate the run body on the same condition",
-                super::V1Status::EmitsUncompilable,
-            ));
-        }
-        let guaranteed_reentrant_helper_untimed_wait = self.inline_frames.is_empty()
-            && !h.periodic
-            && matches!(h.phase, crate::ast::OnPhase::Checker)
-            && matches!(h.edge, crate::ast::EdgeMode::Rising)
-            && matches!(&*h.event.kind, ExprKind::Bool(true))
-            && !block_contains_wait_until(&h.body, false)
-            && matches!(
-                &f.blocks[f.entry.index()].terminator,
-                Terminator::WaitUntil { preds, .. }
-                    if preds.len() == 1
-                        && matches!(preds[0].expr, Expr::Literal { value: 0, .. })
-            );
-        if guaranteed_reentrant_helper_untimed_wait {
-            return Err(super::not_implemented(
-                "an untimed synchronous helper wait inside a statement-position `on` handler body",
-                "v1 polls the helper's always-false predicate with synchronous `tick()` calls; \
-                 the first tick re-enters the same constant-true rising handler before its edge \
-                 state is updated, causing unbounded recursion — move the helper call into the \
-                 run body",
-                super::V1Status::SilentlyMisLowers,
-            ));
-        }
-        let guaranteed_reentrant_helper_timed_wait = self.inline_frames.is_empty()
-            && !h.periodic
-            && matches!(h.phase, crate::ast::OnPhase::Checker)
-            && matches!(h.edge, crate::ast::EdgeMode::Rising)
-            && matches!(&*h.event.kind, ExprKind::Bool(true))
-            && !block_contains_wait_until(&h.body, true)
-            && entry_has_false_positive_timed_wait(&f);
-        if guaranteed_reentrant_helper_timed_wait {
-            return Err(super::not_implemented(
-                "a timed synchronous helper wait inside a statement-position `on` handler body",
-                "v1 polls the helper's always-false predicate with at least one synchronous \
-                 `tick()`; that tick re-enters the same constant-true rising handler before \
-                 its edge state is updated, causing unbounded recursion — move the helper \
-                 call into the run body",
-                super::V1Status::SilentlyMisLowers,
-            ));
-        }
-        let guaranteed_reentrant_helper_defined_untimed_wait = !self.inline_frames.is_empty()
-            && !h.periodic
-            && matches!(h.phase, crate::ast::OnPhase::Checker)
-            && matches!(h.edge, crate::ast::EdgeMode::Rising)
-            && matches!(&*h.event.kind, ExprKind::Bool(true))
-            && block_contains_wait_until(&h.body, false)
-            && matches!(
-                &f.blocks[f.entry.index()].terminator,
-                Terminator::WaitUntil { preds, .. }
-                    if preds.len() == 1
-                        && matches!(preds[0].expr, Expr::Literal { value: 0, .. })
-            );
-        if guaranteed_reentrant_helper_defined_untimed_wait {
-            return Err(super::not_implemented(
-                "an untimed wait in a helper-defined statement-position `on` handler",
-                "v1 emits the helper-defined handler as a synchronous callback; its \
-                 always-false wait polls with `tick()`, recursively firing the same \
-                 constant-true rising handler before edge state is updated — install the \
-                 handler directly in the run body and move its wait into run control flow",
-                super::V1Status::SilentlyMisLowers,
-            ));
-        }
-        let guaranteed_reentrant_helper_defined_timed_wait = !self.inline_frames.is_empty()
-            && !h.periodic
-            && matches!(h.phase, crate::ast::OnPhase::Checker)
-            && matches!(h.edge, crate::ast::EdgeMode::Rising)
-            && matches!(&*h.event.kind, ExprKind::Bool(true))
-            && block_contains_wait_until(&h.body, true)
-            && entry_has_false_positive_timed_wait(&f);
-        if guaranteed_reentrant_helper_defined_timed_wait {
-            return Err(super::not_implemented(
-                "a timed wait in a helper-defined statement-position `on` handler",
-                "v1 emits the helper-defined handler synchronously; its positive-timeout, \
-                 always-false wait executes `tick()` and recursively fires the same \
-                 constant-true rising handler before edge state is updated — install the \
-                 handler directly in the run body and move its wait into run control flow",
-                super::V1Status::SilentlyMisLowers,
-            ));
-        }
-        let guaranteed_reentrant_helper_wait = !h.periodic
-            && matches!(h.phase, crate::ast::OnPhase::Checker)
-            && matches!(h.edge, crate::ast::EdgeMode::Rising)
-            && matches!(&*h.event.kind, ExprKind::Bool(true))
-            && matches!(
-                &f.blocks[f.entry.index()].terminator,
-                Terminator::WaitCyclesSync(
-                    Expr::Literal { value, .. },
-                    _
-                ) if *value > 0
-            );
-        if guaranteed_reentrant_helper_wait {
-            return Err(super::not_implemented(
-                "a synchronously suspending helper inside a statement-position `on` handler body",
-                "v1 calls the helper from a per-cycle checker; its positive synchronous \
-                 `tick()` re-enters the same boolean trigger before the trigger state is \
-                 updated, causing unbounded recursion — move the helper call into the run \
-                 body, or gate the run body on the same condition",
-                super::V1Status::SilentlyMisLowers,
-            ));
-        }
-        if super::function_suspends(&f) {
-            return Err(unsupported(
-                "a `wait` inside a statement-position `on` handler body",
-                "the body runs from the per-cycle checker pass, and waits are not yet \
-                 represented safely there — move the wait into the run body, or gate the \
-                 run body on the same condition with `wait until`",
-            ));
-        }
         self.commit_pending_function(pending_id, f);
         let id = {
             let mut tables = self.side_tables.borrow_mut();
@@ -6171,7 +6994,7 @@ impl FuncBuilder<'_> {
     /// is rejected rather than silently mis-lowered.
     fn with_check_body<T>(
         &mut self,
-        temporals: &[crate::codegen::cpp_tb::Temporal],
+        temporals: &[crate::codegen::source_transform::Temporal],
         construct: &str,
         f: impl FnOnce(&mut Self) -> Result<T, LowerError>,
     ) -> Result<T, LowerError> {
@@ -6252,12 +7075,11 @@ impl FuncBuilder<'_> {
                     V1Status::SilentlyMisLowers,
                 ));
             }
-            return Err(unsupported(
-                construct,
-                "the body needs a statement-level step (a hoisted DUT read, an inlined \
-                 helper, or a transactor call), which cannot run inside a per-cycle \
-                 concurrent check",
-            ));
+            return Err(LowerError::Invalid(format!(
+                "{construct} must be a side-effect-free per-cycle expression; this body \
+                 needs a statement-level step (a hoisted DUT read, an inlined helper, or \
+                 a transactor call)"
+            )));
         }
         Ok(out)
     }
@@ -6268,7 +7090,7 @@ impl FuncBuilder<'_> {
     /// slot (v1's occurrence walk likewise does not recurse into operands).
     fn lower_temporal_slots(
         &mut self,
-        temporals: &[crate::codegen::cpp_tb::Temporal],
+        temporals: &[crate::codegen::source_transform::Temporal],
         construct: &str,
     ) -> Result<Vec<crate::ir::TemporalSlot>, LowerError> {
         let mut out = Vec::with_capacity(temporals.len());
@@ -6298,7 +7120,7 @@ impl FuncBuilder<'_> {
         };
         self.require_test_body(construct)?;
         let body = self.resolve_check_body(raw);
-        let temporals = crate::codegen::cpp_tb::collect_temporal_occurrences(&body);
+        let temporals = crate::codegen::source_transform::collect_temporal_occurrences(&body);
         let slots = self.lower_temporal_slots(&temporals, construct)?;
 
         let shape = match &*body.kind {
@@ -6354,7 +7176,7 @@ impl FuncBuilder<'_> {
             let id = crate::ir::PropertyCheckId(tables.property_checks.len() as u32);
             tables.property_checks.push(PropertyCheckSchema {
                 tag: format!("_p_{}_{}", raw.span.start, raw.span.end),
-                label: crate::codegen::cpp_tb::property_label(v, raw),
+                label: crate::codegen::source_transform::property_label(v, raw),
                 severity,
                 shape,
                 temporals: slots,
@@ -6395,7 +7217,7 @@ impl FuncBuilder<'_> {
             _ => format!("cov_{}_{}", raw.span.start, raw.span.end),
         };
         let body = self.resolve_check_body(raw);
-        let temporals = crate::codegen::cpp_tb::collect_temporal_occurrences(&body);
+        let temporals = crate::codegen::source_transform::collect_temporal_occurrences(&body);
         let slots = self.lower_temporal_slots(&temporals, construct)?;
         let cond = self.with_check_body(&temporals, construct, |b| b.lower_expr(&body))?;
         self.validate_truth_expr(&cond, "cover condition")?;
@@ -6427,11 +7249,13 @@ impl FuncBuilder<'_> {
         let Some(expr) = &v.expr else {
             return Err(LowerError::Invalid("assume without expression".to_string()));
         };
-        if crate::codegen::cpp_tb::is_concurrent_assertion(expr, &self.ctx.properties) {
+        if crate::codegen::source_transform::is_concurrent_assertion(expr, &self.ctx.properties) {
             return self.lower_property_check(crate::ir::PropertySeverity::AssumeFail, v, expr);
         }
         // Ports stay inline (lazy eval, like an immediate assert); a
         // transactor call edge hoists ahead of the check.
+        let bindings = self.source_bindings(expr);
+        let ports = self.source_ports(expr);
         let cond = self.lower_expr(expr)?;
         let cond = self.hoist_transactor_calls(cond);
         self.validate_truth_expr(&cond, "assume condition")?;
@@ -6439,7 +7263,7 @@ impl FuncBuilder<'_> {
             Some(e) => self.else_fail_literal(e)?,
             None => "assumption failed".to_string(),
         };
-        self.lower_immediate_check(cond, &msg, true)
+        self.lower_immediate_check(cond, &msg, true, expr, bindings, ports)
     }
 
     /// A destination for a queue `pop` whose value is discarded
@@ -6483,13 +7307,15 @@ impl FuncBuilder<'_> {
         // everything else is the immediate point-in-time check. The
         // legacy `property` keyword still parses but no longer changes
         // dispatch — same rule as v1's `is_concurrent_assertion`.
-        if crate::codegen::cpp_tb::is_concurrent_assertion(expr, &self.ctx.properties) {
+        if crate::codegen::source_transform::is_concurrent_assertion(expr, &self.ctx.properties) {
             return self.lower_property_check(crate::ir::PropertySeverity::Fail, v, expr);
         }
         // Ports stay inline (lazy assert eval), but a transactor-method
         // call edge cannot stay nested in the condition — hoist it into a
         // preceding `Stmt::TransactorCall` (the seam rule, and the call may
         // advance simulated time). `(helper.read(0) & 1) == 1`.
+        let bindings = self.source_bindings(expr);
+        let ports = self.source_ports(expr);
         let cond = self.lower_expr(expr)?; // ports allowed in assert conditions
         let cond = self.hoist_transactor_calls(cond);
         self.validate_truth_expr(&cond, "assert condition")?;
@@ -6497,7 +7323,7 @@ impl FuncBuilder<'_> {
             Some(e) => self.else_fail_literal(e)?,
             None => "assertion failed".to_string(),
         };
-        self.lower_immediate_check(cond, &msg, false)
+        self.lower_immediate_check(cond, &msg, false, expr, bindings, ports)
     }
 
     /// Lower an immediate assert/assume while preserving lazy diagnostic
@@ -6513,6 +7339,9 @@ impl FuncBuilder<'_> {
         cond: Expr,
         msg: &str,
         assume: bool,
+        source: &AstExpr,
+        bindings: std::collections::BTreeMap<String, crate::ir::LocalId>,
+        ports: std::collections::BTreeMap<String, crate::ir::PortRef>,
     ) -> Result<(), LowerError> {
         // Decide with an AST-only probe. Calling `lower_fmt` as the probe is
         // not safe: lowering a call under `&&`/`||` or `?:` can create blocks,
@@ -6520,6 +7349,14 @@ impl FuncBuilder<'_> {
         // selected failure-side CFG.
         if !self.fmt_requires_statement_materialization(msg)? {
             let on_fail = self.lower_fmt(msg)?;
+            self.condition_sources.push(crate::ir::ConditionSource {
+                source_id: self.current_source_id,
+                ports,
+                block: crate::ir::BlockId(self.current as u32),
+                statement: Some(self.blocks[self.current].stmts.len()),
+                expression: source.clone(),
+                bindings,
+            });
             if assume {
                 self.push(Stmt::AssumeCheck { cond, on_fail });
             } else {
@@ -6528,6 +7365,9 @@ impl FuncBuilder<'_> {
             return Ok(());
         }
 
+        // This transformed path intentionally has no source condition record:
+        // its synthetic unconditional diagnostic must not be mistaken for the
+        // original expression by the experimental SV preparation pass.
         // A CFG Branch cannot carry raw DUT reads: unlike the inline
         // AssertCheck emitter, control-flow terminators require every port
         // value to be sampled into a local first. The read still occurs
@@ -6625,10 +7465,55 @@ impl FuncBuilder<'_> {
             .iter()
             .any(|a| matches!(a, CallArg::Expr(e) if matches!(&*e.kind, ExprKind::Ident(_))));
         let what = if file.is_some() { "logf" } else { "log" };
+        // Per-message attributes (spec §7.7): `verbosity=LEVEL` overrides the
+        // severity's default verbosity and `id="..."` selects a
+        // `--verbosity-of ID=LEVEL` threshold. Both feed the runtime print
+        // filter only.
+        let mut attrs = crate::ir::LogAttrs::default();
         for a in args {
             let CallArg::Named { name, value } = a else {
                 continue;
             };
+            match name.name.as_str() {
+                "verbosity" => {
+                    let level = match &*value.kind {
+                        ExprKind::Ident(id) => crate::ir::LogVerbosity::parse(&id.name),
+                        _ => None,
+                    };
+                    let Some(level) = level else {
+                        return Err(LowerError::Invalid(format!(
+                            "`{what}(..., verbosity=...)` takes a verbosity level: LOW, \
+                             MEDIUM, HIGH, DEBUG or FULL (spec §7.7)"
+                        )));
+                    };
+                    if attrs.verbosity.replace(level).is_some() {
+                        return Err(LowerError::Invalid(format!(
+                            "`{what}` has more than one `verbosity=` argument"
+                        )));
+                    }
+                    continue;
+                }
+                "id" => {
+                    let id = match &*value.kind {
+                        ExprKind::String(s) if !s.contains("${") && !s.is_empty() => {
+                            Some(s.clone())
+                        }
+                        _ => None,
+                    };
+                    let Some(id) = id else {
+                        return Err(LowerError::Invalid(format!(
+                            "`{what}(..., id=...)` takes a non-empty, non-interpolated \
+                             string literal (spec §7.7)"
+                        )));
+                    };
+                    if attrs.id.replace(id).is_some() {
+                        return Err(LowerError::Invalid(format!(
+                            "`{what}` has more than one `id=` argument"
+                        )));
+                    }
+                }
+                _ => {}
+            }
             let hidden = match &*value.kind {
                 // Only a REAL severity can be hidden. `who = nosuch` was
                 // never going to become one — positionally it would have
@@ -6741,6 +7626,7 @@ impl FuncBuilder<'_> {
         self.push(Stmt::Log {
             level,
             args: fmt_args,
+            attrs,
         });
         Ok(())
     }
@@ -6798,8 +7684,13 @@ impl FuncBuilder<'_> {
             if let Some(declared) = declared_fixed {
                 if declared != ty {
                     return Err(LowerError::Invalid(format!(
-                        "`let {}` fixed-vector annotation does not match the testbench method return",
-                        l.name.name
+                        "`let {}` fixed-vector annotation does not match the testbench method return: {}",
+                        l.name.name,
+                        super::exprs::fixed_vec_mismatch_detail(
+                            &declared,
+                            &ty,
+                            "the method's return value"
+                        )
                     )));
                 }
             } else if l.ty.is_some() {
@@ -6851,11 +7742,14 @@ impl FuncBuilder<'_> {
     /// lockstep with `lower_fmt_impl`'s two materialization detectors, but it
     /// deliberately performs no IR lowering or builder mutation.
     fn fmt_requires_statement_materialization(&self, msg: &str) -> Result<bool, LowerError> {
-        let (_, captures) = crate::codegen::cpp_tb::process_interp(msg);
+        let (_, captures) = crate::codegen::source_transform::process_interp(msg);
         for capture in captures {
             let parsed = parse_fmt_capture(&capture.expr)?;
             if self.fmt_expr_has_hoistable_call(&parsed)?
                 || self.fmt_expr_has_conditional_hoistable_call(&parsed, false)?
+                || self
+                    .expr_value_prelude_summary(&parsed)
+                    .has_inline_statements()
             {
                 return Ok(true);
             }
@@ -6873,7 +7767,7 @@ impl FuncBuilder<'_> {
     }
 
     fn lower_fmt_impl(&mut self, msg: &str, hoist: bool) -> Result<FmtArgs, LowerError> {
-        let (fmt, caps) = crate::codegen::cpp_tb::process_interp(msg);
+        let (fmt, caps) = crate::codegen::source_transform::process_interp(msg);
         let mut parsed_caps = Vec::with_capacity(caps.len());
         for c in caps {
             // `Invalid`, not `Unsupported`. A capture that does not parse is
@@ -6897,7 +7791,8 @@ impl FuncBuilder<'_> {
                 Ok::<_, LowerError>(
                     found
                         || self.fmt_expr_has_hoistable_call(e)?
-                        || self.fmt_expr_has_conditional_hoistable_call(e, false)?,
+                        || self.fmt_expr_has_conditional_hoistable_call(e, false)?
+                        || self.expr_value_prelude_summary(e).has_inline_statements(),
                 )
             })?;
         let mut args = Vec::with_capacity(parsed_caps.len());
@@ -7016,6 +7911,7 @@ impl FuncBuilder<'_> {
             let call = std::mem::replace(e, AstExpr::new(ExprKind::Bool(false), e.span));
             let span = call.span;
             let lowered = self.lower_expr(&call)?;
+            let lowered = self.hoist_fmt_ports(lowered);
             let ty = self.expr_type(&lowered).unwrap_or(IrType::Unknown);
             // Use a source name that is unique BEFORE `declare` sees it, so
             // `declare` stores it verbatim (no dedup suffix) and scope-keys
@@ -7371,153 +8267,6 @@ impl FuncBuilder<'_> {
     }
 }
 
-/// Whether `block` contains a source-written `wait until` of the requested
-/// timeout shape, descending ordinary control flow but not nested handlers.
-/// This preserves source provenance that is lost after helper CFG inlining.
-fn block_contains_wait_until(block: &crate::ast::Block, timed: bool) -> bool {
-    fn stmt_contains(s: &AstStmt, timed: bool) -> bool {
-        match &s.kind {
-            StmtKind::WaitUntil { timeout, .. } => timeout.is_some() == timed,
-            StmtKind::For(s) => block_contains_wait_until(&s.body, timed),
-            StmtKind::Repeat(s) => block_contains_wait_until(&s.body, timed),
-            StmtKind::Loop(b) => block_contains_wait_until(b, timed),
-            StmtKind::While { body, .. } => block_contains_wait_until(body, timed),
-            StmtKind::If(s) => {
-                block_contains_wait_until(&s.then_block, timed)
-                    || s.elsifs
-                        .iter()
-                        .any(|(_, b)| block_contains_wait_until(b, timed))
-                    || s.else_block
-                        .as_ref()
-                        .is_some_and(|b| block_contains_wait_until(b, timed))
-            }
-            StmtKind::After { body, .. } => block_contains_wait_until(body, timed),
-            StmtKind::Fork(s) => s
-                .branches
-                .iter()
-                .any(|b| block_contains_wait_until(b, timed)),
-            StmtKind::Parallel(bs) | StmtKind::Schedule(bs) => bs
-                .iter()
-                .any(|b| block_contains_wait_until(b, timed)),
-            StmtKind::Select(arms) => arms
-                .iter()
-                .any(|a| block_contains_wait_until(&a.action, timed)),
-            // A nested `on` owns a different callback and is classified when
-            // that handler itself is lowered.
-            StmtKind::On(_) => false,
-            _ => false,
-        }
-    }
-
-    block.stmts.iter().any(|s| stmt_contains(s, timed))
-}
-
-fn block_entry_guarantees_named_wait(block: &crate::ast::Block) -> bool {
-    let Some(first) = block.stmts.first() else {
-        return false;
-    };
-    match &first.kind {
-        StmtKind::Wait { clock: Some(_), .. } => true,
-        StmtKind::If(s) => literal_if_taken_block(s)
-            .is_some_and(block_entry_guarantees_named_wait)
-            || if_all_paths_guarantee_named_wait(s),
-        StmtKind::Repeat(s) if positive_int_literal(&s.count) => {
-            block_entry_guarantees_named_wait(&s.body)
-        }
-        StmtKind::Loop(body) => block_entry_guarantees_named_wait(body),
-        StmtKind::While { cond, body, .. } if literal_bool_value(cond) == Some(true) => {
-            block_entry_guarantees_named_wait(body)
-        }
-        StmtKind::For(s) if literal_range_non_empty(&s.iter) => {
-            block_entry_guarantees_named_wait(&s.body)
-        }
-        _ => false,
-    }
-}
-
-fn if_all_paths_guarantee_named_wait(stmt: &crate::ast::IfStmt) -> bool {
-    block_entry_guarantees_named_wait(&stmt.then_block)
-        && stmt
-            .elsifs
-            .iter()
-            .all(|(_, block)| block_entry_guarantees_named_wait(block))
-        && stmt
-            .else_block
-            .as_ref()
-            .is_some_and(block_entry_guarantees_named_wait)
-}
-
-fn literal_if_taken_block(stmt: &crate::ast::IfStmt) -> Option<&crate::ast::Block> {
-    match literal_bool_value(&stmt.cond)? {
-        true => return Some(&stmt.then_block),
-        false => {}
-    }
-    for (cond, block) in &stmt.elsifs {
-        match literal_bool_value(cond)? {
-            true => return Some(block),
-            false => {}
-        }
-    }
-    stmt.else_block.as_ref()
-}
-
-fn literal_bool_value(expr: &AstExpr) -> Option<bool> {
-    match &*expr.kind {
-        ExprKind::Bool(value) => Some(*value),
-        ExprKind::Paren(inner) => literal_bool_value(inner),
-        _ => None,
-    }
-}
-
-fn positive_int_literal(expr: &AstExpr) -> bool {
-    match &*expr.kind {
-        ExprKind::Int(s) => super::exprs::parse_int_literal_expr(expr)
-            .or_else(|| super::exprs::parse_sized_int_literal(s))
-            .is_some_and(|value| value > 0),
-        ExprKind::Paren(inner) => positive_int_literal(inner),
-        _ => false,
-    }
-}
-
-fn literal_range_non_empty(expr: &AstExpr) -> bool {
-    fn value(expr: &AstExpr) -> Option<u64> {
-        match &*expr.kind {
-            ExprKind::Int(s) => super::exprs::parse_int_literal_expr(expr)
-                .or_else(|| super::exprs::parse_sized_int_literal(s)),
-            ExprKind::Paren(inner) => value(inner),
-            _ => None,
-        }
-    }
-
-    let ExprKind::RangeLit {
-        lo: Some(lo),
-        hi: Some(hi),
-    } = &*expr.kind
-    else {
-        return false;
-    };
-    matches!((value(lo), value(hi)), (Some(lo), Some(hi)) if lo <= hi)
-}
-
-fn entry_has_false_positive_timed_wait(f: &crate::ir::TbFunction) -> bool {
-    let entry = &f.blocks[f.entry.index()];
-    let Terminator::WaitUntilTimeout { preds, cycles, .. } = &entry.terminator else {
-        return false;
-    };
-    if preds.len() != 1 || !matches!(preds[0].expr, Expr::Literal { value: 0, .. }) {
-        return false;
-    }
-    let Expr::Local(budget) = cycles else {
-        return false;
-    };
-    entry.stmts.iter().any(|s| {
-        matches!(
-            s,
-            Stmt::Assign(id, Expr::Literal { value, .. }) if id == budget && *value > 0
-        )
-    })
-}
-
 /// Children of an AST expression to visit when hoisting message calls,
 /// in source (left-to-right) evaluation order. Deliberately does NOT
 /// descend into a `Call`'s own subtree — the caller decides per-node
@@ -7606,7 +8355,7 @@ fn fmt_arg_type_is_scalar(ty: &IrType) -> bool {
 }
 
 fn parse_fmt_capture(capture: &str) -> Result<AstExpr, LowerError> {
-    crate::parser::parse_expr_fragment(capture).map_err(|_| {
+    crate::parser::parse_expr_fragment_unanchored(capture).map_err(|_| {
         LowerError::Invalid(format!(
             "`${{{capture}}}` is not an expression; an interpolation holds one complete expression, optionally followed by `:` and a format spec"
         ))
@@ -7614,10 +8363,10 @@ fn parse_fmt_capture(capture: &str) -> Result<AstExpr, LowerError> {
 }
 
 pub(crate) fn lazy_message_call_error(what: &str) -> LowerError {
-    unsupported(
-        &format!("{what} inside a message"),
-        "the call is conditionally evaluated; bind the lazy expression to a `let` before formatting it",
-    )
+    LowerError::Invalid(format!(
+        "{what} inside a message cannot be represented by the lazy failure-side CFG; \
+         bind the expression to a `let` before formatting it"
+    ))
 }
 
 /// The `callee` of a `let ... = <callee>(...)` initializer when the RHS is

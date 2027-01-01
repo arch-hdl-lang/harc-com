@@ -44,14 +44,37 @@ impl WidthMethodsTest for WidthMethodsTb
         assert z32 == 0x000000AB
             else fail("zext<32>: got 0x${z32:08x}")
 
+        // Explicit zext is bit-pattern preserving, even when a signed
+        // narrow source is carried in a wider host integer.
+        let neg8 : sint<8> = -1
+        let neg8_z16 = neg8.zext<16>()
+        let neg8_z64 = neg8.zext<64>()
+        let neg8_z128 : uint<128> = neg8.zext<128>()
+        let neg64 : sint<64> = -1
+        let neg64_z128 : uint<128> = neg64.zext<128>()
+        assert neg8_z16 == 255
+            else fail("sint<8>(-1).zext<16> did not produce 0x00ff")
+        assert neg8_z64 == 255
+            else fail("sint<8>(-1).zext<64> did not produce 0xff")
+        assert neg8_z128 == 255
+            else fail("sint<8>(-1).zext<128> did not produce 0xff")
+        assert neg64_z128 == 0xFFFFFFFFFFFFFFFF
+            else fail("sint<64>(-1).zext<128> did not preserve 64 source bits")
+
         // ── sext: sign-extension ────────────────────────────────────
+        // The result is a sign-extended `sint<N>` value at every width:
+        // all-ones in N bits is -1 (and still 0xFFFF in its low 16 bits).
         let s8 : uint<8> = 0xFF              // MSB set → sign-extends to all-ones
         let se16 = s8.sext<16>()
         let se32 = s8.sext<32>()
-        assert se16 == 0xFFFF
-            else fail("sext<16> of 0xFF: got 0x${se16:04x}")
-        assert se32 == 0xFFFFFFFF
-            else fail("sext<32> of 0xFF: got 0x${se32:08x}")
+        assert se16 == -1
+            else fail("sext<16> of 0xFF: got ${se16}, want -1")
+        assert se16.zext<32>() == 0xFFFF
+            else fail("sext<16> of 0xFF: low 16 bits 0x${se16.zext<32>():04x}")
+        assert se16 < 0
+            else fail("sext<16> of 0xFF is not negative")
+        assert se32 == -1
+            else fail("sext<32> of 0xFF: got ${se32}, want -1")
 
         // Positive value: MSB clear → no extension change.
         let p8 : uint<8> = 0x7F

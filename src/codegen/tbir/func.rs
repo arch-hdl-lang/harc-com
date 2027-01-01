@@ -22,13 +22,14 @@
 
 use super::expr::{
     bounded_count_expr_cpp, comp_base_cpp_subst_cx, escape_c, expr_cpp, expr_is_signed,
-    expr_static_width, fmt_arg_cpp, helper_cpp_name, lane_index_cpp, lane_width, local_cpp_name,
+    expr_static_width, fmt_args_cpp, helper_cpp_name, lane_index_cpp, lane_width, local_cpp_name,
     local_ir_type, owner_tb, port_read, port_signal, required_testbench_receiver,
     scalar_assignment_expr_cpp, truthy_expr_cpp, wide_words_over_128, BusAdapterRenderBindings,
     CallableRenderBindings, ECx, RuntimeCellRenderBinding, TestbenchBusAdapterPlan,
 };
-use crate::codegen::cpp_tb::{
-    EmitError, TBIR_RANDOMIZE_CONTEXT_SENTINEL, TBIR_RANDOMIZE_SEQUENCER_SCOPE_SENTINEL,
+use crate::codegen::emission::EmitError;
+use crate::codegen::randomize::{
+    TBIR_RANDOMIZE_CONTEXT_SENTINEL, TBIR_RANDOMIZE_SEQUENCER_SCOPE_SENTINEL,
     TBIR_RANDOMIZE_STATE_SENTINEL, TBIR_RANDOMIZE_TARGET_SENTINEL,
     TBIR_RANDOMIZE_TSEQ_SCOPE_SENTINEL,
 };
@@ -156,7 +157,12 @@ pub(super) struct TestHookRenderBindings<'a> {
     pub flow: FlowRenderBindings<'a>,
     pub runtime_cells: Option<RuntimeCellRenderBinding<'a>>,
     pub common_contextual_tseqs: Option<&'a BTreeSet<FunctionId>>,
+    pub randomize_snippets: &'a [String],
+    pub outofline_lifecycle: Option<&'a HashMap<FunctionId, LifecycleEmit>>,
     pub durable_capture: bool,
+    /// Scheduler used by suspending statement-cycle
+    /// hooks. Other hook kinds remain synchronous.
+    pub async_scheduler: &'a str,
 }
 
 /// Per-local emitted C++ names. Lowering already deduplicated names
@@ -238,7 +244,7 @@ fn randomize_snippet_for(
                 .is_some_and(|schema| schema.kind == crate::ir::ComponentKindTag::Sequencer) =>
         {
             let schema = &prog.components[component.index()];
-            let member = crate::codegen::cpp_tb::component_unique_registry_name(
+            let member = crate::codegen::render_support::component_unique_registry_name(
                 schema.fields.iter().map(|field| field.name.as_str()),
             );
             self_receiver
@@ -252,6 +258,36 @@ fn randomize_snippet_for(
         }
         _ => String::new(),
     };
+    let mut snippet = snippet.clone();
+    for (_, local, _) in &site.scalar_bindings {
+        let name = names.get(local.index()).ok_or_else(|| {
+            EmitError(format!(
+                "tbir randomize scalar binding references missing local {}",
+                local.0
+            ))
+        })?;
+        snippet = snippet.replace(
+            &crate::codegen::randomize::scalar_binding_sentinel(*local),
+            name,
+        );
+    }
+    if let Some(sv) = &site.sv_constraints {
+        let mut array = "_harc_sv_capture_values".to_string();
+        while names.contains(&array) {
+            array.push('_');
+        }
+        snippet = snippet.replace(crate::codegen::randomize::SV_CAPTURE_ARRAY, &array);
+        for (index, capture) in sv.captures.iter().enumerate() {
+            let name = names.get(capture.local.index()).ok_or_else(|| {
+                EmitError(format!("tbir randomize capture {} has no local binding", capture.name))
+            })?;
+            let value = match &capture.field {
+                Some(field) => format!("{name}.{field}"),
+                None => name.clone(),
+            };
+            snippet = snippet.replace(&crate::codegen::randomize::sv_capture_sentinel(index), &value);
+        }
+    }
     Ok(Some(
         snippet
             .replace(TBIR_RANDOMIZE_TARGET_SENTINEL, dst)
@@ -514,7 +550,7 @@ fn emit_function_with_tseq_calls(
                         if let Some(context) = cx.bindings.run_context {
                             writeln!(
                                 out,
-                                "{pad3}harc_wait_clock_cycles({context}, \"{}\", (long long)({n}));",
+                                "{pad3}if (!harc_wait_clock_cycles({context}, \"{}\", (long long)({n}))) throw harc_rt::HarcFatalAbort{{}};",
                                 super::expr::escape_c(&c.name)
                             )
                             .ok();
@@ -525,7 +561,7 @@ fn emit_function_with_tseq_calls(
                             // simulated time edge-by-edge until the named
                             // clock has seen N more rising edges, then run
                             // the checkers.
-                            emit_local_qualified_clock_wait(out, &pad3, c.index, &n);
+                            emit_local_qualified_clock_wait(out, &pad3, c.index, &n, true);
                         }
                     }
                 }
@@ -541,7 +577,12 @@ fn emit_function_with_tseq_calls(
                     .run_context
                     .map(|context| format!("harc_tseq_tick({context})"))
                     .unwrap_or_else(|| "tick()".to_string());
-                writeln!(out, "{pad3}for (int _w = 0; _w < {n}; _w++) {tick};").ok();
+                writeln!(
+                    out,
+                    "{pad3}for (int64_t _w = 0; _w < {n}; _w++) {}",
+                    fatal_guarded_tick(&tick)
+                )
+                .ok();
                 writeln!(out, "{pad3}__bb = {};", b.0).ok();
             }
             Terminator::WaitTimePs(ps, b) => {
@@ -549,15 +590,15 @@ fn emit_function_with_tseq_calls(
                 // duration: advance absolute time, no coroutine yield,
                 // no checker pass.
                 if let Some(context) = cx.bindings.run_context {
-                    writeln!(
-                        out,
-                        "{pad3}harc_eval_clocks_until({context}, {context}.now_ps + {ps});"
-                    )
-                    .ok();
+                    let now = format!("{context}.now_ps");
+                    emit_wall_clock_wait(out, &pad3, &now, *ps, *b, |target| {
+                        format!("harc_eval_clocks_until({context}, {target})")
+                    });
                 } else {
-                    writeln!(out, "{pad3}eval_clocks_until(now_ps + {ps});").ok();
+                    emit_wall_clock_wait(out, &pad3, "now_ps", *ps, *b, |target| {
+                        format!("eval_clocks_until({target})")
+                    });
                 }
-                writeln!(out, "{pad3}__bb = {};", b.0).ok();
             }
             Terminator::Return => {
                 writeln!(out, "{pad3}__done = true;").ok();
@@ -632,6 +673,7 @@ fn emit_function_with_tseq_calls(
                              harc_rt::harc_lifecycle_yield(); _lc_sub.resume(); }}"
                         )
                         .ok();
+                        writeln!(out, "{pad3}{INDENT}if (_lc_sub.fatal_aborted()) throw harc_rt::HarcFatalAbort{{}};").ok();
                         writeln!(out, "{pad3}{INDENT}_lc_sub.destroy(); }}").ok();
                     }
                     None => {
@@ -831,7 +873,7 @@ pub(super) fn lifecycle_shareable_kind(func: &TbFunction) -> Option<LifecycleEmi
             // `Randomize` draws from the file-scope `harc_rng` global — an
             // out-of-line body COULD emit it — but sharing a randomize-bearing
             // lifecycle would only be RNG-order-correct because `ShareScan`
-            // (`src/codegen/cpp_tb::desugar_impl_for_test_sharing_lifecycle`)
+            // (`src/codegen/lifecycle_transform::desugar_impl_for_test_sharing_lifecycle`)
             // rejects randomize-bearing testbenches upstream, so no
             // `TestbenchLifecycle` is ever minted for one. That invariant is
             // not enforced HERE, so return `None` defensively: if a future
@@ -1591,8 +1633,8 @@ fn callable_value_cty(prog: &TbProgram, ty: &IrType) -> Result<String, EmitError
 
 #[cfg(test)]
 mod value_abi_type_tests {
-    use super::super::field_scalar_cty;
-    use crate::codegen::cpp_tb::ir_vec_elem_class;
+    use super::super::{field_scalar_cty, local_scalar_cty};
+    use crate::codegen::render_support::ir_vec_elem_class;
     use crate::ir::{sequence_element_compatible, value_abi_class, IrType, ValueAbiClass};
 
     #[test]
@@ -1622,6 +1664,7 @@ mod value_abi_type_tests {
             assert_eq!(value_abi_class(&ty), Some(class));
             assert_eq!(ir_vec_elem_class(&ty).as_deref(), Some(cpp));
             assert_eq!(field_scalar_cty(&ty), cpp);
+            assert_eq!(local_scalar_cty(&ty), cpp);
         }
     }
 
@@ -1835,16 +1878,46 @@ fn emit_tseq_impl(
                 let n = bounded_count_expr_cpp(&cx, n, i64::MAX as u64)?;
                 writeln!(
                     out,
-                    "{pad3}for (int64_t _w = 0; _w < (int64_t)({n}); _w++) tick();"
+                    "{pad3}for (int64_t _w = 0; _w < (int64_t)({n}); _w++) {}",
+                    fatal_guarded_tick("tick()")
                 )
                 .ok();
                 writeln!(out, "{pad3}__bb = {};", b.0).ok();
             }
             Terminator::WaitUntil { preds, mode, succ } => {
                 let cond = preds_cpp(&cx, preds, *mode)?;
-                writeln!(out, "{pad3}while (!({cond})) tick();").ok();
+                writeln!(
+                    out,
+                    "{pad3}while (!({cond})) {}",
+                    fatal_guarded_tick("tick()")
+                )
+                .ok();
                 writeln!(out, "{pad3}__bb = {};", succ.0).ok();
             }
+            Terminator::WaitTimePs(ps, b) => match emission {
+                TseqEmission::LocalLambda => {
+                    emit_wall_clock_wait(out, &pad3, "now_ps", *ps, *b, |target| {
+                        format!("eval_clocks_until({target})")
+                    });
+                }
+                TseqEmission::Common {
+                    needs_context: true,
+                    ..
+                } => {
+                    emit_wall_clock_wait(out, &pad3, "ctx.now_ps", *ps, *b, |target| {
+                        format!("harc_eval_clocks_until(ctx, {target})")
+                    });
+                }
+                TseqEmission::Common {
+                    needs_context: false,
+                    ..
+                } => {
+                    return Err(EmitError(format!(
+                        "tbir: tseq `{}` has a wall-clock wait without runtime context",
+                        func.name
+                    )));
+                }
+            },
             Terminator::Randomize {
                 target,
                 constraints,
@@ -1885,7 +1958,6 @@ fn emit_tseq_impl(
             },
             other @ (Terminator::WaitCycles(_, Some(_), _)
             | Terminator::WaitCyclesSync(_, _)
-            | Terminator::WaitTimePs(_, _)
             | Terminator::WaitUntilTimeout { .. }
             | Terminator::TbLifecycleCall { .. }
             | Terminator::Fatal(_)) => {
@@ -2124,16 +2196,37 @@ fn emit_helper_function_with_linkage(
                     writeln!(out, "{pad3}{name} = decltype({name}){{}};").ok();
                 }
                 Stmt::ComponentInit {
-                    local, component, ..
+                    local,
+                    component,
+                    mode,
                 } => {
                     let name = &names[local.index()];
-                    prog.components.get(component.index()).ok_or_else(|| {
+                    let schema = prog.components.get(component.index()).ok_or_else(|| {
                         EmitError(format!(
                             "tbir: ComponentInit of `{name}` in pure helper {} references missing component c{}",
                             func.name, component.0
                         ))
                     })?;
                     writeln!(out, "{pad3}{name} = decltype({name}){{}};").ok();
+                    super::emit_component_runtime_reset(out, prog, *component, name, 3);
+                    super::emit_on_handler_regs(
+                        out,
+                        prog,
+                        *component,
+                        name,
+                        false,
+                        *mode,
+                        None,
+                        None,
+                        None,
+                        3,
+                    )?;
+                    for edge in &schema.connects {
+                        if super::edge_is_enabled(prog, *component, *mode, edge) {
+                            super::emit_one_connect(out, prog, name, edge, None, 3);
+                        }
+                    }
+                    super::emit_nested_connects(out, prog, *component, name, *mode, None, 3);
                 }
                 Stmt::RecordFieldWrite { .. } => {
                     emit_stmt(out, prog, &cx, &prog.records, &[], s, 3)?;
@@ -2251,7 +2344,7 @@ fn test_hook_cpp_name(cx: &ECx<'_>, function: FunctionId) -> Result<String, Emit
         .test_hook(function)
 }
 
-fn component_base_schema<'a>(
+pub(super) fn component_base_schema<'a>(
     cx: &ECx<'a>,
     base: &crate::ir::ComponentBase,
 ) -> Result<&'a crate::ir::ComponentSchema, EmitError> {
@@ -2272,6 +2365,18 @@ fn component_base_schema<'a>(
                 )))
             }
         },
+        ComponentBase::LocalPath { local, path } => {
+            let component = match cx.func.locals.get(local.index()).map(|l| &l.ty) {
+                Some(IrType::Component(component)) => *component,
+                _ => {
+                    return Err(EmitError(format!(
+                        "tbir: component value local %{} in {} has no component type",
+                        local.0, cx.func.name
+                    )))
+                }
+            };
+            (component, path)
+        }
         ComponentBase::SelfField => match cx.func.kind {
             FunctionKind::ComponentMethod { component, .. } => (component, &[]),
             _ => {
@@ -2416,30 +2521,89 @@ fn scalar_sink_expr_cpp(
         {
             scalar_assignment_expr_cpp(cx, value, &ty)
         }
+        // A width-erased 64-bit host value widened into a signed carrier
+        // wider than 64 bits sign-extends from bit 63, as it does into any
+        // `sint<N>` of 64 bits or fewer (see `scalar_assignment_expr_cpp`).
+        Some(ty @ IrType::SInt(Some(target)))
+            if target > 64
+                && !matches!(value, Expr::Literal { .. } | Expr::WideLiteral(_))
+                && expr_static_width(cx, value).is_none() =>
+        {
+            scalar_assignment_expr_cpp(cx, value, &ty)
+        }
         _ => expr_cpp(cx, value),
     }
 }
 
-fn emit_local_qualified_clock_wait(out: &mut String, pad: &str, clock_index: usize, cycles: &str) {
+/// Wall-clock wait with an explicit entry guard for positive durations.
+/// Runtime clock/callback checkpoints also unwind on fatal, including on the
+/// final edge or entry to a zero-duration advance (spec §7.7).
+fn emit_wall_clock_wait(
+    out: &mut String,
+    pad: &str,
+    now: &str,
+    ps: i64,
+    succ: BlockId,
+    advance: impl Fn(&str) -> String,
+) {
+    if ps > 0 {
+        writeln!(
+            out,
+            "{pad}{{ if (_fatal) throw harc_rt::HarcFatalAbort{{}}; \
+             unsigned __int128 _harc_wall_target = {now} + {ps}; {}; \
+             if (_fatal && {now} < _harc_wall_target) throw harc_rt::HarcFatalAbort{{}}; }}",
+            advance(&format!("{now} + {ps}"))
+        )
+        .ok();
+    } else {
+        writeln!(out, "{pad}{};", advance(&format!("{now} + {ps}"))).ok();
+    }
+    writeln!(out, "{pad}__bb = {};", succ.0).ok();
+}
+
+/// Guard synchronous cycle/predicate waits before each tick. Runtime
+/// checkpoints inside the tick propagate fatal before a caller can continue.
+fn fatal_guarded_tick(tick: &str) -> String {
+    format!("{{ if (_fatal) throw harc_rt::HarcFatalAbort{{}}; {tick}; }}")
+}
+
+/// The explicit owed-edge guard supplements runtime cancellation checkpoints.
+/// Hooks omit that legacy guard, but callback/actor checkpoints can still
+/// unwind their synchronous dispatch through the enclosing coroutine/driver.
+fn emit_local_qualified_clock_wait(
+    out: &mut String,
+    pad: &str,
+    clock_index: usize,
+    cycles: &str,
+    abort_on_fatal: bool,
+) {
     writeln!(
         out,
-        "{pad}{{ if (_harc_actor_tick_due) {{ _harc_advance_actors(); _harc_actor_tick_due = false; }} long long _target = clocks_[{clock_index}].rising_count + (long long)({cycles}); while (clocks_[{clock_index}].rising_count < _target && !_fatal) {{"
+        "{pad}{{ if (_harc_actor_tick_due) {{ _harc_advance_actors(); harc_rt::cancellation_point(); _harc_actor_tick_due = false; }} uint64_t _remaining = (uint64_t)({cycles}); while (_remaining > 0 && !_fatal) {{"
     )
     .ok();
-    writeln!(out, "{pad}{INDENT}int _before_cycle = cycle_count;").ok();
+    writeln!(out, "{pad}{INDENT}uint64_t _before_rising = clocks_[{clock_index}].rising_count;").ok();
+    writeln!(out, "{pad}{INDENT}uint64_t _before_cycle = cycle_count;").ok();
     writeln!(
         out,
-        "{pad}{INDENT}long long _next = clocks_[0].next_edge_ps;"
+        "{pad}{INDENT}unsigned __int128 _next = clocks_[0].next_edge_ps;"
     )
     .ok();
     writeln!(out, "{pad}{INDENT}for (auto& _ck : clocks_) if (_ck.next_edge_ps < _next) _next = _ck.next_edge_ps;").ok();
     writeln!(out, "{pad}{INDENT}eval_clocks_until(_next);").ok();
+    writeln!(out, "{pad}{INDENT}uint64_t _advanced = clocks_[{clock_index}].rising_count - _before_rising;").ok();
+    writeln!(out, "{pad}{INDENT}if (_advanced > 0) _remaining = _advanced >= _remaining ? 0 : _remaining - _advanced;").ok();
     writeln!(
         out,
-        "{pad}{INDENT}if (cycle_count != _before_cycle) _harc_advance_actors();"
+        "{pad}{INDENT}if (cycle_count != _before_cycle) _harc_advance_actors(); harc_rt::cancellation_point();"
     )
     .ok();
-    writeln!(out, "{pad}}} for (auto& _c : _checkers) _c(); }}").ok();
+    let abort = if abort_on_fatal {
+        " if (_remaining > 0) throw harc_rt::HarcFatalAbort{};"
+    } else {
+        ""
+    };
+    writeln!(out, "{pad}}} for (auto& _c : _checkers) {{ _c(); harc_rt::cancellation_point(); }}{abort} }}").ok();
 }
 
 fn event_payload_ir_type(payload: crate::ir::EventPayload) -> IrType {
@@ -2751,10 +2915,10 @@ fn emit_cycle_handler(
             writeln!(out, "{pad1}int64_t {tag}_period = (int64_t)({period});").ok();
             writeln!(
                 out,
-                "{pad1}if ({tag}_period > 0 && (int64_t)cycle_count - {last} >= {tag}_period) {{"
+                "{pad1}if ({tag}_period > 0 && cycle_count - {last} >= (uint64_t){tag}_period) {{"
             )
             .ok();
-            writeln!(out, "{pad2}{last} = (int64_t)cycle_count;").ok();
+            writeln!(out, "{pad2}{last} = cycle_count;").ok();
             writeln!(out, "{pad2}{lambda}();").ok();
             writeln!(out, "{pad1}}}").ok();
         }
@@ -2917,6 +3081,19 @@ fn emit_stmt(
     let names = cx.names;
     match s {
         Stmt::Assign(l, e) => {
+            if let Some(resolved) = &func.sv_assignments {
+                let location = func.blocks.iter().enumerate().find_map(|(block, body)| {
+                    body.stmts.iter().position(|stmt| std::ptr::eq(stmt, s))
+                        .map(|statement| (block, statement))
+                }).ok_or_else(|| EmitError("SV assignment lost original statement identity".into()))?;
+                let row = resolved.iter().find(|row| row.block.index() == location.0
+                    && row.statement == location.1 && row.destination == *l)
+                    .ok_or_else(|| EmitError("SV assignment has no resolved expression".into()))?;
+                let name = local_cpp_name(cx, *l)?;
+                let value = super::sv_integer::render_sink(&row.expression, &|leaf| super::expr::sv_leaf_cpp(cx, leaf))?;
+                writeln!(out, "{pad}{name} = {value};").ok();
+                return Ok(());
+            }
             // TransactorMethod call edge — the IR carries only the
             // call; the single-site backend expands it here into v1's
             // blocking req/rsp wire protocol (the verifier pinned the
@@ -2937,6 +3114,10 @@ fn emit_stmt(
             let name = local_cpp_name(cx, *l)?;
             let e = scalar_sink_expr_cpp(cx, e, local_ir_type(cx, *l).cloned())?;
             writeln!(out, "{pad}{name} = {e};").ok();
+        }
+        Stmt::HelperCall { call } => {
+            let e = expr_cpp(cx, call)?;
+            writeln!(out, "{pad}{e};").ok();
         }
         Stmt::RecordInit(l, r) => {
             let name = local_cpp_name(cx, *l)?;
@@ -2964,16 +3145,85 @@ fn emit_stmt(
             writeln!(out, "{pad}{name} = decltype({name}){{}};").ok();
         }
         Stmt::ComponentInit {
-            local, component, ..
+            local,
+            component,
+            mode,
         } => {
             let name = local_cpp_name(cx, *local)?;
-            prog.components.get(component.index()).ok_or_else(|| {
+            let schema = prog.components.get(component.index()).ok_or_else(|| {
                 EmitError(format!(
                     "tbir: ComponentInit of `{name}` in {} references missing component c{}",
                     func.name, component.0
                 ))
             })?;
             writeln!(out, "{pad}{name} = decltype({name}){{}};").ok();
+            super::emit_component_runtime_reset(out, prog, *component, &name, depth);
+            super::emit_on_handler_regs(
+                out,
+                prog,
+                *component,
+                &name,
+                false,
+                *mode,
+                None,
+                None,
+                cx.bindings.run_context,
+                depth,
+            )?;
+            for edge in &schema.connects {
+                if super::edge_is_enabled(prog, *component, *mode, edge) {
+                    super::emit_one_connect(
+                        out,
+                        prog,
+                        &name,
+                        edge,
+                        cx.bindings.run_context,
+                        depth,
+                    );
+                }
+            }
+            super::emit_nested_connects(
+                out,
+                prog,
+                *component,
+                &name,
+                *mode,
+                cx.bindings.run_context,
+                depth,
+            );
+            let dut_receiver = cx.bindings.dut_receiver.unwrap_or("dut");
+            super::emit_component_dut_bindings(
+                out,
+                prog,
+                *component,
+                &name,
+                cx.dut_type,
+                dut_receiver,
+                depth,
+            )?;
+            super::emit_component_covergroup_registrations(
+                out,
+                prog,
+                *component,
+                &name,
+                cx.lanes,
+                cx.lanes,
+                cx.dut_access,
+            )?;
+            super::emit_lifecycle_checkers(
+                out,
+                prog,
+                *component,
+                &name,
+                *mode,
+                cx.dut_type,
+                cx.dut_access,
+                cx.lanes,
+                None,
+                None,
+                cx.bindings.run_context,
+                depth,
+            )?;
         }
         Stmt::TransactorCall { dest, call } => {
             let Expr::Call(
@@ -3569,6 +3819,21 @@ fn emit_stmt(
         }
         Stmt::DutWrite(p, e) => {
             let sig = port_signal(cx, p)?;
+            if let Some(rows) = &func.sv_writes {
+                let row = rows.iter().find(|row| row.statement.is_some_and(|i| std::ptr::eq(&func.blocks[row.block.index()].stmts[i], s)))
+                    .ok_or_else(|| EmitError("SV DUT write has no resolved expression".into()))?;
+                let value = super::sv_integer::render(&row.expression, &|leaf| super::expr::sv_leaf_cpp(cx, leaf))?;
+                if let Some((index,bound,packed)) = super::expr::sv_index_cpp(cx,p)? {
+                    let write = if let Some(width) = packed {
+                        let mask = if width == 128 { "~static_cast<_harc_u128>(0)".to_string() }
+                            else { format!("((static_cast<_harc_u128>(1) << {width}) - 1)") };
+                        format!("unsigned shift = static_cast<unsigned>(idx) * {width}; auto mask = ({mask}) << shift; harc_rt::harc_assign(signal, (static_cast<_harc_u128>(harc_rt::harc_read(signal)) & ~mask) | ((bits << shift) & mask));")
+                    } else { "harc_rt::harc_assign(signal[static_cast<size_t>(idx)], bits);".to_string() };
+                    let bound = if packed.is_some() { bound } else { "std::size(signal)".into() };
+                    writeln!(out, "{pad}([](auto& signal, _harc_u128 idx, _harc_u128 bits) {{ if (idx < {bound}) {{ {write} }} }}({sig}, {index}, {value}));").ok();
+                } else { writeln!(out, "{pad}harc_rt::harc_assign({sig}, {value});").ok(); }
+                return Ok(());
+            }
             match &p.lane {
                 // Packed multi-lane port: bit-deposit through the
                 // runtime helper; unpacked-array port: raw subscript
@@ -3623,6 +3888,13 @@ fn emit_stmt(
         }
         Stmt::DutRead(l, p) => {
             let name = &names[l.index()];
+            if let Some(rows) = &func.sv_assignments {
+                let row = rows.iter().find(|row| std::ptr::eq(&func.blocks[row.block.index()].stmts[row.statement], s))
+                    .ok_or_else(|| EmitError("SV DUT read has no resolved expression".into()))?;
+                let value = super::sv_integer::render_sink(&row.expression, &|leaf| super::expr::sv_leaf_cpp(cx, leaf))?;
+                writeln!(out, "{pad}{name} = {value};").ok();
+                return Ok(());
+            }
             if matches!(cx.func.locals[l.index()].ty, IrType::PortSnapshot) {
                 let sampled = if snapshot_preserves_port_shape(cx.func, *l) {
                     format!("harc_rt::harc_port_snapshot({})", port_signal(cx, p)?)
@@ -3648,7 +3920,7 @@ fn emit_stmt(
             let base = super::expr::port_signal(cx, p)?;
             writeln!(out, "{pad}{base}_en = 0;").ok();
         }
-        Stmt::Log { level, args } => {
+        Stmt::Log { level, args, attrs } => {
             let (sev, file) = match level {
                 LogLevel::Debug => ("DEBUG", None),
                 LogLevel::Info => ("INFO", None),
@@ -3666,7 +3938,24 @@ fn emit_stmt(
                     Some(path.as_str()),
                 ),
             };
-            emit_log_call(out, cx, sev, file, args, depth)?;
+            if attrs.is_empty() {
+                emit_log_call(out, cx, sev, file, args, depth)?;
+            } else {
+                // Per-message verbosity / id: a scoped runtime attribute
+                // the print filter (`harc_log_enabled`) consults.
+                let verbosity = attrs.verbosity.map_or(-1, |v| i32::from(v.rank()));
+                let id = attrs
+                    .id
+                    .as_deref()
+                    .map_or("nullptr".to_string(), |id| format!("\"{}\"", escape_c(id)));
+                writeln!(
+                    out,
+                    "{pad}{{ harc_rt::log::HarcLogAttrScope _harc_log_attrs({verbosity}, {id});"
+                )
+                .ok();
+                emit_log_call(out, cx, sev, file, args, depth + 1)?;
+                writeln!(out, "{pad}}}").ok();
+            }
             // Spec §7.7 test-result semantics (mirrors v1's emit_log).
             match sev {
                 "ERROR" => {
@@ -3910,6 +4199,9 @@ fn emit_stmt(
             }
             None => emit_log_call(out, cx, "FAIL", None, args, depth)?,
         },
+        Stmt::ErrorIncrement => {
+            writeln!(out, "{pad}ctx.errors++;").ok();
+        }
         Stmt::ScoreboardOp {
             sb,
             field,
@@ -3923,19 +4215,7 @@ fn emit_stmt(
             // a component body — re-root `self` at the running instance via
             // `self_subst` (the cycle-trigger / on-handler poke form).
             let base = match nested_path {
-                Some(p) if p.first().map(String::as_str) == Some("self") => {
-                    let root = cx.bindings.self_receiver.ok_or_else(|| {
-                        EmitError(format!(
-                            "tbir: self-owned scoreboard write in {} has no typed receiver",
-                            func.name
-                        ))
-                    })?;
-                    std::iter::once(root.to_string())
-                        .chain(p.iter().skip(1).cloned())
-                        .collect::<Vec<_>>()
-                        .join(".")
-                }
-                Some(p) => p.join("."),
+                Some(p) => comp_base_cpp_subst_cx(cx, &crate::ir::ComponentBase::Path(p.clone()))?,
                 None => format!(
                     "{}.{}",
                     cx.bindings.testbench_receiver.ok_or_else(|| {
@@ -4071,10 +4351,7 @@ fn emit_stmt(
                 rendered.push(scalar_sink_expr_cpp(cx, a, destination.clone())?);
             }
             let csv = rendered.join(", ");
-            let recv = std::iter::once(comp_base_cpp_subst_cx(cx, base)?)
-                .chain(subpath.iter().cloned())
-                .collect::<Vec<_>>()
-                .join(".");
+            let recv = super::expr::component_subpath_cpp(cx, base, subpath)?;
             let heartbeat = super::runtime::component_heartbeat_field(
                 component,
                 crate::ir::passes::runtime_cells::ComponentHeartbeat::Output,
@@ -4289,8 +4566,15 @@ fn emit_stmt(
         // `<dst>.<field> = <src>` — whole sub-component value copy. Both
         // bases use the context-aware renderer because method parameters and
         // self-relative paths are legal on this statement.
-        Stmt::ComponentSubAssign { dst, field, src } => {
+        Stmt::ComponentSubAssign { dst, field, src, is_ref } => {
+            if *is_ref {
+                writeln!(out, "{pad}{}.{field} = &{};", comp_base_cpp_subst_cx(cx, dst)?, comp_base_cpp_subst_cx(cx, src)?).ok();
+                return Ok(());
+            }
             let parent = component_base_schema(cx, dst)?;
+            if parent.field(field).is_some_and(|f| f.is_ref) {
+                return Err(EmitError("assignment to a ref field requires a test-owned `ref <target>` binding".into()));
+            }
             let component = parent
                 .field(field)
                 .and_then(|schema| match schema.kind {
@@ -5517,7 +5801,8 @@ pub(super) fn declare_method_slot(
     // leading param, so one shared body serves any number of instances.
     if uses_state_receiver(schema) {
         param_tys.push(format!(
-            "{}&",
+            "{}{}&",
+            if m.readonly { "const " } else { "" },
             super::runtime::unbound_state_struct_ref(prog, transactor)
         ));
     }
@@ -5614,7 +5899,8 @@ pub(super) fn emit_method(
     let mut param_list: Vec<String> = Vec::new();
     if has_state {
         param_list.push(format!(
-            "{}& self_state",
+            "{}{}& self_state",
+            if m.readonly { "const " } else { "" },
             super::runtime::unbound_state_struct_ref(prog, transactor)
         ));
     }
@@ -5690,7 +5976,8 @@ pub(super) fn emit_method(
                 let n = bounded_count_expr_cpp(&cx, n, i64::MAX as u64)?;
                 writeln!(
                     out,
-                    "{pad3}for (int64_t _w = 0; _w < (int64_t)({n}); _w++) tick();"
+                    "{pad3}for (int64_t _w = 0; _w < (int64_t)({n}); _w++) {}",
+                    fatal_guarded_tick("tick()")
                 )
                 .ok();
                 writeln!(out, "{pad3}__bb = {};", b.0).ok();
@@ -5698,15 +5985,21 @@ pub(super) fn emit_method(
             Terminator::WaitUntil { preds, mode, succ } => {
                 // v1's synchronous polling loop.
                 let cond = preds_cpp(&cx, preds, *mode)?;
-                writeln!(out, "{pad3}while (!({cond})) tick();").ok();
+                writeln!(
+                    out,
+                    "{pad3}while (!({cond})) {}",
+                    fatal_guarded_tick("tick()")
+                )
+                .ok();
                 writeln!(out, "{pad3}__bb = {};", succ.0).ok();
             }
             Terminator::WaitTimePs(ps, b) => {
                 // Wall-clock settle inside a synchronous method body:
                 // v1 advances absolute simulation time inline, and these
                 // lambdas capture `now_ps` / `eval_clocks_until` by reference.
-                writeln!(out, "{pad3}eval_clocks_until(now_ps + {ps});").ok();
-                writeln!(out, "{pad3}__bb = {};", b.0).ok();
+                emit_wall_clock_wait(out, &pad3, "now_ps", *ps, *b, |target| {
+                    format!("eval_clocks_until({target})")
+                });
             }
             Terminator::Return => {
                 // Hook-vector fan-out for hook-triggered covergroups
@@ -5791,12 +6084,12 @@ pub(super) fn emit_method(
                 // only the diagnostic text.
                 let cond = preds_cpp(&cx, preds, *mode)?;
                 let n = bounded_count_expr_cpp(&cx, cycles, i64::MAX as u64)?;
-                writeln!(out, "{pad3}int64_t _wu_budget = (int64_t)({n});").ok();
-                writeln!(out, "{pad3}int64_t _wu_start = (int64_t)cycle_count;").ok();
+                writeln!(out, "{pad3}uint64_t _wu_budget = (uint64_t)({n});").ok();
+                writeln!(out, "{pad3}uint64_t _wu_start = cycle_count;").ok();
                 writeln!(
                     out,
-                    "{pad3}while (!({cond}) && ((int64_t)cycle_count - _wu_start) < _wu_budget) \
-                     tick();"
+                    "{pad3}while (!({cond}) && (cycle_count - _wu_start) < _wu_budget) {}",
+                    fatal_guarded_tick("tick()")
                 )
                 .ok();
                 writeln!(
@@ -5859,7 +6152,7 @@ pub(super) fn emit_component_method(
     emit_component_fn_lambda(
         out,
         prog,
-        &comp.name,
+        &qualified_receiver_type(&comp.name, m.readonly),
         "self",
         m.function,
         &lambda,
@@ -6142,7 +6435,7 @@ pub(super) fn emit_testbench_method(
     emit_component_fn_lambda(
         out,
         prog,
-        &schema.name,
+        &qualified_receiver_type(&schema.name, method.readonly),
         "_tb",
         function.id,
         &format!("{}_{}", schema.name, method.name),
@@ -6191,7 +6484,7 @@ pub(super) fn emit_common_testbench_method_declaration(
     let ret_ty = callable_return_cty(prog, function)?;
     let params = callable_param_list(
         prog,
-        &schema.name,
+        &qualified_receiver_type(&schema.name, method.readonly),
         "_tb",
         function,
         &names,
@@ -6222,7 +6515,7 @@ pub(super) fn emit_common_testbench_method_function(
     emit_component_fn_lambda(
         out,
         prog,
-        &schema.name,
+        &qualified_receiver_type(&schema.name, method.readonly),
         "_tb",
         function.id,
         &format!("{}_{}", schema.name, method.name),
@@ -6261,6 +6554,11 @@ pub(super) fn emit_common_transactor_method_declaration(
     let receiver_type = uses_state_receiver(schema)
         .then(|| super::runtime::unbound_state_struct_ref(prog, transactor))
         .unwrap_or_default();
+    let receiver_type = if method.readonly && !receiver_type.is_empty() {
+        format!("const {receiver_type}")
+    } else {
+        receiver_type
+    };
     let receiver_name = (!receiver_type.is_empty())
         .then_some("self_state")
         .unwrap_or("");
@@ -6297,6 +6595,11 @@ pub(super) fn emit_common_transactor_method_function(
     let receiver_type = uses_state_receiver(schema)
         .then(|| super::runtime::unbound_state_struct_ref(prog, transactor))
         .unwrap_or_default();
+    let receiver_type = if method.readonly && !receiver_type.is_empty() {
+        format!("const {receiver_type}")
+    } else {
+        receiver_type
+    };
     let receiver_name = (!receiver_type.is_empty())
         .then_some("self_state")
         .unwrap_or("");
@@ -6340,7 +6643,7 @@ pub(super) fn emit_common_component_method_declaration(
     let ret_ty = callable_return_cty(prog, function)?;
     let params = callable_param_list(
         prog,
-        &comp.name,
+        &qualified_receiver_type(&comp.name, method.readonly),
         "self",
         function,
         &names,
@@ -6352,6 +6655,14 @@ pub(super) fn emit_common_component_method_declaration(
     )?;
     writeln!(out, "{ret_ty} {}_{}({params});", comp.name, method.name).ok();
     Ok(())
+}
+
+fn qualified_receiver_type(name: &str, readonly: bool) -> std::borrow::Cow<'_, str> {
+    if readonly {
+        format!("const {name}").into()
+    } else {
+        name.into()
+    }
 }
 
 pub(super) fn emit_common_component_method_function(
@@ -6370,7 +6681,7 @@ pub(super) fn emit_common_component_method_function(
     emit_component_fn_lambda(
         out,
         prog,
-        &comp.name,
+        &qualified_receiver_type(&comp.name, method.readonly),
         "self",
         method.function,
         &format!("{}_{}", comp.name, method.name),
@@ -7209,7 +7520,8 @@ fn emit_component_fn_lambda(
                 let n = bounded_count_expr_cpp(&cx, n, i64::MAX as u64)?;
                 writeln!(
                     out,
-                    "{pad3}for (int64_t _w = 0; _w < (int64_t)({n}); _w++) {tick_call};"
+                    "{pad3}for (int64_t _w = 0; _w < (int64_t)({n}); _w++) {}",
+                    fatal_guarded_tick(&tick_call)
                 )
                 .ok();
                 writeln!(out, "{pad3}__bb = {};", b.0).ok();
@@ -7219,7 +7531,7 @@ fn emit_component_fn_lambda(
                     let n = bounded_count_expr_cpp(&cx, n, i64::MAX as u64)?;
                     writeln!(
                         out,
-                        "{pad3}harc_wait_clock_cycles(ctx, \"{}\", (long long)({n}));",
+                        "{pad3}if (!harc_wait_clock_cycles(ctx, \"{}\", (long long)({n}))) throw harc_rt::HarcFatalAbort{{}};",
                         super::expr::escape_c(&clock.name)
                     )
                     .ok();
@@ -7240,26 +7552,32 @@ fn emit_component_fn_lambda(
                             ))
                         })?;
                     let n = bounded_count_expr_cpp(&cx, n, i64::MAX as u64)?;
-                    emit_local_qualified_clock_wait(out, &pad3, index, &n);
+                    emit_local_qualified_clock_wait(out, &pad3, index, &n, true);
                 }
                 writeln!(out, "{pad3}__bb = {};", b.0).ok();
             }
             Terminator::WaitUntil { preds, mode, succ } => {
                 let cond = preds_cpp(&cx, preds, *mode)?;
-                writeln!(out, "{pad3}while (!({cond})) {tick_call};").ok();
+                writeln!(
+                    out,
+                    "{pad3}while (!({cond})) {}",
+                    fatal_guarded_tick(&tick_call)
+                )
+                .ok();
                 writeln!(out, "{pad3}__bb = {};", succ.0).ok();
             }
-            Terminator::WaitTimePs(ps, b) => {
-                match emission {
-                    ComponentFunctionEmission::LocalLambda => {
-                        writeln!(out, "{pad3}eval_clocks_until(now_ps + {ps});").ok();
-                    }
-                    ComponentFunctionEmission::CommonFunction => {
-                        writeln!(out, "{pad3}harc_eval_clocks_until(ctx, ctx.now_ps + {ps});").ok();
-                    }
+            Terminator::WaitTimePs(ps, b) => match emission {
+                ComponentFunctionEmission::LocalLambda => {
+                    emit_wall_clock_wait(out, &pad3, "now_ps", *ps, *b, |target| {
+                        format!("eval_clocks_until({target})")
+                    });
                 }
-                writeln!(out, "{pad3}__bb = {};", b.0).ok();
-            }
+                ComponentFunctionEmission::CommonFunction => {
+                    emit_wall_clock_wait(out, &pad3, "ctx.now_ps", *ps, *b, |target| {
+                        format!("harc_eval_clocks_until(ctx, {target})")
+                    });
+                }
+            },
             Terminator::Return => match func.ret {
                 Some(r) => {
                     if func.implicit_returns.contains(&BlockId(bi as u32)) {
@@ -7337,12 +7655,12 @@ fn emit_component_fn_lambda(
             } => {
                 let cond = preds_cpp(&cx, preds, *mode)?;
                 let n = bounded_count_expr_cpp(&cx, cycles, i64::MAX as u64)?;
-                writeln!(out, "{pad3}int64_t _wu_budget = (int64_t)({n});").ok();
-                writeln!(out, "{pad3}int64_t _wu_start = (int64_t)cycle_count;").ok();
+                writeln!(out, "{pad3}uint64_t _wu_budget = (uint64_t)({n});").ok();
+                writeln!(out, "{pad3}uint64_t _wu_start = cycle_count;").ok();
                 writeln!(
                     out,
-                    "{pad3}while (!({cond}) && ((int64_t)cycle_count - _wu_start) < _wu_budget) \
-                     {tick_call};"
+                    "{pad3}while (!({cond}) && (cycle_count - _wu_start) < _wu_budget) {}",
+                    fatal_guarded_tick(&tick_call)
                 )
                 .ok();
                 writeln!(
@@ -7712,6 +8030,18 @@ fn emit_responder_loop_switch(
                 .ok();
                 writeln!(out, "{pad_body}__bb = {};", succ.0).ok();
             }
+            Terminator::WaitTimePs(ps, b) => {
+                if let Some(context) = cx.bindings.run_context {
+                    writeln!(
+                        out,
+                        "{pad_body}harc_eval_clocks_until({context}, {context}.now_ps + {ps});"
+                    )
+                    .ok();
+                } else {
+                    writeln!(out, "{pad_body}eval_clocks_until(now_ps + {ps});").ok();
+                }
+                writeln!(out, "{pad_body}__bb = {};", b.0).ok();
+            }
             Terminator::Return => {
                 writeln!(out, "{pad_body}__done = true;").ok();
             }
@@ -7905,8 +8235,8 @@ pub(super) fn emit_active_bound_driver_actor(
 ///
 /// In cooperative mode every coroutine pushes onto the shared `sched`;
 /// under `--mt` each (dispatcher, per-lane, arbiter) slot gets its own
-/// dedicated `ThreadScheduler` + OS worker thread, mirroring v1's
-/// multi-lane split (`cpp_tb.rs:6837-7129`). Trace payloads (incl. the
+/// dedicated `ThreadScheduler`; one actor-phase worker ticks those schedulers
+/// in registration order. Trace payloads (incl. the
 /// routed tag) match v1 byte-for-byte so `harc trace-diff` stays clean.
 #[allow(clippy::too_many_arguments)]
 fn emit_tagged_target_actors(
@@ -8264,14 +8594,22 @@ fn emit_log_call(
     args: &FmtArgs,
     depth: usize,
 ) -> Result<(), EmitError> {
-    let pad = INDENT.repeat(depth);
+    let outer_pad = INDENT.repeat(depth);
+    // Keep argument expressions inside the guard: disabled reports must not
+    // evaluate their formatting arguments or open a named sink.
+    let guarded = matches!(sev, "DEBUG" | "INFO");
+    if guarded {
+        writeln!(out, "{outer_pad}if (harc_rt::log::harc_log_enabled(\"{sev}\")) {{").ok();
+    }
+    let pad = INDENT.repeat(depth + usize::from(guarded));
+    let (fmt, rendered_args) = fmt_args_cpp(cx, args)?;
     match file {
         Some(p) => {
             write!(
                 out,
                 "{pad}sim_logf_line(log_ctx.file(\"{}\"), \"{sev}\", \"{}\"",
                 escape_c(p),
-                escape_c(&args.fmt)
+                escape_c(&fmt)
             )
             .ok();
         }
@@ -8279,17 +8617,28 @@ fn emit_log_call(
             write!(
                 out,
                 "{pad}sim_log_line(\"{sev}\", \"{}\"",
-                escape_c(&args.fmt)
+                escape_c(&fmt)
             )
             .ok();
         }
     }
-    for a in &args.args {
-        let rendered = fmt_arg_cpp(cx, a)?;
+    for rendered in rendered_args {
         write!(out, ", {rendered}").ok();
     }
     writeln!(out, ");").ok();
+    if guarded {
+        writeln!(out, "{outer_pad}}}").ok();
+    }
     Ok(())
+}
+
+/// The fatal flag as spelled inside a test-hook body: the common layout
+/// reaches it through the run context, the default layout's hook lambdas
+/// capture the runtime's `_fatal`.
+fn hook_fatal_flag(run_context: Option<&str>) -> String {
+    run_context
+        .map(|context| format!("{context}.fatal"))
+        .unwrap_or_else(|| "_fatal".to_string())
 }
 
 /// Emit one closure-hook body (`FunctionKind::TestHook`) as a free lambda
@@ -8409,6 +8758,10 @@ pub(super) fn emit_test_hook(
     let pad1 = INDENT.repeat(depth + 1);
     let pad2 = INDENT.repeat(depth + 2);
     let pad3 = INDENT.repeat(depth + 3);
+    let empty_lifecycle = HashMap::new();
+    let outofline_lifecycle = render
+        .outofline_lifecycle
+        .unwrap_or(&empty_lifecycle);
 
     // Hooks are void in this subset; a value-returning hook is never
     // produced by lowering (the firing site discards any result).
@@ -8439,7 +8792,15 @@ pub(super) fn emit_test_hook(
             ))
         })?
         .test_hook(func.id)?;
-    if render.durable_capture {
+    let async_cycle = test_hook_is_async_cycle(func);
+    let body_name = format!("_harc_test_hook_coro_fn{}", func.id.0);
+    if async_cycle {
+        writeln!(
+            out,
+            "{pad}auto {body_name} = [&](harc_rt::ThreadSlot* _slot) -> harc_rt::HarcThread {{"
+        )
+        .ok();
+    } else if render.durable_capture {
         writeln!(
             out,
             "{pad}{storage} = [_harc_callback_state = &_harc_run_state, _harc_callback_context = &ctx]({params}) -> void {{"
@@ -8529,21 +8890,45 @@ pub(super) fn emit_test_hook(
                 .ok();
             }
             Terminator::WaitCycles(n, None, b) | Terminator::WaitCyclesSync(n, b) => {
-                let n = bounded_count_expr_cpp(&cx, n, i64::MAX as u64)?;
-                let tick = render
-                    .flow
-                    .run_context
-                    .map(|context| format!("harc_tseq_tick({context})"))
-                    .unwrap_or_else(|| "tick()".to_string());
-                writeln!(
-                    out,
-                    "{pad3}for (int64_t _w = 0; _w < (int64_t)({n}); _w++) {tick};"
-                )
-                .ok();
+                let limit = if async_cycle {
+                    u32::MAX as u64
+                } else {
+                    i64::MAX as u64
+                };
+                let n = bounded_count_expr_cpp(&cx, n, limit)?;
+                if async_cycle {
+                    writeln!(out, "{pad3}co_await harc_rt::wait_cycles(_slot, (uint32_t)({n}));").ok();
+                } else {
+                    let tick = render
+                        .flow
+                        .run_context
+                        .map(|context| format!("harc_tseq_tick({context})"))
+                        .unwrap_or_else(|| "tick()".to_string());
+                    // A hook runs in synchronous dispatch, where nothing
+                    // catches `HarcFatalAbort`; once fatal stops time the
+                    // wait just ends instead (a polling wait would
+                    // otherwise spin forever).
+                    let fatal = hook_fatal_flag(render.flow.run_context);
+                    writeln!(
+                        out,
+                        "{pad3}for (int64_t _w = 0; _w < (int64_t)({n}) && !{fatal}; _w++) {tick};"
+                    )
+                    .ok();
+                }
                 writeln!(out, "{pad3}__bb = {};", b.0).ok();
             }
             Terminator::WaitCycles(n, Some(clock), b) => {
-                if render.flow.run_context.is_some() {
+                if async_cycle {
+                    let n = bounded_count_expr_cpp(&cx, n, i64::MAX as u64)?;
+                    let clocks = render
+                        .flow
+                        .run_context
+                        .map(|context| format!("{context}.clocks"))
+                        .unwrap_or_else(|| "clocks_".to_string());
+                    writeln!(out, "{pad3}uint64_t _harc_start_edges = (uint64_t){clocks}[{}].rising_count;", clock.index).ok();
+                    writeln!(out, "{pad3}uint64_t _harc_wait_edges = (uint64_t)({n});").ok();
+                    writeln!(out, "{pad3}co_await harc_rt::wait_until(_slot, [&] {{ return (uint64_t){clocks}[{}].rising_count - _harc_start_edges >= _harc_wait_edges; }});", clock.index).ok();
+                } else if render.flow.run_context.is_some() {
                     let n = bounded_count_expr_cpp(&cx, n, i64::MAX as u64)?;
                     writeln!(
                         out,
@@ -8568,22 +8953,51 @@ pub(super) fn emit_test_hook(
                             ))
                         })?;
                     let n = bounded_count_expr_cpp(&cx, n, i64::MAX as u64)?;
-                    emit_local_qualified_clock_wait(out, &pad3, index, &n);
+                    emit_local_qualified_clock_wait(out, &pad3, index, &n, false);
                 }
                 writeln!(out, "{pad3}__bb = {};", b.0).ok();
             }
             Terminator::WaitUntil { preds, mode, succ } => {
                 let cond = preds_cpp(&cx, preds, *mode)?;
-                let tick = render
-                    .flow
-                    .run_context
-                    .map(|context| format!("harc_tseq_tick({context})"))
-                    .unwrap_or_else(|| "tick()".to_string());
-                writeln!(out, "{pad3}while (!({cond})) {tick};").ok();
+                if async_cycle {
+                    writeln!(out, "{pad3}co_await harc_rt::wait_until(_slot, [&] {{ return {cond}; }});").ok();
+                } else {
+                    let tick = render
+                        .flow
+                        .run_context
+                        .map(|context| format!("harc_tseq_tick({context})"))
+                        .unwrap_or_else(|| "tick()".to_string());
+                    // A hook runs in synchronous dispatch, where nothing
+                    // catches `HarcFatalAbort`; once fatal stops time the
+                    // wait just ends instead (a polling wait would
+                    // otherwise spin forever).
+                    let fatal = hook_fatal_flag(render.flow.run_context);
+                    writeln!(out, "{pad3}while (!({cond}) && !{fatal}) {tick};").ok();
+                }
                 writeln!(out, "{pad3}__bb = {};", succ.0).ok();
             }
+            Terminator::WaitUntilTimeout {
+                preds,
+                mode,
+                cycles,
+                on_fire,
+                on_timeout,
+            } if async_cycle => {
+                let cond = preds_cpp(&cx, preds, *mode)?;
+                let n = bounded_count_expr_cpp(&cx, cycles, u32::MAX as u64)?;
+                writeln!(out, "{pad3}bool _harc_satisfied = co_await harc_rt::wait_until_timeout(_slot, [&] {{ return {cond}; }}, (uint32_t)({n}));").ok();
+                writeln!(out, "{pad3}if (_harc_satisfied) {{ __bb = {}; }} else {{ errors++; __bb = {}; }}", on_fire.0, on_timeout.0).ok();
+            }
             Terminator::WaitTimePs(ps, b) => {
-                if let Some(context) = render.flow.run_context {
+                if async_cycle {
+                    let now = render
+                        .flow
+                        .run_context
+                        .map(|context| format!("{context}.now_ps"))
+                        .unwrap_or_else(|| "now_ps".to_string());
+                    writeln!(out, "{pad3}auto _harc_target_ps = {now} + {ps};").ok();
+                    writeln!(out, "{pad3}co_await harc_rt::wait_until(_slot, [&] {{ return {now} >= _harc_target_ps; }});").ok();
+                } else if let Some(context) = render.flow.run_context {
                     writeln!(
                         out,
                         "{pad3}harc_eval_clocks_until({context}, {context}.now_ps + {ps});"
@@ -8594,8 +9008,125 @@ pub(super) fn emit_test_hook(
                 }
                 writeln!(out, "{pad3}__bb = {};", b.0).ok();
             }
+            Terminator::Randomize {
+                target,
+                constraints,
+                succ,
+            } => {
+                let run_context = cx.bindings.run_context.unwrap_or("ctx");
+                let state_receiver = randomize_state_receiver(
+                    func,
+                    *constraints,
+                    render
+                        .runtime_cells
+                        .filter(|_| cx.bindings.run_context.is_some()),
+                    run_context,
+                )?;
+                let snippet = randomize_snippet_for(
+                    prog,
+                    func,
+                    &names,
+                    *target,
+                    *constraints,
+                    render.randomize_snippets,
+                    run_context,
+                    &state_receiver,
+                    cx.bindings.self_receiver,
+                )?
+                .ok_or_else(|| {
+                    EmitError(format!(
+                        "tbir: Randomize in hook {} references missing constraint snippet c{}",
+                        func.name, constraints.0
+                    ))
+                })?;
+                out.push_str(&snippet);
+                writeln!(out, "{pad3}__bb = {};", succ.0).ok();
+            }
+            Terminator::TbLifecycleCall { function, succ } => {
+                let callee = prog.function(*function);
+                let testbench_receiver = cx.bindings.testbench_receiver.ok_or_else(|| {
+                    EmitError(format!(
+                        "tbir: lifecycle call in hook {} has no testbench receiver",
+                        func.name
+                    ))
+                })?;
+                match outofline_lifecycle.get(function).copied() {
+                    Some(LifecycleEmit::Plain) => {
+                        writeln!(
+                            out,
+                            "{pad3}{}(ctx, {testbench_receiver});",
+                            lifecycle_cpp_name(&callee.name)
+                        )
+                        .ok();
+                    }
+                    Some(LifecycleEmit::Coro) => {
+                        writeln!(
+                            out,
+                            "{pad3}{{ auto _lc_sub = {}(ctx, {testbench_receiver}, _slot); _lc_sub.resume();",
+                            lifecycle_cpp_name(&callee.name)
+                        )
+                        .ok();
+                        writeln!(
+                            out,
+                            "{pad3}{INDENT}while (!_lc_sub.done()) {{ co_await harc_rt::harc_lifecycle_yield(); _lc_sub.resume(); }}"
+                        )
+                        .ok();
+                        writeln!(out, "{pad3}{INDENT}_lc_sub.destroy(); }}").ok();
+                    }
+                    None => {
+                        if let Some(contextual_tseqs) = render.common_contextual_tseqs {
+                            emit_common_function(
+                                out,
+                                prog,
+                                callee,
+                                &prog.records,
+                                &owner_testbench.bus_bindings,
+                                cx.lanes,
+                                render.randomize_snippets,
+                                dut_type,
+                                &HashSet::new(),
+                                depth + 3,
+                                contextual_tseqs,
+                                render.runtime_cells,
+                                render.flow,
+                                outofline_lifecycle,
+                            )?;
+                        } else {
+                            emit_function(
+                                out,
+                                prog,
+                                callee,
+                                &prog.records,
+                                &owner_testbench.bus_bindings,
+                                cx.lanes,
+                                render.randomize_snippets,
+                                dut_type,
+                                &HashSet::new(),
+                                depth + 3,
+                                render.runtime_cells,
+                                render.flow,
+                                outofline_lifecycle,
+                            )?;
+                        }
+                    }
+                }
+                writeln!(out, "{pad3}__bb = {};", succ.0).ok();
+            }
+            Terminator::Fatal(args) => {
+                emit_log_call(out, &cx, "FATAL", None, args, depth + 3)?;
+                writeln!(out, "{pad3}errors++; _fatal = true;").ok();
+                if async_cycle {
+                    writeln!(out, "{pad3}co_return;").ok();
+                } else {
+                    writeln!(out, "{pad3}return;").ok();
+                }
+            }
             Terminator::Return => {
-                writeln!(out, "{pad3}return;").ok();
+                if async_cycle {
+                    writeln!(out, "{pad3}co_return;").ok();
+                } else {
+                    writeln!(out, "{pad3}return;").ok();
+                }
             }
             other => {
                 return Err(EmitError(format!(
@@ -8607,11 +9138,48 @@ pub(super) fn emit_test_hook(
         writeln!(out, "{pad3}break;").ok();
         writeln!(out, "{pad2}}}").ok();
     }
-    writeln!(out, "{pad2}default: return;").ok();
+    if async_cycle {
+        writeln!(out, "{pad2}default: co_return;").ok();
+    } else {
+        writeln!(out, "{pad2}default: return;").ok();
+    }
     writeln!(out, "{pad2}}}").ok(); // switch
     writeln!(out, "{pad1}}}").ok(); // while
     writeln!(out, "{pad}}};").ok(); // lambda
+    if async_cycle {
+        let scheduler = render.async_scheduler;
+        if render.durable_capture {
+            writeln!(out, "{pad}{storage} = [&{body_name}, _harc_async_context = &ctx]() -> void {{").ok();
+            writeln!(out, "{pad1}auto& _harc_slot = _harc_async_context->scheduler.new_callback();").ok();
+        } else {
+            writeln!(out, "{pad}{storage} = [&]() -> void {{").ok();
+            writeln!(out, "{pad1}auto& _harc_slot = {scheduler}.new_callback();").ok();
+        }
+        writeln!(out, "{pad1}_harc_slot.thread = {body_name}(&_harc_slot);").ok();
+        let scheduler = if render.durable_capture { "_harc_async_context->scheduler" } else { scheduler };
+        writeln!(out, "{pad1}{scheduler}.start_callback(_harc_slot);").ok();
+        writeln!(out, "{pad}}};").ok();
+    }
     Ok(())
+}
+
+pub(super) fn test_hook_is_async_cycle(func: &TbFunction) -> bool {
+    matches!(
+        func.kind,
+        FunctionKind::TestHook {
+            member: crate::ir::TestHookMember::StatementCycle(_),
+            ..
+        }
+    ) && func.blocks.iter().any(|block| {
+        matches!(
+            block.terminator,
+            Terminator::WaitCycles(..)
+                | Terminator::WaitCyclesSync(..)
+                | Terminator::WaitUntil { .. }
+                | Terminator::WaitUntilTimeout { .. }
+                | Terminator::WaitTimePs(..)
+        )
+    })
 }
 
 #[cfg(test)]
@@ -8658,6 +9226,13 @@ mod lifecycle_classifier_tests {
             owner: Some(TestbenchId(0)),
             ret: None,
             implicit_returns: vec![],
+            assignment_sources: Vec::new(),
+            sv_assignments: None,
+            condition_sources: Vec::new(),
+            sv_conditions: None,
+            write_sources: Vec::new(),
+            port_snapshots: std::collections::BTreeSet::new(),
+            sv_writes: None,
             testbench_record_locals: vec![],
         }
     }
@@ -8792,6 +9367,7 @@ mod lifecycle_classifier_tests {
                     fmt: "boom".to_string(),
                     args: vec![],
                 },
+                attrs: Default::default(),
             }],
             Terminator::Fatal(crate::ir::FmtArgs {
                 fmt: "boom".to_string(),
