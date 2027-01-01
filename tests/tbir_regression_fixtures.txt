@@ -61,6 +61,7 @@ const_expr_init_test | Top | top_counter.sv | top_counter.arch | pass
 signed_use_site_test | Top | top_counter.sv | top_counter.arch | pass
 signed_helper_param_test | Top | top_counter.sv | top_counter.arch | pass
 lazy_transactor_value_test | Top | top_counter.sv | - | pass
+lazy_message_noneval_test | Top | top_counter.sv | - | pass
 string_extern_args_parity_test | Top | top_counter.sv | - | pass | - | string_extern_args.cpp
 pure_helper_record_value_test | Top | top_counter.sv | top_counter.arch | pass
 struct_keep_randomize_test | Top | top_counter.sv | top_counter.arch | pass
