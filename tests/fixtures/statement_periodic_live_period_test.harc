@@ -1,0 +1,67 @@
+// A statement-position `on <N> cycles` handler re-reads its period every
+// cycle. The period can be a run local, which must outlive the block that
+// declared it and follow later assignments, or a live DUT port.
+
+domain SysDomain
+  freq_mhz: 100
+end domain SysDomain
+
+testbench LivePeriodTb
+    dut : Top
+    fires : uint<32> default 0
+    before : uint<32> default 0
+end testbench LivePeriodTb
+
+impl LocalPeriodTest for LivePeriodTb
+    clock clk = SysDomain
+
+    run
+        dut.rst = 1
+        dut.en = 0
+        wait 2 cycles
+        let period : uint<64> = 2
+        on period cycles
+            fires = (fires + 1).trunc<32>()
+        end on
+        wait 8 cycles
+        assert fires == 4
+            else fail("period 2 fired ${fires} times in 8 cycles, expected 4")
+        period = 4
+        wait 8 cycles
+        assert fires == 6
+            else fail("period 4 brought the total to ${fires}, expected 6")
+    end run
+end impl LocalPeriodTest
+
+// The period is the only read of `count_out` here. Another read in the same
+// body would put the port in the access plan and hide a period that the plan
+// skipped.
+impl PortPeriodTest for LivePeriodTb
+    clock clk = SysDomain
+
+    run
+        dut.rst = 1
+        dut.en = 0
+        wait 2 cycles
+        dut.rst = 0
+        dut.en = 1
+        wait 3 cycles
+        dut.en = 0
+        on dut.count_out cycles
+            fires = (fires + 1).trunc<32>()
+        end on
+        wait 4 cycles
+        before = fires
+        wait 9 cycles
+        assert fires == before + 3
+            else fail("port period 3 went from ${before} to ${fires} in 9 cycles")
+        dut.en = 1
+        wait 3 cycles
+        dut.en = 0
+        wait 7 cycles
+        before = fires
+        wait 12 cycles
+        assert fires == before + 2
+            else fail("port period 6 went from ${before} to ${fires} in 12 cycles")
+    end run
+end impl PortPeriodTest

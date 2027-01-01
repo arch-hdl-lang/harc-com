@@ -1293,9 +1293,13 @@ pub fn persistent_callback_captures(
                             handler.0
                         ))
                     })?;
-                    if let CycleHandlerKind::Trigger { trigger, .. } = &schema.kind {
-                        collect_expr_locals(trigger, &mut captures);
-                    }
+                    // The registration closure re-reads its trigger or period
+                    // every cycle, so either one can name a run local.
+                    let polled = match &schema.kind {
+                        CycleHandlerKind::Trigger { trigger, .. } => trigger,
+                        CycleHandlerKind::Periodic { period } => period,
+                    };
+                    collect_expr_locals(polled, &mut captures);
                 }
                 Stmt::MethodHookSubscribe {
                     captures: hook_captures,

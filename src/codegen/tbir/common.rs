@@ -4280,9 +4280,11 @@ fn validate_stmt(
                     test.name, function.name, handler.0
                 ))
             })?;
-            if let ir::CycleHandlerKind::Trigger { trigger, .. } = &schema.kind {
-                validate_expr(opts, test, function, block, trigger)?;
-            }
+            let polled = match &schema.kind {
+                ir::CycleHandlerKind::Trigger { trigger, .. } => trigger,
+                ir::CycleHandlerKind::Periodic { period } => period,
+            };
+            validate_expr(opts, test, function, block, polled)?;
             let body = prog.functions.get(schema.function.index()).ok_or_else(|| {
                 EmitError(format!(
                     "TB-IR common layout cycle handler h{} references missing fn{}",

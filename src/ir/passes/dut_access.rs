@@ -1337,18 +1337,19 @@ fn analyze_impl(
                                 function.id.0, function.name, id.0
                             ))
                         })?;
-                        if let crate::ir::CycleHandlerKind::Trigger { trigger, .. } = &handler.kind
-                        {
-                            record_expr_reads(
-                                prog,
-                                interface,
-                                &mut entries,
-                                function.id,
-                                &function.name,
-                                block_index,
-                                trigger,
-                            )?;
-                        }
+                        let polled = match &handler.kind {
+                            crate::ir::CycleHandlerKind::Trigger { trigger, .. } => trigger,
+                            crate::ir::CycleHandlerKind::Periodic { period } => period,
+                        };
+                        record_expr_reads(
+                            prog,
+                            interface,
+                            &mut entries,
+                            function.id,
+                            &function.name,
+                            block_index,
+                            polled,
+                        )?;
                     }
                     _ => {}
                 }

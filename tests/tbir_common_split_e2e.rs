@@ -4886,6 +4886,55 @@ fn tbir_common_persistent_callbacks_outlive_run_scope_and_final_completion_tick(
     let _ = std::fs::remove_dir_all(self_out);
 }
 
+/// Fixtures whose common-layout C++ once failed to compile although the
+/// planner accepted them: a periodic handler whose period is a run local or a
+/// DUT port, and a tseq call inside a re-inlined testbench lifecycle body.
+#[test]
+fn registered_fixtures_with_polled_periods_and_lifecycle_tseqs_run_in_both_split_layouts() {
+    if !verilator_present() {
+        eprintln!(
+            "SKIP registered_fixtures_with_polled_periods_and_lifecycle_tseqs_run_in_both_split_layouts: \
+             `verilator` not found"
+        );
+        return;
+    }
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    for fixture in [
+        "statement_periodic_named_test",
+        "statement_periodic_live_period_test",
+        "tb_lifecycle_tseq_fallback_test",
+    ] {
+        for layout in ["common", "self-contained"] {
+            let outdir = fresh_dir(&format!("{fixture}_{layout}"));
+            let output = Command::new(harc_bin())
+                .arg("sim")
+                .arg("--sv")
+                .arg(root.join("dut/top_counter.sv"))
+                .arg(root.join(format!("fixtures/{fixture}.harc")))
+                .args(["--top", "Top", "--codegen", "tbir"])
+                .args(["--cpp-split", "tests", "--cpp-split-layout", layout])
+                .args(["--jobs", "2"])
+                .arg("--outdir")
+                .arg(&outdir)
+                .env("HARC_SEED", "1")
+                .env_remove("HARC_TEST")
+                .output()
+                .expect("run split build");
+            let log = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                output.status.success() && log.contains("ALL TESTS PASSED"),
+                "{fixture} failed under the {layout} layout:\n{log}"
+            );
+            let _ = std::fs::remove_dir_all(outdir);
+        }
+    }
+}
+
 #[test]
 fn tbir_common_hook_bodies_use_complete_typed_runtime_bindings() {
     if !verilator_present() {

@@ -76,6 +76,8 @@ bus_arbiter_test | BusArbiter | bus_arbiter.sv | bus_arbiter.arch | pass
 wait_until_counter_test | Top | top_counter.sv | top_counter.arch | pass
 after_cycles_test | Top | top_counter.sv | top_counter.arch | pass
 statement_periodic_named_test | Top | top_counter.sv | top_counter.arch | pass
+statement_periodic_live_period_test | Top | top_counter.sv | top_counter.arch | pass | - | - | LocalPeriodTest
+statement_periodic_live_period_test | Top | top_counter.sv | top_counter.arch | pass | - | - | PortPeriodTest
 tb_on_expr_test | Top | top_counter.sv | top_counter.arch | pass
 bare_stmt_scope_test | Top | top_counter.sv | top_counter.arch | pass
 time_literal_test | Top | top_counter.sv | top_counter.arch | pass

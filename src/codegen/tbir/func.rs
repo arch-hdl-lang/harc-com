@@ -686,8 +686,10 @@ fn emit_function_with_tseq_calls(
                         // they cannot collide with the caller's. Reproduces the
                         // exact statement ORDER the historical per-test
                         // lifecycle inlining produced. See
-                        // docs/619-m4a-ir-ownership.md.
-                        emit_function(
+                        // docs/619-m4a-ir-ownership.md. The body keeps the
+                        // caller's tseq-call mode: under the common layout a
+                        // tseq is an external function that may take `ctx`.
+                        emit_function_with_tseq_calls(
                             out,
                             prog,
                             callee,
@@ -698,6 +700,7 @@ fn emit_function_with_tseq_calls(
                             dut_type,
                             &HashSet::new(),
                             depth + 3,
+                            common_contextual_tseqs,
                             runtime_cells,
                             flow_bindings,
                             outofline_lifecycle,
