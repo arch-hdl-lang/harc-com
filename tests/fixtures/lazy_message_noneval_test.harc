@@ -34,7 +34,7 @@
 // agent-owned queue pop, scoreboard queue pop, transactor method. Each is a
 // Field callee on a named instance. (Two further conditional-in-message
 // callee shapes — a BARE testbench-method call and a testbench-OWNED queue
-// pop — currently fail to lower through this path; see the PR body. They are
+// pop — currently fail to lower through this path; see issue #857. They are
 // out of scope for this fixture, not exercised here.) Pure free helpers are
 // deliberately NOT used: they lower to plain C++ functions and never reach
 // the materialize path, so they would be a false-positive test.
@@ -56,7 +56,7 @@ end domain SysDomain
 agent NonEvalModel
     value : uint<32> = 0
     function step(tag: uint<8>) -> uint<32>
-        value = value * 10 + tag
+        value = (value * 10 + tag).resize<32>()
         return value
     end function step
 end agent NonEvalModel
@@ -78,7 +78,7 @@ transactor NonEvalXactor
 
     when active
         hookable readv() -> bool
-            calls = calls + 1
+            calls = (calls + 1).trunc<8>()
             return true
         end readv
     end when
@@ -193,7 +193,7 @@ impl LazyMessageNonEvalTest for LazyMessageNonEvalTb
 
         // ============ wait-until timeout fail message ============
         // The `wait until ... timeout N fail(...)` message is a fourth entry
-        // point to the materialize path (lower_threads/control.rs ->
+        // point to the materialize path (src/ir/lower/control.rs ->
         // lower_fmt_hoisting). The predicate (count_out >= 0, always true) fires
         // on the first evaluation, so the timeout arm — and its message — never
         // render, and the conditional capture never runs: m_wait stays 0. Same
