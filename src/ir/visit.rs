@@ -331,6 +331,54 @@ pub fn try_visit_stmt_exprs<E>(
     }
 }
 
+/// Visit the expressions that a statement registers by table id: the body of a
+/// concurrent property or cover check, and the trigger or period of an `on`
+/// handler. They live on `TbProgram`, so `try_visit_stmt_exprs` cannot reach
+/// them. An id with no table entry is skipped; the verifier reports it.
+pub fn try_visit_registered_exprs<E>(
+    prog: &super::TbProgram,
+    stmt: &Stmt,
+    visit: &mut impl FnMut(&Expr) -> Result<(), E>,
+) -> Result<(), E> {
+    match stmt {
+        Stmt::PropertyCheck(id) => {
+            let Some(property) = prog.property_checks.get(id.index()) else {
+                return Ok(());
+            };
+            match &property.shape {
+                super::PropertyShape::Implies { ante, cons }
+                | super::PropertyShape::ImpliesNext { ante, cons } => {
+                    visit(ante)?;
+                    visit(cons)?;
+                }
+                super::PropertyShape::Invariant(expr) => visit(expr)?,
+            }
+            for slot in &property.temporals {
+                visit(&slot.inner)?;
+            }
+            property
+                .message
+                .as_ref()
+                .map_or(Ok(()), |message| visit_fmt(message, visit))
+        }
+        Stmt::CoverCheck(id) => {
+            let Some(cover) = prog.cover_checks.get(id.index()) else {
+                return Ok(());
+            };
+            visit(&cover.cond)?;
+            for slot in &cover.temporals {
+                visit(&slot.inner)?;
+            }
+            Ok(())
+        }
+        Stmt::CycleHandler(id) => prog
+            .cycle_handlers
+            .get(id.index())
+            .map_or(Ok(()), |handler| visit(handler.kind.polled_expr())),
+        _ => Ok(()),
+    }
+}
+
 pub fn visit_stmt_exprs_mut(stmt: &mut Stmt, visit: &mut impl FnMut(&mut Expr)) {
     match stmt {
         Stmt::Assign(_, expr)

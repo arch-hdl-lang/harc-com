@@ -1337,10 +1337,6 @@ fn analyze_impl(
                                 function.id.0, function.name, id.0
                             ))
                         })?;
-                        let polled = match &handler.kind {
-                            crate::ir::CycleHandlerKind::Trigger { trigger, .. } => trigger,
-                            crate::ir::CycleHandlerKind::Periodic { period } => period,
-                        };
                         record_expr_reads(
                             prog,
                             interface,
@@ -1348,7 +1344,7 @@ fn analyze_impl(
                             function.id,
                             &function.name,
                             block_index,
-                            polled,
+                            handler.kind.polled_expr(),
                         )?;
                     }
                     _ => {}
@@ -1812,7 +1808,7 @@ fn validate_resolved_scalar_uses(
                     }
                     _ => {}
                 }
-                crate::ir::visit::try_visit_stmt_exprs(stmt, &mut |expr| {
+                let mut validate = |expr: &Expr| {
                     validate_expr_call_arguments(
                         prog,
                         function,
@@ -1822,7 +1818,9 @@ fn validate_resolved_scalar_uses(
                         entries,
                         inferred,
                     )
-                })?;
+                };
+                crate::ir::visit::try_visit_stmt_exprs(stmt, &mut validate)?;
+                crate::ir::visit::try_visit_registered_exprs(prog, stmt, &mut validate)?;
             }
             crate::ir::visit::try_visit_terminator_exprs(&block.terminator, &mut |expr| {
                 validate_expr_call_arguments(

@@ -78,6 +78,9 @@ after_cycles_test | Top | top_counter.sv | top_counter.arch | pass
 statement_periodic_named_test | Top | top_counter.sv | top_counter.arch | pass
 statement_periodic_live_period_test | Top | top_counter.sv | top_counter.arch | pass | - | - | LocalPeriodTest
 statement_periodic_live_period_test | Top | top_counter.sv | top_counter.arch | pass | - | - | PortPeriodTest
+statement_periodic_wide_period_test | Top | top_counter.sv | top_counter.arch | pass
+conditional_on_handler_test | Top | top_counter.sv | top_counter.arch | pass | - | - | ConditionalCycleTest
+conditional_on_handler_test | Top | top_counter.sv | top_counter.arch | pass | - | - | ConditionalEventTest
 tb_on_expr_test | Top | top_counter.sv | top_counter.arch | pass
 bare_stmt_scope_test | Top | top_counter.sv | top_counter.arch | pass
 time_literal_test | Top | top_counter.sv | top_counter.arch | pass

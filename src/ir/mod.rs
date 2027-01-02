@@ -292,6 +292,18 @@ pub enum CycleHandlerKind {
     Periodic { period: Expr },
 }
 
+impl CycleHandlerKind {
+    /// The expression the registered closure evaluates every cycle. A
+    /// `Stmt::CycleHandler` carries only an id, so a statement-expression walk
+    /// does not reach it.
+    pub fn polled_expr(&self) -> &Expr {
+        match self {
+            Self::Trigger { trigger, .. } => trigger,
+            Self::Periodic { period } => period,
+        }
+    }
+}
+
 /// Severity band of a concurrent property check — which log tag the
 /// failure line carries and whether it bumps the test error counter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -48294,8 +48294,13 @@ end impl SpTest"#
         &cpp_tb::EmitOpts::default(),
     )
     .expect("a live integer DUT-port period emits");
+    // `EmitOpts::default()` gives the port no width, so its value goes through
+    // the saturating count conversion.
     assert!(
-        port_cpp.contains("_onh_0_period = (int64_t)(harc_rt::harc_read(dut->count_out));"),
+        port_cpp.lines().any(|line| {
+            line.contains("_onh_0_period = (int64_t)(")
+                && line.contains("harc_rt::harc_read(dut->count_out)")
+        }),
         "the generated checker must re-read the live port: {port_cpp}"
     );
 

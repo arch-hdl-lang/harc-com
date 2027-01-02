@@ -4886,14 +4886,15 @@ fn tbir_common_persistent_callbacks_outlive_run_scope_and_final_completion_tick(
     let _ = std::fs::remove_dir_all(self_out);
 }
 
-/// Fixtures whose common-layout C++ once failed to compile although the
-/// planner accepted them: a periodic handler whose period is a run local or a
-/// DUT port, and a tseq call inside a re-inlined testbench lifecycle body.
+/// Registered fixtures that once produced C++ that did not build, or were
+/// rejected by a compiler check: `on` handlers with a local, port or wide
+/// period, `on` handlers inside an `if`, and a tseq call inside a re-inlined
+/// testbench lifecycle body.
 #[test]
-fn registered_fixtures_with_polled_periods_and_lifecycle_tseqs_run_in_both_split_layouts() {
+fn registered_fixtures_with_on_handlers_and_lifecycle_tseqs_run_in_both_split_layouts() {
     if !verilator_present() {
         eprintln!(
-            "SKIP registered_fixtures_with_polled_periods_and_lifecycle_tseqs_run_in_both_split_layouts: \
+            "SKIP registered_fixtures_with_on_handlers_and_lifecycle_tseqs_run_in_both_split_layouts: \
              `verilator` not found"
         );
         return;
@@ -4903,6 +4904,8 @@ fn registered_fixtures_with_polled_periods_and_lifecycle_tseqs_run_in_both_split
     for fixture in [
         "statement_periodic_named_test",
         "statement_periodic_live_period_test",
+        "statement_periodic_wide_period_test",
+        "conditional_on_handler_test",
         "tb_lifecycle_tseq_fallback_test",
     ] {
         for layout in ["common", "self-contained"] {
@@ -4931,6 +4934,89 @@ fn registered_fixtures_with_polled_periods_and_lifecycle_tseqs_run_in_both_split
                 "{fixture} failed under the {layout} layout:\n{log}"
             );
             let _ = std::fs::remove_dir_all(outdir);
+        }
+    }
+}
+
+/// A local that takes its width from a DUT port is checked against a helper
+/// parameter. An `on` trigger or period, a `cover` and a concurrent property
+/// each live in a side table, not in their statement, and used to miss that
+/// check. `assert` is the control that never did.
+#[test]
+fn registered_expressions_reject_a_helper_argument_wider_than_its_parameter() {
+    let dut = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/dut/top_counter.sv");
+    for (shape, statement) in [
+        ("assert", "assert narrow(count) == 1 else fail(\"count\")"),
+        ("trigger", "on narrow(count) == 1\n fires = 1\n end on"),
+        (
+            "period",
+            "on (narrow(count) + 1) cycles\n fires = 1\n end on",
+        ),
+        ("cover", "cover narrow(count) == 0"),
+        ("cover_temporal", "cover rose(narrow(count) == 1)"),
+        (
+            "invariant",
+            "assert property narrow(count) == 0 || rose(count == 1)",
+        ),
+        (
+            "antecedent",
+            "assert property (narrow(count) == 1) |=> (count == 0)",
+        ),
+        (
+            "consequent",
+            "assert property (count == 1) |-> (narrow(count) == 0)",
+        ),
+        (
+            "message",
+            "assert property (count == 1) |=> (count == 0) else fail(\"${narrow(count)}\")",
+        ),
+    ] {
+        // The truncated form is the control: the shape itself is supported.
+        for (kind, argument) in [("wide", "count"), ("fits", "count.trunc<4>()")] {
+            let statement = statement.replace("narrow(count)", &format!("narrow({argument})"));
+            let source = format!(
+                "domain SysDomain\n freq_mhz: 100\nend domain SysDomain\n\
+             function narrow(value: uint<4>) -> uint<4>\n return value\nend function narrow\n\
+             testbench NarrowTb\n dut : Top\n fires : uint<32> default 0\n\
+             end testbench NarrowTb\n\
+             impl NarrowTest for NarrowTb\n clock clk = SysDomain\n run\n\
+             let count = dut.count_out\n {statement}\n wait 1 cycle\n end run\n\
+             end impl NarrowTest\n"
+            );
+            for layout in ["common", "self-contained"] {
+                let outdir = fresh_dir(&format!("narrow_argument_{shape}_{kind}_{layout}"));
+                std::fs::create_dir_all(&outdir).expect("create source directory");
+                let path = outdir.join("narrow.harc");
+                std::fs::write(&path, &source).expect("write source");
+                let output = Command::new(harc_bin())
+                    .args(["sim", "--emit-only", "--codegen", "tbir", "--top", "Top"])
+                    .arg("--sv")
+                    .arg(&dut)
+                    .arg(&path)
+                    .args(["--cpp-split", "tests", "--cpp-split-layout", layout])
+                    .arg("--outdir")
+                    .arg(&outdir)
+                    .output()
+                    .expect("run harc");
+                let log = String::from_utf8_lossy(&output.stderr);
+                // Diagnostics wrap at the terminal width behind a `│` gutter.
+                let message = log.replace('│', " ");
+                let message = message.split_whitespace().collect::<Vec<_>>().join(" ");
+                if kind == "fits" {
+                    assert!(
+                    output.status.success(),
+                    "{shape} under the {layout} layout must accept a truncated argument:\n{log}"
+                );
+                } else {
+                    assert!(
+                        !output.status.success()
+                            && message
+                                .contains("argument 1 needs 8 bits, but the destination is 4 bits"),
+                        "{shape} under the {layout} layout must reject the wide argument:\n{log}"
+                    );
+                }
+                let _ = std::fs::remove_dir_all(outdir);
+            }
         }
     }
 }

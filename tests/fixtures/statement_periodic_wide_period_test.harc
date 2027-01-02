@@ -1,0 +1,58 @@
+// A statement-position `on <N> cycles` period wider than the 64-bit cycle
+// counter. 18446744073709551618 is 2^64 + 2: a period cut to its low 64 bits
+// would fire every 2 cycles.
+
+domain SysDomain
+  freq_mhz: 100
+end domain SysDomain
+
+testbench WidePeriodTb
+    dut : Top
+    huge128 : uint<32> default 0
+    huge200 : uint<32> default 0
+    negative128 : uint<32> default 0
+    negative200 : uint<32> default 0
+    short128 : uint<32> default 0
+    short200 : uint<32> default 0
+end testbench WidePeriodTb
+
+impl WidePeriodTest for WidePeriodTb
+    clock clk = SysDomain
+
+    run
+        dut.rst = 1
+        dut.en = 0
+        wait 2 cycles
+        let h128 : uint<128> = 18446744073709551618
+        let h200 : uint<200> = 18446744073709551618
+        let n128 : sint<128> = 0 - 2
+        let n200 : sint<200> = 0 - 2
+        let s128 : uint<128> = 2
+        let s200 : sint<200> = 3
+        on h128 cycles
+            huge128 = (huge128 + 1).trunc<32>()
+        end on
+        on h200 cycles
+            huge200 = (huge200 + 1).trunc<32>()
+        end on
+        on n128 cycles
+            negative128 = (negative128 + 1).trunc<32>()
+        end on
+        on n200 cycles
+            negative200 = (negative200 + 1).trunc<32>()
+        end on
+        on s128 cycles
+            short128 = (short128 + 1).trunc<32>()
+        end on
+        on s200 cycles
+            short200 = (short200 + 1).trunc<32>()
+        end on
+        wait 12 cycles
+        assert huge128 == 0 else fail("a 128-bit period of 2^64 + 2 fired ${huge128} times")
+        assert huge200 == 0 else fail("a 200-bit period of 2^64 + 2 fired ${huge200} times")
+        assert negative128 == 0 else fail("a negative 128-bit period fired ${negative128} times")
+        assert negative200 == 0 else fail("a negative 200-bit period fired ${negative200} times")
+        assert short128 == 6 else fail("a 128-bit period of 2 fired ${short128} times in 12 cycles")
+        assert short200 == 4 else fail("a 200-bit period of 3 fired ${short200} times in 12 cycles")
+    end run
+end impl WidePeriodTest

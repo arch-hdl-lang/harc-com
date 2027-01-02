@@ -2899,8 +2899,10 @@ fn emit_cycle_handler(
             // `last = 0` means the FIRST firing is at cycle `period`, not
             // cycle 0 — "every N cycles", not "now and every N cycles".
             // Re-read the expression every cycle, matching v1 and allowing a
-            // captured statement local to change after registration.
-            let period = expr_cpp(cx, period)?;
+            // captured statement local to change after registration. A period
+            // wider than the cycle counter saturates, so it never fires
+            // instead of firing at the rate of its low 64 bits.
+            let period = bounded_count_expr_cpp(cx, period, i64::MAX as u64)?;
             let last = cx
                 .bindings
                 .runtime_cells

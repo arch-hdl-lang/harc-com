@@ -2879,11 +2879,16 @@ fn verify_test_hook_claims(prog: &TbProgram, errs: &mut Vec<VerifyError>) {
     use crate::ir::{TestHookMember, TestHookSiteId};
     let mut claims: BTreeMap<FunctionId, Vec<TestHookMember>> = BTreeMap::new();
     let mut statement_sites: BTreeMap<TestHookSiteId, String> = BTreeMap::new();
-    let mut next_statement_site: BTreeMap<crate::ir::TestHookSiteOwner, u32> = BTreeMap::new();
+    // Ordinals follow source order, but block indices follow allocation order:
+    // an `if` allocates its join block before the blocks nested in its arms.
+    // Statement order is source order only within one block, so that is the
+    // only place the order can be checked.
+    let mut last_site_in_block: BTreeMap<(FunctionId, usize), u32> = BTreeMap::new();
     let mut claim = |function: FunctionId,
                      member: TestHookMember,
                      description: String,
-                     expected_owner: Option<&crate::ir::TestHookSiteOwner>| {
+                     expected_owner: Option<&crate::ir::TestHookSiteOwner>,
+                     position: Option<(FunctionId, usize)>| {
         if let Some(site) = match &member {
             TestHookMember::EventSubscription(site)
             | TestHookMember::MethodSubscription(site)
@@ -2898,19 +2903,18 @@ fn verify_test_hook_claims(prog: &TbProgram, errs: &mut Vec<VerifyError>) {
                     ),
                 });
             }
-            if expected_owner.is_some() {
-                let expected = next_statement_site.entry(site.owner.clone()).or_default();
-                if site.ordinal != *expected {
+            if let Some(previous) =
+                position.and_then(|position| last_site_in_block.insert(position, site.ordinal))
+            {
+                if site.ordinal <= previous {
                     errs.push(VerifyError::BadProgramRef {
                         what: format!(
-                            "{description} site {} is out of source order: expected {}_hs{}",
+                            "{description} site {} is out of source order: it follows {}_hs{previous} in the same block",
                             site.symbol(),
                             site.owner.member.symbol(),
-                            *expected
                         ),
                     });
                 }
-                *expected += 1;
             }
             if let Some(previous) = statement_sites.insert(site.clone(), description.clone()) {
                 errs.push(VerifyError::BadProgramRef {
@@ -2932,7 +2936,8 @@ fn verify_test_hook_claims(prog: &TbProgram, errs: &mut Vec<VerifyError>) {
             }),
             _ => None,
         };
-        for block in &function.blocks {
+        for (block_index, block) in function.blocks.iter().enumerate() {
+            let position = Some((function.id, block_index));
             for stmt in &block.stmts {
                 match stmt {
                     Stmt::EventSubscribe { site, handler, .. } => claim(
@@ -2940,12 +2945,14 @@ fn verify_test_hook_claims(prog: &TbProgram, errs: &mut Vec<VerifyError>) {
                         TestHookMember::EventSubscription(site.clone()),
                         format!("fn{} event subscription", function.id.0),
                         expected_site_owner.as_ref(),
+                        position,
                     ),
                     Stmt::MethodHookSubscribe { site, handler, .. } => claim(
                         *handler,
                         TestHookMember::MethodSubscription(site.clone()),
                         format!("fn{} method subscription", function.id.0),
                         expected_site_owner.as_ref(),
+                        position,
                     ),
                     Stmt::CycleHandler(handler) => {
                         if let Some(schema) = prog.cycle_handlers.get(handler.index()) {
@@ -2954,6 +2961,7 @@ fn verify_test_hook_claims(prog: &TbProgram, errs: &mut Vec<VerifyError>) {
                                 TestHookMember::StatementCycle(schema.site.clone()),
                                 format!("cycle handler h{}", handler.0),
                                 expected_site_owner.as_ref(),
+                                position,
                             );
                         }
                     }
@@ -2976,6 +2984,7 @@ fn verify_test_hook_claims(prog: &TbProgram, errs: &mut Vec<VerifyError>) {
                         binding.field
                     ),
                     None,
+                    None,
                 );
             }
         }
@@ -2987,6 +2996,7 @@ fn verify_test_hook_claims(prog: &TbProgram, errs: &mut Vec<VerifyError>) {
                 },
                 format!("tb{testbench_index} periodic service {service}"),
                 None,
+                None,
             );
         }
         for (service, schema) in testbench.cycle_services.iter().enumerate() {
@@ -2996,6 +3006,7 @@ fn verify_test_hook_claims(prog: &TbProgram, errs: &mut Vec<VerifyError>) {
                     service: service as u32,
                 },
                 format!("tb{testbench_index} cycle service {service}"),
+                None,
                 None,
             );
         }
