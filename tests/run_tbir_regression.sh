@@ -26,6 +26,15 @@
 # source (rows with `-` self-skip), the same TB-IR fixture also runs
 # through `harc sim --dut` (ARCH native sim backend).
 # Skipped silently when ARCH_BIN is unset — CI has no arch checkout.
+#
+# Split-layout sweep: CPP_SPLIT_LAYOUT=common (or self-contained) builds every
+# row with `--cpp-split tests --cpp-split-layout <layout>`. harc cannot generate
+# code for some programs under the common layout, so
+# tests/tbir_common_layout_unsupported.txt names each such row and the error
+# that harc must report for it. The list is exact: an unlisted row must reach
+# its verdict, and a listed row must stop with the recorded error. A listed row
+# that starts to work fails until it is removed.
+# The ARCH-native sweep does not run in this mode.
 set -uo pipefail
 
 source "$(dirname "${BASH_SOURCE[0]}")/fixture_sharding.sh"
@@ -36,7 +45,21 @@ DUT_DIR="tests/dut"
 FIX_DIR="tests/fixtures"
 REGISTRY="tests/tbir_regression_fixtures.txt"
 SEED="${SEED:-1}"
-OUT="${TBIR_REGRESSION_OUT:-harc_tbir_regression_build}"
+CPP_SPLIT_LAYOUT="${CPP_SPLIT_LAYOUT:-}"
+SPLIT_ARGS=()
+UNSUPPORTED=""
+case "$CPP_SPLIT_LAYOUT" in
+    "") ;;
+    common | self-contained)
+        SPLIT_ARGS=("--cpp-split" "tests" "--cpp-split-layout" "$CPP_SPLIT_LAYOUT")
+        ;;
+    *)
+        echo "error: CPP_SPLIT_LAYOUT must be common or self-contained, got '$CPP_SPLIT_LAYOUT'" >&2
+        exit 1
+        ;;
+esac
+[ "$CPP_SPLIT_LAYOUT" = "common" ] && UNSUPPORTED="tests/tbir_common_layout_unsupported.txt"
+OUT="${TBIR_REGRESSION_OUT:-harc_tbir_regression_build${CPP_SPLIT_LAYOUT:+_$CPP_SPLIT_LAYOUT}}"
 # MT=1 appends `--mt` so the row exercises TB-IR's multi-thread actor model.
 MT_ARGS=()
 [ "${MT:-0}" = "1" ] && MT_ARGS=("--mt")
@@ -66,9 +89,53 @@ fi
 # in a worker — a worker that re-cleaned $OUT would delete its siblings'
 # build dirs. See the `__worker` dispatch.
 
+if [ -n "$UNSUPPORTED" ] && [ ! -f "$UNSUPPORTED" ]; then
+    echo "error: unsupported-row list $UNSUPPORTED not found" >&2
+    exit 1
+fi
+
 PASS=0
 FAIL=0
 FAILED_NAMES=()
+
+# row_label <registry row>: the fixture stem, plus ` [<struct>]` for a row that
+# selects one test struct. Entries in the unsupported-row list use this label.
+row_label() {
+    local cols
+    IFS='|' read -r -a cols <<<"$1"
+    local test test_struct
+    test="$(echo "${cols[0]:-}" | xargs)"
+    test_struct="$(echo "${cols[7]:-}" | xargs)"
+    [ "$test_struct" = "-" ] && test_struct=""
+    echo "$test${test_struct:+ [$test_struct]}"
+}
+
+# unsupported_entries: the active lines of the list, as `label|diagnostic`.
+unsupported_entries() {
+    [ -n "$UNSUPPORTED" ] || return 0
+    awk -F'|' '
+        /^[[:space:]]*(#|$)/ { next }
+        {
+            for (i = 1; i <= 2; i++) gsub(/^[[:space:]]+|[[:space:]]+$/, "", $i)
+            print $1 "|" $2
+        }' "$UNSUPPORTED"
+}
+
+# unsupported_diagnostic <label>: the diagnostic the row must be refused with,
+# or nothing when the row must run.
+unsupported_diagnostic() {
+    unsupported_entries | LABEL="$1" awk -F'|' '$1 == ENVIRON["LABEL"] { print $2 }'
+}
+
+# has_diagnostic <output> <text>: whether harc's own error, which opens with a
+# `×`, starts with <text>. Errors wrap at the terminal width behind a `│` gutter,
+# sometimes inside a hyphenated word, so compare without spacing.
+has_diagnostic() {
+    local out text
+    out="$(printf '%s' "$1" | sed 's/│//g' | tr -d '[:space:]')"
+    text="$(printf '%s' "$2" | tr -d '[:space:]')"
+    [[ "$out" == *"×$text"* ]]
+}
 
 # run_sim <verdict_tag> <outdir> <dut|sv> <top> <files...>
 # Runs one `harc sim` invocation, requiring the verdict named by the
@@ -94,9 +161,30 @@ run_sim() {
     out="$("$HARC" sim "${backend_args[@]}" "${HARC_FILES[@]}" --top "$top" \
         ${ROW_EXTRA_ARGS[@]+"${ROW_EXTRA_ARGS[@]}"} \
         ${MT_ARGS[@]+"${MT_ARGS[@]}"} \
+        ${SPLIT_ARGS[@]+"${SPLIT_ARGS[@]}"} \
         --codegen tbir --seed "$SEED" --outdir "$dir" \
         --record-trace "$dir/t.jsonl" 2>&1)"
     rc=$?
+
+    if [ -n "$ROW_UNSUPPORTED" ]; then
+        if [[ "$out" == *"ALL TESTS PASSED"* || "$out" == *"TESTS FAILED"* ]]; then
+            echo "  FAIL  $tag (now runs under the $CPP_SPLIT_LAYOUT layout; remove it from $UNSUPPORTED)"
+            return 1
+        fi
+        # harc also reports a failed build or simulation as its own error. Those
+        # are never a refusal, whatever the entry says.
+        if [ -e "$dir/obj_dir" ]; then
+            echo "  FAIL  $tag (listed in $UNSUPPORTED, but harc generated code and built it)"
+            echo "$out" | tail -20 | sed 's/^/      /'
+            return 1
+        fi
+        if [ "$rc" -eq 0 ] || ! has_diagnostic "$out" "$ROW_UNSUPPORTED"; then
+            echo "  FAIL  $tag (did not stop with the error in $UNSUPPORTED: $ROW_UNSUPPORTED)"
+            echo "$out" | tail -20 | sed 's/^/      /'
+            return 1
+        fi
+        return 0
+    fi
 
     if [ "$ROW_EXPECT" = "fail" ]; then
         # Expect-fail row: the sim must exit nonzero and must NOT claim
@@ -162,10 +250,17 @@ run_one() {
 
     # A fixture file with multiple test structs registers one row per
     # struct — suffix the label/outdir so the runs don't collide.
-    local label="$test${test_struct:+ [$test_struct]}"
+    local label
+    label="$(row_label "$row")"
+    ROW_UNSUPPORTED="$(unsupported_diagnostic "$label")"
     local run_dir="$OUT/$test${test_struct:+__$test_struct}/sv"
     if ! run_sim "$label" "$run_dir" sv "$top" "${sv_files[@]}"; then
         echo "__STATUS__ FAIL $label"
+        return 0
+    fi
+    if [ -n "$ROW_UNSUPPORTED" ]; then
+        echo "  REFUSED  $label ($ROW_UNSUPPORTED)"
+        echo "__STATUS__ REFUSED $label"
         return 0
     fi
     echo "  PASS  $label (TB-IR, expect=$expect)"
@@ -173,7 +268,8 @@ run_one() {
 
     # Optional ARCH-native-DUT sweep. Only when ARCH_BIN is set AND the
     # row names an arch_dut source; skip silently otherwise.
-    if [ -n "${ARCH_BIN:-}" ] && [ -x "${ARCH_BIN:-}" ] && [ "$arch_dut" != "-" ]; then
+    if [ -z "$CPP_SPLIT_LAYOUT" ] && [ -n "${ARCH_BIN:-}" ] && [ -x "${ARCH_BIN:-}" ] \
+        && [ "$arch_dut" != "-" ]; then
         if [ ! -f "$DUT_DIR/$arch_dut" ]; then
             echo "  FAIL  $label [arch-dut] (registry arch_dut '$arch_dut' not found in $DUT_DIR)"
             echo "__STATUS__ FAIL $label [arch-dut]"
@@ -199,7 +295,7 @@ fi
 rm -rf "$OUT"
 mkdir -p "$OUT"
 
-echo "Running ${PWD}/$REGISTRY TB-IR regression fixtures (seed $SEED, JOBS=$JOBS, shard=$SHARD_INDEX/$SHARD_COUNT)..."
+echo "Running ${PWD}/$REGISTRY TB-IR regression fixtures (seed $SEED, JOBS=$JOBS, shard=$SHARD_INDEX/$SHARD_COUNT${CPP_SPLIT_LAYOUT:+, layout=$CPP_SPLIT_LAYOUT})..."
 
 # Materialize cleaned rows to numbered files so workers can be addressed
 # by index without quoting the pipe-delimited row through xargs.
@@ -207,9 +303,11 @@ RESDIR="$(mktemp -d "${TMPDIR:-/tmp}/harc_tbir_regression.XXXXXX")"
 trap 'rm -rf "$RESDIR"' EXIT
 n=0
 row_index=0
+: >"$RESDIR/labels"
 while IFS= read -r row; do
     row="${row%%#*}"
     [ -z "$(echo "$row" | xargs)" ] && continue
+    [ -n "$UNSUPPORTED" ] && row_label "$row" >>"$RESDIR/labels"
     selected=0
     fixture_shard_contains "$row_index" && selected=1
     row_index=$((row_index + 1))
@@ -224,9 +322,29 @@ if [ "$n" -eq 0 ]; then
     exit 1
 fi
 
+# Every shard checks the whole list, so a stale entry cannot hide in a shard
+# that does not own it.
+bad_entries=0
+while IFS='|' read -r label diagnostic; do
+    if [ -z "$diagnostic" ]; then
+        echo "error: $UNSUPPORTED entry '$label' has no diagnostic" >&2
+        bad_entries=1
+    fi
+    if ! grep -Fxq -- "$label" "$RESDIR/labels"; then
+        echo "error: $UNSUPPORTED entry '$label' matches no row in $REGISTRY" >&2
+        bad_entries=1
+    fi
+done < <(unsupported_entries)
+duplicates="$(unsupported_entries | cut -d'|' -f1 | sort | uniq -d)"
+if [ -n "$duplicates" ]; then
+    echo "error: $UNSUPPORTED lists a row more than once: $duplicates" >&2
+    bad_entries=1
+fi
+[ "$bad_entries" -eq 0 ] || exit 1
+
 # Fan out one worker per row, JOBS at a time. Each worker's stdout is
 # captured to <idx>.log so aggregated output is ordered, not interleaved.
-export HARC DUT_DIR FIX_DIR REGISTRY SEED OUT ARCH_BIN MT
+export HARC DUT_DIR FIX_DIR REGISTRY SEED OUT ARCH_BIN MT CPP_SPLIT_LAYOUT
 read -r -d '' WORKER_CMD <<'EOF' || true
 idx="$1"; resdir="$2"; self="$3"
 bash "$self" __worker "$(cat "$resdir/$idx.row")" \
@@ -236,6 +354,7 @@ seq 0 $((n - 1)) | xargs -P "$JOBS" -I {} bash -c "$WORKER_CMD" _ {} "$RESDIR" "
 
 PASS=0
 FAIL=0
+REFUSED=0
 FAILED_NAMES=()
 for ((i = 0; i < n; i++)); do
     [ -f "$RESDIR/$i.log" ] && grep -v '^__STATUS__ ' "$RESDIR/$i.log"
@@ -245,6 +364,7 @@ for ((i = 0; i < n; i++)); do
         local_seen=1
         case "$status" in
             "__STATUS__ PASS "*) PASS=$((PASS + 1)) ;;
+            "__STATUS__ REFUSED "*) REFUSED=$((REFUSED + 1)) ;;
             "__STATUS__ FAIL "*) FAIL=$((FAIL + 1)); FAILED_NAMES+=("${status#__STATUS__ FAIL }") ;;
         esac
     done < <(grep '^__STATUS__ ' "$RESDIR/$i.log" 2>/dev/null)
@@ -256,12 +376,16 @@ for ((i = 0; i < n; i++)); do
 done
 
 echo
-echo "Result: $PASS passed, $FAIL failed"
+if [ -n "$UNSUPPORTED" ]; then
+    echo "Result: $PASS passed, $FAIL failed, $REFUSED refused as listed"
+else
+    echo "Result: $PASS passed, $FAIL failed"
+fi
 if [ $FAIL -gt 0 ]; then
     echo "Failed: ${FAILED_NAMES[*]}"
     exit 1
 fi
-if [ $PASS -eq 0 ]; then
+if [ $((PASS + REFUSED)) -eq 0 ]; then
     echo "error: no fixtures ran — registry $REGISTRY has no active rows" >&2
     exit 1
 fi

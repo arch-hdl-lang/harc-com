@@ -1,0 +1,68 @@
+# Registry rows that harc cannot generate code for under
+# `--cpp-split-layout common` (issue #619). Read by
+# CPP_SPLIT_LAYOUT=common tests/run_tbir_regression.sh.
+#
+#     <row label> | <start of the error that harc must report>
+#
+# The label is the fixture stem from tbir_regression_fixtures.txt, followed by
+# ` [<test_struct>]` when the row selects one. Remove an entry when the row
+# starts to work: the runner fails until you do. Never add a row whose generated
+# C++ does not compile or whose test gets the wrong verdict.
+
+# The layout's planner refuses these.
+
+lz4_block_decoder_test                                 | TB-IR common layout does not yet support synchronous helper wait
+rom_lut_test                                           | TB-IR common layout does not yet support synchronous helper wait
+rom_lut_inline_test                                    | TB-IR common layout does not yet support synchronous helper wait
+traffic_light_test                                     | TB-IR common layout does not yet support synchronous helper wait
+single_port_ram_test                                   | TB-IR common layout does not yet support synchronous helper wait
+int_regs_test                                          | TB-IR common layout does not yet support synchronous helper wait
+fsm_counter_test                                       | TB-IR common layout does not yet support synchronous helper wait
+pkt_queue_test                                         | TB-IR common layout does not yet support synchronous helper wait
+cam_basic_test                                         | TB-IR common layout does not yet support synchronous helper wait
+linklist_basic_test                                    | TB-IR common layout does not yet support synchronous helper wait
+axilite_constraint_test [AxiLiteConstraintTest]        | TB-IR common layout does not yet support synchronous helper wait
+axilite_fuzz_test [AxiLiteFuzzTest]                    | TB-IR common layout does not yet support synchronous helper wait
+
+env_quiesced_phase_test                                | TB-IR common layout does not yet support scoreboard query
+transactor_agent_mode_test                             | TB-IR common layout does not yet support scoreboard query
+transactor_env_mode_test                               | TB-IR common layout does not yet support scoreboard query
+axilite_connect_test                                   | TB-IR common layout does not yet support scoreboard query
+transactor_passive_only_test                           | TB-IR common layout does not yet support scoreboard query
+axilite_bound_mon_test                                 | TB-IR common layout does not yet support scoreboard query
+stream_burst_mon_test                                  | TB-IR common layout does not yet support scoreboard query
+axilite_multi_payload_test                             | TB-IR common layout does not yet support scoreboard query
+dma_engine_test                                        | TB-IR common layout does not yet support scoreboard query
+axilite_env_test                                       | TB-IR common layout does not yet support scoreboard query
+scoreboard_record_state_test                           | TB-IR common layout does not yet support scoreboard query
+
+tb_lifecycle_idle_read_test [IdleLcA]                  | TB-IR common layout does not yet support component expression
+tb_lifecycle_idle_read_test [IdleLcB]                  | TB-IR common layout does not yet support component expression
+agent_on_handler_test                                  | TB-IR common layout does not yet support component expression
+tb_field_agent_test                                    | TB-IR common layout does not yet support component expression
+heartbeat_idle_test                                    | TB-IR common layout does not yet support component expression
+wait_until_quiesce_test                                | TB-IR common layout does not yet support component expression
+
+async_fifo_test                                        | TB-IR common layout does not yet support wall-clock wait
+tb_lifecycle_wallclock_fallback_test [WallclockLcTwo]  | TB-IR common layout does not yet support wall-clock wait
+tb_lifecycle_wallclock_fallback_test [WallclockLcFour] | TB-IR common layout does not yet support wall-clock wait
+
+queue_state_hookable_test                              | TB-IR common layout does not yet support transactor-state operation
+target_nonscalar_state_test                            | TB-IR common layout does not yet support transactor-state operation
+target_wide_queue_state_test                           | TB-IR common layout does not yet support transactor-state operation
+
+# Known bug: the planner accepts these, and code generation then stops with an
+# error, because the width of a bus signal that depends on a bus parameter is
+# not resolved.
+
+regblock_access_test                                   | tbir: typed wire access cannot represent signal type UInt(None)
+regblock_basic_test                                    | tbir: typed wire access cannot represent signal type UInt(None)
+regblock_bitbash_test                                  | tbir: typed wire access cannot represent signal type UInt(None)
+regblock_fields_test                                   | tbir: typed wire access cannot represent signal type UInt(None)
+regblock_addrmap_test                                  | tbir: typed wire access cannot represent signal type UInt(None)
+regblock_alias_test                                    | tbir: typed wire access cannot represent signal type UInt(None)
+transactor_bound_initiator_state_test                  | tbir: typed wire access cannot represent signal type UInt(None)
+transactor_active_test                                 | tbir: typed wire access cannot represent signal type UInt(None)
+axilite_regs_full_test                                 | tbir: typed wire access cannot represent signal type UInt(None)
+transactor_parse_test                                  | tbir: typed wire access cannot represent signal type UInt(None)
+bind_remap_test                                        | tbir: typed wire access cannot represent signal type UInt(None)
