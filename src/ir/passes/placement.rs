@@ -419,14 +419,7 @@ fn block_features(prog: &TbProgram, block: &super::super::BasicBlock) -> BlockFe
             Stmt::CycleHandler(id) => {
                 host_service_only = false;
                 if let Some(schema) = prog.cycle_handlers.get(id.index()) {
-                    match &schema.kind {
-                        crate::ir::CycleHandlerKind::Trigger { trigger, .. } => {
-                            visit_expr(trigger, &mut accesses, &mut transactor);
-                        }
-                        crate::ir::CycleHandlerKind::Periodic { period } => {
-                            visit_expr(period, &mut accesses, &mut transactor);
-                        }
-                    }
+                    visit_expr(schema.kind.polled_expr(), &mut accesses, &mut transactor);
                 }
             }
             Stmt::ScoreboardOp { op, .. } => {
