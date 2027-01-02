@@ -1,0 +1,76 @@
+// Statement-position `on` handlers registered inside an `if`, followed by
+// another `on`. Every handler has its own rate, so a handler that ran another
+// one's body, or never registered, changes a count.
+
+domain SysDomain
+  freq_mhz: 100
+end domain SysDomain
+
+testbench ConditionalHandlerTb
+    dut : Top
+    nested : uint<32> default 0
+    arm : uint<32> default 0
+    other_arm : uint<32> default 0
+    later : uint<32> default 0
+end testbench ConditionalHandlerTb
+
+impl ConditionalCycleTest for ConditionalHandlerTb
+    clock clk = SysDomain
+
+    run
+        dut.rst = 1
+        dut.en = 0
+        wait 2 cycles
+        let taken : uint<8> = 1
+        if taken == 1
+            if taken == 1
+                on 2 cycles
+                    nested = (nested + 1).trunc<32>()
+                end on
+            end if
+            on 3 cycles
+                arm = (arm + 1).trunc<32>()
+            end on
+        else
+            on 4 cycles
+                other_arm = (other_arm + 1).trunc<32>()
+            end on
+        end if
+        on 6 cycles
+            later = (later + 1).trunc<32>()
+        end on
+        wait 24 cycles
+        assert nested == 12 else fail("period 2 fired ${nested} times in 24 cycles")
+        assert arm == 8 else fail("period 3 fired ${arm} times in 24 cycles")
+        assert other_arm == 0 else fail("the untaken arm fired ${other_arm} times")
+        assert later == 4 else fail("period 6 fired ${later} times in 24 cycles")
+    end run
+end impl ConditionalCycleTest
+
+impl ConditionalEventTest for ConditionalHandlerTb
+    clock clk = SysDomain
+
+    run
+        dut.rst = 1
+        dut.en = 0
+        let taken : uint<8> = 1
+        let sent : event<uint<8>>
+        if taken == 1
+            on sent(v)
+                arm = (arm + v).trunc<32>()
+            end on
+        else
+            on sent(v)
+                other_arm = (other_arm + v).trunc<32>()
+            end on
+        end if
+        on sent(v)
+            later = (later + 10 * v).trunc<32>()
+        end on
+        emit sent(3)
+        wait 1 cycle
+        assert arm == 3 else fail("the taken arm received ${arm}")
+        assert other_arm == 0 else fail("the untaken arm received ${other_arm}")
+        assert later == 30 else fail("the handler after the if received ${later}")
+    end run
+end impl ConditionalEventTest
