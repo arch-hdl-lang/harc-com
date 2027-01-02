@@ -236,6 +236,19 @@ jobs:
           HARC_CXX: clang++
         run: ./tests/run_tbir_regression.sh
 
+      - name: "TB-IR semantic regression (common split layout)"
+        # The same rows through `--cpp-split tests --cpp-split-layout common`
+        # (issue #619). Rows that harc cannot generate code for under this
+        # layout are listed in tests/tbir_common_layout_unsupported.txt and must
+        # stop with the error recorded there. Any other row that does not build
+        # or does not reach its verdict fails.
+        # A step here, not a separate job, so that the required
+        # "harc sim fixtures" check covers it.
+        env:
+          HARC_CXX: clang++
+          CPP_SPLIT_LAYOUT: common
+        run: ./tests/run_tbir_regression.sh
+
       - name: ccache stats
         if: always()
         run: ccache -s

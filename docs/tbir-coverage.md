@@ -103,6 +103,11 @@ new runtime-capable fixtures should be added there and run through the
 TBIR regression sweep. The former V1-vs-TBIR trace-diff workflow above is
 retained only as migration history.
 
+CI also runs every row with `CPP_SPLIT_LAYOUT=common`, which builds it under
+`--cpp-split tests --cpp-split-layout common`. Rows that harc cannot generate
+code for under this layout are listed, with the error that each must report, in
+`tests/tbir_common_layout_unsupported.txt`.
+
 ## Sweep result summary
 
 | Outcome | Rows |
